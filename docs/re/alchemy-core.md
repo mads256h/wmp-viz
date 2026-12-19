@@ -60,7 +60,7 @@ consuming `rand()`), and only then calls `srand(time(NULL))` and `timeBeginPerio
 | +0x3c | `CToleranceSurface*` | **front** (what gets displayed) |
 | +0x40 | `CToleranceSurface*` | **back** |
 | +0x44 | `CToleranceSurface*` | third surface |
-| +0x48 | RECT | cleared every frame (dirty rect?) |
+| +0x48 | RECT | zoom rectangle: cleared every frame, written by BassBounce, read by nothing (`alchemy-bassbounce.md`) |
 | +0x58 | `CMusicalChangeDetector` | dead code, see §9 |
 | +0xa0 | `double[30]` | level history |
 | +0x190 | int | history write index |

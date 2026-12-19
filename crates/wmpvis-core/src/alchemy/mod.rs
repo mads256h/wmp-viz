@@ -2,6 +2,7 @@
 //! Reverse-engineering notes: `docs/re/alchemy-core.md`.
 
 pub mod atomballs;
+pub mod bassbounce;
 pub mod effect;
 pub mod effects;
 pub mod random;

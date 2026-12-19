@@ -26,6 +26,7 @@ default output.
 | `CTWaveformRender` smooth segment colours (+0x89) | `OnStartWaveformLine` fades the colour along each segment when set | never set | smoother colour gradients |
 | AtomBalls' **second target size** (+0xd8) and **spring mass** (+0x148) | Randomize draws a second size (1 in 15 differs from the first) and sets mass 1.0 | never read; mass is always 1 | let the size spring pull towards a second target, vary the mass |
 | AtomBalls' **re-placement** on resize | SizeChange re-places the ball at random when it is outside the screen | unreachable: `SetBounceRect` has already moved it inside | — |
+| **BassBounce's zoom** | writes a zoom rectangle that shrinks on strong beats (RenderData +0x48) | only the DirectDraw presenter reads it, and nothing calls that, so it has no effect | zoom the presented picture with `RenderData::zoom_rect`: the bass bounce as designed |
 | Higher internal resolution | DDraw path fixed at 384×288. The D3D path goes up to 1024² by window size | — | render at the canvas size |
 
 Fill this in for the other effects and visualizations as they are reverse engineered.

@@ -37,6 +37,11 @@ pub struct RenderData {
     history_index: usize,
     /// `+0x08`: this frame's audio data (the original keeps a pointer).
     pub levels: Box<TimedLevel>,
+    /// `+0x48`: (left, top, right, bottom), the part of the front surface to
+    /// show, zoomed in. Cleared each frame and written by BassBounce. Only the
+    /// DirectDraw `CToleranceSurface::Render` reads it, and nothing calls that,
+    /// so in WMP9 it has no effect (`docs/re/alchemy-bassbounce.md`).
+    pub zoom_rect: [i32; 4],
 }
 
 impl RenderData {
@@ -63,6 +68,7 @@ impl RenderData {
             history: [0.0; HISTORY],
             history_index: 0,
             levels: Box::default(),
+            zoom_rect: [0; 4],
         }
     }
 
@@ -109,6 +115,7 @@ impl RenderData {
     /// `CToleranceRenderData::SetLevels` (0x4b0dbd3b): bass level and beat detection.
     pub fn set_levels(&mut self, levels: &TimedLevel) {
         self.frame_count += 1;
+        self.zoom_rect = [0; 4];
         (*self.levels).clone_from(levels);
         // (CMusicalChangeDetector::NextSample runs here; its result is discarded.)
         let f = &levels.frequency;

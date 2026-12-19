@@ -14,6 +14,8 @@
  * Output directory contents:
  *   frames.raw   W*H*4 bytes per frame, BGRX, top-down (what Render drew)
  *   levels.raw   4096 bytes per frame: frequency[2][1024], waveform[2][1024]
+ *   zoom.raw     (Alchemy) 16 bytes per frame: RenderData's RECT at +0x48, which
+ *                BassBounce writes and nothing in WMP9 reads, so frames can't show it
  *   trace.txt    one line per frame: frame, virtual ms, HRESULT, rand calls
  *   rand.txt     (--trace-rand) every rand()/srand() call with caller RVA
  *   meta.txt     run parameters, effect title, presets
@@ -532,6 +534,7 @@ int main(int argc, char **argv) {
     FILE *fframes = open_out("frames.raw", "wb");
     FILE *flevels = open_out("levels.raw", "wb");
     FILE *ftrace = open_out("trace.txt", "w");
+    FILE *fzoom = is_alchemy ? open_out("zoom.raw", "wb") : NULL;
     fprintf(ftrace, "# frame vt_ms hresult rand_calls%s\n", opt.alchemy_check ? " surface_diff" : "");
 
     static TimedLevel tl;
@@ -557,6 +560,7 @@ int main(int argc, char **argv) {
         GdiFlush();
 
         fwrite(bits, frame_bytes, 1, fframes);
+        if (fzoom) fwrite((BYTE *)fx + 0x5c + 0x48, 16, 1, fzoom);
         fprintf(ftrace, "%d %lu 0x%08lx %lu", f, g_vt_ms, hr, g_rand_calls - r0);
         if (opt.alchemy_check) fprintf(ftrace, " %d", alchemy_surface_diff(fx, bits));
         fputc('\n', ftrace);
@@ -564,6 +568,7 @@ int main(int argc, char **argv) {
     }
 
     fclose(fframes); fclose(flevels); fclose(ftrace);
+    if (fzoom) fclose(fzoom);
     if (lin) fclose(lin);
     if (g_randlog) fclose(g_randlog);
     fx->lpVtbl->Release(fx);

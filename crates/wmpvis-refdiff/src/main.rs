@@ -133,6 +133,9 @@ fn run(args: Args) -> Result<bool, String> {
     if let Some(out) = &args.out {
         fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     }
+    // Alchemy's zoom rectangle (BassBounce), which the frames can't show.
+    let zoom_ref = fs::read(args.capture.join("zoom.raw")).ok();
+    let mut zoom_diffs = 0usize;
     let mut ours = vec![0u8; frame_bytes];
     let mut all_ours = Vec::new();
     let (mut identical, mut first_diff) = (0usize, None);
@@ -144,6 +147,16 @@ fn run(args: Args) -> Result<bool, String> {
         }
         vis.render(&tl);
         vis.frame().write_bgrx(&mut ours);
+        if let Some(z) = &zoom_ref {
+            let theirs: Vec<i32> =
+                z[f * 16..][..16].as_chunks::<4>().0.iter().map(|b| i32::from_le_bytes(*b)).collect();
+            if theirs != vis.render_data.zoom_rect {
+                if !args.quiet && zoom_diffs < 10 {
+                    println!("frame {f}: zoom rect {:?}, original {theirs:?}", vis.render_data.zoom_rect);
+                }
+                zoom_diffs += 1;
+            }
+        }
         let theirs = &reference[f * frame_bytes..][..frame_bytes];
         // Compare RGB only: the X byte is undefined in the original's surfaces.
         let diff =
@@ -186,10 +199,11 @@ fn run(args: Args) -> Result<bool, String> {
         fs::write(out.join("frames.raw"), &all_ours).map_err(|e| format!("frames.raw: {e}"))?;
     }
     println!(
-        "{identical}/{n} frames identical{}",
-        first_diff.map(|f| format!(", first difference at frame {f}")).unwrap_or_default()
+        "{identical}/{n} frames identical{}{}",
+        first_diff.map(|f| format!(", first difference at frame {f}")).unwrap_or_default(),
+        if zoom_ref.is_some() { format!(", zoom rect differs in {zoom_diffs}") } else { String::new() }
     );
-    Ok(identical == n)
+    Ok(identical == n && zoom_diffs == 0)
 }
 
 fn main() -> ExitCode {
