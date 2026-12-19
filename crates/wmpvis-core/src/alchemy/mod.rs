@@ -8,6 +8,8 @@ pub mod render_data;
 pub mod schedule;
 pub mod shift;
 pub mod shift_effects;
+pub mod wave;
+pub mod wonderwave;
 
 use crate::{MsvcRand, PlayState, Rand, Surface, TimedLevel, Visualization};
 use effect::Effect;

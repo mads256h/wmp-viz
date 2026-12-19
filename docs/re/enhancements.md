@@ -22,6 +22,8 @@ default output.
 | Shift's **plain path without transitions** | `rd+0x30` makes `PerformShift` use `PerformNonMMXBlurShift` and switches off the 22-step transitions between shift tables | only the constructor writes it (0) | — (documents the flag; port: `RenderData::plain_shift`) |
 | Shift **MMX edge artefacts** | `PerformShift`'s first loop never advances its table pointer (rows 0–1 of staging repeat two pixels), the top and bottom rows wrap around and use the centre as the left neighbour, and the last pixel is never written (`docs/re/alchemy-shift.md`) | what everyone saw, since every WMP9 machine had MMX | a "clean edges" option |
 | Shift sub-effect **fallback** coordinates (`CToleranceShiftEffect` +0x4c/+0x50) | used for out-of-range results when `+0x4a` is clear | always (0, 0), so out-of-range pixels read from the top-left corner | — |
+| **WonderWave's waveform** | `NormalRender` passes `ftol(amplitude) * height` with amplitude in 0.1..0.425, so the amplitude is always 0 and the "waves" are straight lines (`docs/re/alchemy-wonderwave.md`) | bug: the shape code (`CTLevelScale` windows, mirroring) is fully implemented but has no effect | `ftol(amplitude * height)`: real waveforms |
+| `CTWaveformRender` smooth segment colours (+0x89) | `OnStartWaveformLine` fades the colour along each segment when set | never set | smoother colour gradients |
 | Higher internal resolution | DDraw path fixed at 384×288. The D3D path goes up to 1024² by window size | — | render at the canvas size |
 
 Fill this in for the other effects and visualizations as they are reverse engineered.

@@ -67,6 +67,7 @@ pub fn standard_effects(rng: &mut dyn Rand) -> Vec<Box<dyn Effect>> {
         .iter()
         .map(|s| match s.class_name {
             "CToleranceShift" => Box::new(super::shift::Shift::new(s, rng)) as Box<dyn Effect>,
+            "CTRenderWonderWave" => Box::new(super::wonderwave::WonderWave::new(s, rng)),
             _ => Box::new(Placeholder::new(s)) as Box<dyn Effect>,
         })
         .collect()
