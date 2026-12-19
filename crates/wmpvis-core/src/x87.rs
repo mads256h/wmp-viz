@@ -203,6 +203,12 @@ pub fn fcos(x: f64) -> Ext {
     fcos_ext(Ext::from_f64(x))
 }
 
+/// `fptan` of a 53-bit value: the tangent (the 1.0 it also pushes is left out).
+pub fn fptan(x: f64) -> Ext {
+    let (s, c) = sin_cos(Ext::from_f64(x));
+    s.div(c)
+}
+
 /// `fpatan` with `ST1 = y`, `ST0 = x`: `atan2(y, x)` in (-pi, pi].
 pub fn fpatan(y: f64, x: f64) -> Ext {
     if y == 0.0 && x == 0.0 {
