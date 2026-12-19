@@ -18,7 +18,7 @@ pub use presets::PRESETS;
 use dotplane::DotPlane;
 use effects::{CircleWaveform, CosEdgeGradient, EdgeGradient, EdgeTrace, JDar, JiggyScribble, SpectrumEdge, WaveEdge};
 use engine::{Engine, Fade};
-use movement::{Kind, Movement};
+use movement::{Kind, MapCache, MapKey, Movement};
 
 use crate::surface::Surface;
 use crate::{MsvcRand, PlayState, TimedLevel, Visualization};
@@ -172,6 +172,10 @@ pub struct Battery {
     /// state across presets.
     fx: Effects,
     movements: Vec<Movement>,
+    /// Movement base maps built so far, and the one being built ahead in
+    /// [`Visualization::idle`].
+    maps: MapCache,
+    warming: Option<(MapKey, Movement)>,
     /// Preset+0x618: index into `movements`.
     current: Option<usize>,
     pre: Vec<Effect>,
@@ -214,6 +218,8 @@ impl Battery {
             fade,
             fx: Effects::new(&mut ctor_rng),
             movements: Vec::new(),
+            maps: MapCache::default(),
+            warming: None,
             current: None,
             pre: Vec::new(),
             post: Vec::new(),
@@ -230,6 +236,32 @@ impl Battery {
                 Kind::from_class(p.current.class).is_some()
                     && p.pre.iter().chain(p.post).all(|s| Effect::from_class(s.class).is_some())
             })
+    }
+
+    /// Builds a few rows of the base map of a preset near the current one whose
+    /// map is not cached yet, so that switching to it does not stall.
+    fn warm_maps(&mut self, rows: usize) {
+        let (w, h) = (self.e.w, self.e.h);
+        if self.warming.is_none() {
+            let n = PRESETS.len() as isize;
+            let cur = self.preset as isize - 1;
+            let next = (1..=n).flat_map(|d| [cur + d, cur - d]).map(|i| i.rem_euclid(n) as usize).find_map(|i| {
+                let p = &PRESETS[i];
+                let kind = Kind::from_class(p.current.class)?;
+                let key = Movement::key_for(kind, p.current.params, w, h);
+                (!self.maps.contains(&key)).then_some((key, kind, p.current.params))
+            });
+            let Some((key, kind, params)) = next else { return };
+            self.warming = Some((key, Movement::sized(kind, params, w, h)));
+        }
+        if let Some((key, m)) = &mut self.warming
+            && m.build_base_rows(rows)
+        {
+            let key = *key;
+            let base = m.take_base();
+            self.maps.insert(key, base);
+            self.warming = None;
+        }
     }
 
     /// `SetCurrentPreset` (0x4b8bd35f).
@@ -299,7 +331,7 @@ impl Battery {
     fn frame_step(&mut self, levels: &TimedLevel) {
         self.draw_effects(false, levels);
         if let Some(i) = self.current {
-            self.movements[i].apply(&mut self.e, &mut self.rng);
+            self.movements[i].apply(&mut self.e, &mut self.rng, &mut self.maps);
         }
         self.draw_effects(true, levels);
         self.e.blur(&self.fade.ring);
@@ -390,6 +422,11 @@ impl Visualization for Battery {
 
     fn select_preset(&mut self, index: usize) -> bool {
         i32::try_from(index).is_ok_and(|i| self.set_preset(i))
+    }
+
+    /// Six rows of a nearby preset's movement map (~1 ms).
+    fn idle(&mut self) {
+        self.warm_maps(6);
     }
 }
 

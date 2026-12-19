@@ -73,6 +73,42 @@ pub(super) struct Movement {
     keep_oob: bool,
     /// +0x120, +0x124.
     oob: (i32, i32),
+    /// The base positions of the rows built so far, for [`MapCache`].
+    rec: Vec<(i32, i32)>,
+}
+
+/// What a movement's base positions depend on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct MapKey {
+    kind: Kind,
+    params: [u64; 8],
+    w: i32,
+    h: i32,
+}
+
+/// Each pixel's source before Swirl's `rand()` jitter and the bounds check, by
+/// movement class, parameters and size. The expensive part of a build (the x87
+/// trigonometry) is deterministic, so a cached build makes the same `rand()` calls
+/// and gives the same map; it only skips recomputing it. (Not in the original.)
+#[derive(Default)]
+pub(super) struct MapCache {
+    entries: Vec<(MapKey, Vec<(i32, i32)>)>,
+}
+
+impl MapCache {
+    fn get(&self, key: &MapKey) -> Option<&[(i32, i32)]> {
+        self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_slice())
+    }
+
+    pub fn contains(&self, key: &MapKey) -> bool {
+        self.get(key).is_some()
+    }
+
+    pub fn insert(&mut self, key: MapKey, base: Vec<(i32, i32)>) {
+        if !self.contains(&key) {
+            self.entries.push((key, base));
+        }
+    }
 }
 
 impl Movement {
@@ -93,7 +129,24 @@ impl Movement {
             row: 0,
             keep_oob,
             oob: (0, 0),
+            rec: Vec::new(),
         }
+    }
+
+    /// A movement of `kind` with `params` at `w`×`h`, for building base maps ahead.
+    pub fn sized(kind: Kind, params: [f64; 8], w: i32, h: i32) -> Self {
+        let mut m = Self::new(kind);
+        m.params = params;
+        m.resize(w, h);
+        m
+    }
+
+    pub fn key(&self) -> MapKey {
+        MapKey { kind: self.kind, params: self.params.map(f64::to_bits), w: self.w, h: self.h }
+    }
+
+    pub fn key_for(kind: Kind, params: [f64; 8], w: i32, h: i32) -> MapKey {
+        MapKey { kind, params: params.map(f64::to_bits), w, h }
     }
 
     /// Vtable +8 (0x4b8bf7ca), after new parameters: rebuild the map.
@@ -114,15 +167,30 @@ impl Movement {
 
     /// 0x4b8bf73e then the copy in 0x4b8c016f: build the map if needed, swap the
     /// surfaces and pull every pixel of the picture from the scratch surface.
-    pub fn apply(&mut self, e: &mut Engine, rng: &mut MsvcRand) {
+    pub fn apply(&mut self, e: &mut Engine, rng: &mut MsvcRand, cache: &mut MapCache) {
         if (e.w, e.h) != (self.w, self.h) {
             self.resize(e.w, e.h);
         }
         if self.map.is_empty() {
             return;
         }
+        if !self.built && self.row == 0 {
+            let key = self.key();
+            if let Some(base) = cache.get(&key) {
+                for (i, &b) in base.iter().enumerate() {
+                    let (x, y) = (i as i32 % self.w, i as i32 / self.w);
+                    let (sx, sy) = self.jitter(x, y, b, rng);
+                    self.store(x, y, sx, sy);
+                }
+                self.row = self.h;
+                self.built = true;
+            }
+        }
         while !self.built {
             self.build_rows(rng);
+            if self.built {
+                cache.insert(self.key(), core::mem::take(&mut self.rec));
+            }
         }
         core::mem::swap(&mut e.a, &mut e.b);
         for (d, &m) in e.a.iter_mut().zip(&self.map) {
@@ -132,17 +200,16 @@ impl Movement {
 
     /// 0x4b8bf605: up to three rows of the map.
     fn build_rows(&mut self, rng: &mut MsvcRand) {
+        if self.row == 0 {
+            self.rec.clear();
+        }
         for _ in 0..3 {
             let y = self.row;
             for x in 0..self.w {
-                let (mut sx, mut sy) = self.displace(x, y, rng);
-                if sx < 0 || sx >= self.w {
-                    sx = if self.keep_oob { x } else { self.oob.0 };
-                }
-                if sy < 0 || sy >= self.h {
-                    sy = if self.keep_oob { y } else { self.oob.1 };
-                }
-                self.map[(self.w * y + x) as usize] = self.w * sy + sx;
+                let b = self.base(x, y);
+                self.rec.push(b);
+                let (sx, sy) = self.jitter(x, y, b, rng);
+                self.store(x, y, sx, sy);
             }
             self.row += 1;
             if self.row >= self.h {
@@ -150,6 +217,51 @@ impl Movement {
                 return;
             }
         }
+    }
+
+    /// Base positions only (no jitter, no map), up to `rows` rows; true when done.
+    pub fn build_base_rows(&mut self, rows: usize) -> bool {
+        for _ in 0..rows {
+            if self.row >= self.h {
+                break;
+            }
+            let y = self.row;
+            for x in 0..self.w {
+                let b = self.base(x, y);
+                self.rec.push(b);
+            }
+            self.row += 1;
+        }
+        self.row >= self.h
+    }
+
+    pub fn take_base(&mut self) -> Vec<(i32, i32)> {
+        core::mem::take(&mut self.rec)
+    }
+
+    /// The bounds check of 0x4b8bf605 and the store of 0x4b8bf515: each axis that
+    /// leaves the surface keeps the pixel's own coordinate or takes +0x120/+0x124.
+    fn store(&mut self, x: i32, y: i32, mut sx: i32, mut sy: i32) {
+        if sx < 0 || sx >= self.w {
+            sx = if self.keep_oob { x } else { self.oob.0 };
+        }
+        if sy < 0 || sy >= self.h {
+            sy = if self.keep_oob { y } else { self.oob.1 };
+        }
+        self.map[(self.w * y + x) as usize] = self.w * sy + sx;
+    }
+
+    /// The end of `CSwirlShift`'s displacement: a random ±2 jitter, away from the
+    /// centre or towards it. `rand()` is called for every pixel. Other classes have
+    /// none.
+    fn jitter(&self, x: i32, y: i32, (sx, sy): (i32, i32), rng: &mut MsvcRand) -> (i32, i32) {
+        if self.kind != Kind::Swirl {
+            return (sx, sy);
+        }
+        let d = rng.rand() % 4 - 2;
+        let sy = sy + if y < self.cy { -d } else { d };
+        let sx = sx + if x < self.cx { -d } else { d };
+        (sx, sy)
     }
 
     /// 0x4b8bf7de: the angle and distance of (x, y) seen from the centre.
@@ -168,8 +280,9 @@ impl Movement {
         ((self.w - self.cx) - x, (self.h - self.cy) - y)
     }
 
-    /// Vtable +0x20: where pixel (x, y) takes its colour from.
-    fn displace(&self, x: i32, y: i32, rng: &mut MsvcRand) -> (i32, i32) {
+    /// Vtable +0x20: where pixel (x, y) takes its colour from, before
+    /// [`Movement::jitter`].
+    fn base(&self, x: i32, y: i32) -> (i32, i32) {
         let p = &self.params;
         match self.kind {
             // 0x4b8c5a6e: a constant offset.
@@ -233,19 +346,13 @@ impl Movement {
             }
             Kind::Swirl => {
                 // 0x4b8c683d: offset by a sine/cosine of the other coordinate, then a
-                // wavy rotation, then a random ±2 jitter away from (or towards) the
-                // centre: rand() is called for every pixel.
-                let mut nx = x + ftol(fsin(p[2] * SIX_28 / self.h as f64 * y as f64).fmul(p[1]));
+                // wavy rotation (then the jitter).
+                let nx = x + ftol(fsin(p[2] * SIX_28 / self.h as f64 * y as f64).fmul(p[1]));
                 let ny = y + ftol(fcos(p[2] * SIX_28 / self.w as f64 * x as f64).fmul(p[1]));
                 let (theta, r) = self.polar(nx, ny);
                 let theta = theta + p[0];
                 let r = r - fsin(theta * p[2]).fmul(p[1]);
-                let (cx, mut cy) = self.cartesian(theta, r);
-                nx = cx;
-                let d = rng.rand() % 4 - 2;
-                cy += if y < self.cy { -d } else { d };
-                nx += if x < self.cx { -d } else { d };
-                (nx, cy)
+                self.cartesian(theta, r)
             }
             Kind::Twirlocity => {
                 // 0x4b8c69f0: rotate by dbl2·cos(π·dbl1·v), v = r/(h/2) (dbl3 == 0)

@@ -56,4 +56,8 @@ pub trait Visualization {
     fn select_preset(&mut self, _index: usize) -> bool {
         false
     }
+    /// Spare-time work that never changes the output, such as building data a
+    /// later preset switch would otherwise compute all at once. Hosts call it after
+    /// each frame; one call does about a millisecond of work.
+    fn idle(&mut self) {}
 }

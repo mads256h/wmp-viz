@@ -3,7 +3,7 @@
 Ported as `wmpvis_core::wmp::Battery` (`crates/wmpvis-core/src/wmp/battery/`): the engine, every movement and
 effect the stock presets use (all but `CGalaxy`, which no stock preset uses). All 25 stock presets are
 pixel-exact against the original under the harness at the default 384×288 (see "Verification"). Randomization
-(preset 0) and transitions between movements are not ported yet.
+(preset 0) and its transitions between movements are not ported yet.
 
 Offsets are from the **object** unless noted. The engine E sits at obj+4 and its offsets are given from E.
 `IWMPEffects` sits at obj+0xcf8.
@@ -195,6 +195,17 @@ Vtable: [2] parameters changed, [3] randomize, [5] resize (0x4b8bffcb), [6] buil
   off-surface coordinate is replaced as +0x11c says. Then `map[y·w + x] = sy·w + sx` (0x4b8bf515). While a
   transition is running, 0x4b8bf515 also fills the 18 transition maps by interpolating from the previous
   movement's map with `ftol(k · 0.0526…)`. That path is **not ported**.
+- **Transitions happen only in Randomization.** Its "new movement" (0x4b8c3d69) picks a random movement other
+  than the current one, resizes it with E+0x3a (transitions on) as the third argument, randomizes it, and sets
+  its previous movement (+0x128, 0x4b8bff85) to the current one. The preset's render then builds it 3 rows a
+  frame through +0x61c (vt+0x18), and 0x4b8bf515 fills the transition maps as the rows go. A **stock preset
+  switch never transitions**: load (0x4b8c43ae) makes the new movement current at once, and Prepare builds its
+  whole map on the next frame.
+- **The port's map cache** (not in the original): a full build at 384×288 costs 30–60 ms of x87 emulation, so a
+  switch would stall. Every movement's displacement except Swirl's final jitter is deterministic, so the port
+  caches each pixel's base source position by class, parameters and size (`MapCache`). A cached build only
+  applies the jitter (with the same `rand()` calls) and the bounds check. `idle` builds the base maps of the
+  presets near the current one ahead of time, 6 rows a call.
 - **Apply (0x4b8c016f):**
   1. Prepare.
   2. Swap A and B.
@@ -394,7 +405,6 @@ Every other stock preset (2–25, `bat-pN`: sa-mix, 360 frames each) is identica
 Not covered yet:
 
 - Randomization;
-- preset switches (transitions);
 - other resolutions;
 - the help and info text.
 
