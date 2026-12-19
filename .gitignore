@@ -17,3 +17,7 @@ symbols/
 # Local tool state
 .rea/
 .wine/
+
+# Build outputs and harness captures
+build/
+captures/
