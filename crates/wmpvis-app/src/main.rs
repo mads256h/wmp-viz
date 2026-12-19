@@ -20,18 +20,20 @@ use winit::window::{Fullscreen, Window, WindowId};
 use wmpvis_core::alchemy::Alchemy;
 use wmpvis_core::analysis::Analyser;
 use wmpvis_core::debug::Scope;
-use wmpvis_core::wmp::{Bars, Particle, Plenoptic, Spikes};
+use wmpvis_core::wmp::{Ambience, Bars, Particle, Plenoptic, Spikes};
 use wmpvis_core::{PlayState, TimedLevel, Visualization};
 
 const USAGE: &str = "\
 usage: wmpvis [options]
 
   --vis NAME        alchemy (default), bars (Bars and Waves), spikes, particle, plenoptic,
-                    or scope (debug view of the audio data)
+                    ambience, or scope (debug view of the audio data)
   --preset N        start with preset N (Bars and Waves: 0 Bars, 1 Ocean Mist, 2 Fire Storm, 3 Scope;
                     Spikes: 0 Spike, 1 Amoeba; Particle: 0 Particle, 1 Rotating Particle;
                     Plenoptic: 0 Random, 1 Smokey Circles, 2 Smokey Lines, 3 Vox, 4 Flame, 5 Fountain,
-                    6 Spyro)
+                    6 Spyro; Ambience: 0 Random, 1 Swirl, 2 Warp, 3 Anon, 4 Falloff, 5 Water,
+                    6 Bubble, 7 Dizzy, 8 Windmill, 9 Niagara, 10 Blender, 11 X Marks the Spot,
+                    12 Down the Drain, 13 Thingus)
   --seed N          seed for the visualization's rand() (default: current time, like the original)
   --effects LIST    Alchemy: only use these effects (registry indices, e.g. 0,4 = Shift + SuperStar;
                     0 Shift, 3 WonderWave, 4 SuperStar, 5 BassBounce, 6 AtomBalls). A debugging aid
@@ -52,12 +54,20 @@ enum VisKind {
     Spikes,
     Particle,
     Plenoptic,
+    Ambience,
     Scope,
 }
 
 impl VisKind {
-    const ALL: [VisKind; 6] =
-        [VisKind::Alchemy, VisKind::Bars, VisKind::Spikes, VisKind::Particle, VisKind::Plenoptic, VisKind::Scope];
+    const ALL: [VisKind; 7] = [
+        VisKind::Alchemy,
+        VisKind::Bars,
+        VisKind::Spikes,
+        VisKind::Particle,
+        VisKind::Plenoptic,
+        VisKind::Ambience,
+        VisKind::Scope,
+    ];
 
     fn create(self, seed: u32, effects: Option<u32>, preset: usize) -> Box<dyn Visualization> {
         match self {
@@ -98,6 +108,15 @@ impl VisKind {
                 p.media_info(2);
                 p.select_preset(preset);
                 Box::new(p)
+            }
+            VisKind::Ambience => {
+                // Palette changes and Random's picks come from rand(); Random reseeds it
+                // with time().
+                let mut a = Ambience::with_rand_state(seed);
+                a.set_time(seed);
+                a.media_info(2);
+                a.select_preset(preset);
+                Box::new(a)
             }
             VisKind::Scope => Box::new(Scope::new(384, 288)),
         }
@@ -140,6 +159,7 @@ fn parse_args() -> Result<Option<Options>, String> {
                     "spikes" => VisKind::Spikes,
                     "particle" => VisKind::Particle,
                     "plenoptic" => VisKind::Plenoptic,
+                    "ambience" => VisKind::Ambience,
                     "scope" => VisKind::Scope,
                     v => return Err(format!("unknown visualization {v:?}")),
                 }
