@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use wmpvis_core::alchemy::Alchemy;
-use wmpvis_core::wmp::{Bars, Particle, Plenoptic, Spikes};
+use wmpvis_core::wmp::{Ambience, Bars, Particle, Plenoptic, Spikes};
 use wmpvis_core::{PlayState, TimedLevel, Visualization};
 
 struct Args {
@@ -214,6 +214,7 @@ enum Vis {
     Spikes(Box<Spikes>),
     Particle(Box<Particle>),
     Plenoptic(Box<Plenoptic>),
+    Ambience(Box<Ambience>),
 }
 
 impl Vis {
@@ -224,6 +225,7 @@ impl Vis {
             Vis::Spikes(v) => v.as_mut(),
             Vis::Particle(v) => v.as_mut(),
             Vis::Plenoptic(v) => v.as_mut(),
+            Vis::Ambience(v) => v.as_mut(),
         }
     }
 }
@@ -283,6 +285,18 @@ fn run(args: Args) -> Result<bool, String> {
                 return Err(format!("bad preset {preset}"));
             }
             Vis::Plenoptic(Box::new(p))
+        }
+        "ambience" => {
+            if (w, h) != (256, 192) {
+                return Err("ambience captures must be 256x192".into());
+            }
+            let mut a = Ambience::new();
+            a.set_time(seed); // the hooked time() that Random seeds rand() with
+            a.media_info(meta_num(&meta, "channels").unwrap_or(2));
+            if preset >= 0 && !a.set_preset(preset) {
+                return Err(format!("bad preset {preset}"));
+            }
+            Vis::Ambience(Box::new(a))
         }
         _ => return Err(format!("unsupported visualization {name:?}")),
     };

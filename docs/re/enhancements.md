@@ -112,3 +112,21 @@ See `docs/re/wmp-plenoptic.md`.
 | **Random's picks**: Spyro calls no `rand()`, so from a fresh `rand()` state the first two picks are both Spyro (41 % 6 = 18467 % 6 = 5) | the same effect twice in a row | re-pick when unchanged |
 | **Spyro's emission steps with `ftol(level/5)`** (1 to 4 pairs a frame, frame-rate dependent like every emitter) | density depends on the frame rate | emit per second |
 
+
+## Ambience (wmp.dll, `wmpvis_core::wmp::Ambience`)
+
+See `docs/re/wmp-ambience.md`.
+
+| quirk / bug | effect | fix idea |
+|---|---|---|
+| **`tbl[0]` and `tbl[255]` never initialised** (heap garbage; 0x2f under the harness, `Ambience::set_uninit_table_byte`) | harmless in practice (no pixel is 0 or 255 once the surfaces exist), but `ring(1)` copies it into `ring[0..5]` | write 1 and 254 |
+| **Fixed 256×192** (registry `Assault_Resolution` offers up to 512×384), stretched with COLORONCOLOR | blocky picture | expose the resolution; filtered scaling |
+| **Unclipped drawing**: `scope` uses the unclipped `line`, polar's dots are unclipped `put`s | scopes with large amplitude (Falloff, Dizzy) wrap into the next or previous row and can write outside the surface on the first and last rows | clip, or use `cline` |
+| **Beat peaks wrap**: after a beat both peaks get +10 as a byte, so a peak of 246..255 becomes 0..9 | the next frame is almost always a beat again (double beats on loud bass) | saturate at 255 |
+| **Blur leaves the destination border stale** and the presets swap afterwards | edges show the frame before last unless the preset redraws them | copy or fade the border too |
+| **Down the Drain's `tbl(1, 0xfe, 0xff)`** maps everything to 1 | its border pass just paints the edges colour 1 (probably meant as a fade) | a real fade amount |
+| **drip's step is `(L/256)/L`**, i.e. always 1/256 | the length factor cancels out | — (harmless) |
+| **curve/polar mix precisions**: channel 0 uses the 80-bit sine and (in curve) a float-rounded level, channel 1 the stored double | the two halves are not exact mirrors (±1 px) | use one precision |
+| **M3 (Falloff) has no radius check**, M5 (Bubble) leaves pixels outside `cy−10` unmapped and would leave the whole map unset when `cy ≤ 10` | negative radii sample the mirrored point | clamp / guard |
+| **Random seeds `rand()` with `time()`** every time it is selected | the sequence repeats for selections within the same second, and reseeds the process-wide `rand()` other visualizations share | own generator |
+| **The +0x220 variant** (other map slots and constants) is never used under GDI | dead code | offer its maps as extra presets |
