@@ -29,6 +29,8 @@ usage: wmpvis [options]
   --seed N          seed for the visualization's rand() (default: current time, like the original)
   --effects LIST    Alchemy: only use these effects (registry indices, e.g. 0,4 = Shift + SuperStar;
                     0 Shift, 3 WonderWave, 4 SuperStar, 5 BassBounce, 6 AtomBalls). A debugging aid
+  --bass-bounce     enhancement: zoom in on the bass as Alchemy's BassBounce intended (WMP9 never
+                    showed it; see docs/re/alchemy-bassbounce.md)
   --fps F           render rate (default 30)
   --mic             capture the default input device instead of what is playing
   --device TEXT     capture the first input device whose name or id contains TEXT
@@ -70,6 +72,8 @@ struct Options {
     seed: Option<u32>,
     /// Bit mask of Alchemy registry indices to keep.
     effects: Option<u32>,
+    /// Enhancement: apply BassBounce's zoom, which the original never showed.
+    bass_bounce: bool,
     fps: f64,
     source: Source,
     verbose: bool,
@@ -80,6 +84,7 @@ fn parse_args() -> Result<Option<Options>, String> {
         vis: VisKind::Alchemy,
         seed: None,
         effects: None,
+        bass_bounce: false,
         fps: 30.0,
         source: Source::Playback,
         verbose: false,
@@ -96,6 +101,7 @@ fn parse_args() -> Result<Option<Options>, String> {
                 }
             }
             "--seed" => o.seed = Some(value()?.parse().map_err(|_| "bad --seed")?),
+            "--bass-bounce" => o.bass_bounce = true,
             "--effects" => {
                 let mut mask = 0u32;
                 for part in value()?.split(',') {
@@ -267,7 +273,8 @@ impl App {
                 return;
             }
         };
-        g.scaler.blit(self.vis.frame(), &mut buf, w.get() as usize, h.get() as usize);
+        let zoom = if self.options.bass_bounce { self.vis.zoom_rect() } else { None };
+        g.scaler.blit(self.vis.frame(), zoom, &mut buf, w.get() as usize, h.get() as usize);
         if let Err(e) = buf.present() {
             eprintln!("present: {e}");
         }

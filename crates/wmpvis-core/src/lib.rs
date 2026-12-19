@@ -32,4 +32,10 @@ pub trait Visualization {
     /// The image to display. Its size is the visualization's internal resolution,
     /// which the host scales to the window.
     fn frame(&self) -> &Surface;
+    /// The part of [`frame`](Self::frame) to show instead of all of it, as
+    /// (left, top, right, bottom). Only Alchemy's BassBounce sets one, and the
+    /// original never used it, so hosts show it only as an enhancement.
+    fn zoom_rect(&self) -> Option<[i32; 4]> {
+        None
+    }
 }
