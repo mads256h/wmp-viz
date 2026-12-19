@@ -38,7 +38,8 @@ It renders at a fixed 30 fps (`--fps`), like the web page, and turns PCM into
 algorithm, so both hosts feed the same data; WMP's own analysis is still to be
 reverse engineered). Visualizations only render while audio arrives, like WMP
 when paused. Keys: V next visualization, F / F11 / double click fullscreen,
-Esc leave fullscreen, Q quit. `--verbose` prints what the visualization is fed.
+Esc leave fullscreen, Q quit. `--verbose` prints what the visualization is fed;
+`--effects 0,4` limits Alchemy to some effects (here Shift + SuperStar), like the harness option.
 
 In the Nix shell, `LD_LIBRARY_PATH` points at the Wayland/X11 libraries winit loads at runtime.
 
