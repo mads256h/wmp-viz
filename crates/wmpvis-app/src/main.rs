@@ -20,14 +20,15 @@ use winit::window::{Fullscreen, Window, WindowId};
 use wmpvis_core::alchemy::Alchemy;
 use wmpvis_core::analysis::Analyser;
 use wmpvis_core::debug::Scope;
-use wmpvis_core::wmp::Bars;
+use wmpvis_core::wmp::{Bars, Spikes};
 use wmpvis_core::{PlayState, TimedLevel, Visualization};
 
 const USAGE: &str = "\
 usage: wmpvis [options]
 
-  --vis NAME        alchemy (default), bars (Bars and Waves) or scope (debug view of the audio data)
-  --preset N        start with preset N (Bars and Waves: 0 Bars, 1 Ocean Mist, 2 Fire Storm, 3 Scope)
+  --vis NAME        alchemy (default), bars (Bars and Waves), spikes, or scope (debug view of the audio data)
+  --preset N        start with preset N (Bars and Waves: 0 Bars, 1 Ocean Mist, 2 Fire Storm, 3 Scope;
+                    Spikes: 0 Spike, 1 Amoeba)
   --seed N          seed for the visualization's rand() (default: current time, like the original)
   --effects LIST    Alchemy: only use these effects (registry indices, e.g. 0,4 = Shift + SuperStar;
                     0 Shift, 3 WonderWave, 4 SuperStar, 5 BassBounce, 6 AtomBalls). A debugging aid
@@ -45,11 +46,12 @@ keys: V next visualization, P next preset, F / F11 / double click fullscreen, Es
 enum VisKind {
     Alchemy,
     Bars,
+    Spikes,
     Scope,
 }
 
 impl VisKind {
-    const ALL: [VisKind; 3] = [VisKind::Alchemy, VisKind::Bars, VisKind::Scope];
+    const ALL: [VisKind; 4] = [VisKind::Alchemy, VisKind::Bars, VisKind::Spikes, VisKind::Scope];
 
     fn create(self, seed: u32, effects: Option<u32>, preset: usize) -> Box<dyn Visualization> {
         match self {
@@ -71,6 +73,12 @@ impl VisKind {
                 b.media_info(2); // the capture is always stereo
                 b.select_preset(preset);
                 Box::new(b)
+            }
+            VisKind::Spikes => {
+                let mut s = Spikes::new(384, 288);
+                s.media_info(2);
+                s.select_preset(preset);
+                Box::new(s)
             }
             VisKind::Scope => Box::new(Scope::new(384, 288)),
         }
@@ -110,6 +118,7 @@ fn parse_args() -> Result<Option<Options>, String> {
                 o.vis = match value()?.as_str() {
                     "alchemy" => VisKind::Alchemy,
                     "bars" => VisKind::Bars,
+                    "spikes" => VisKind::Spikes,
                     "scope" => VisKind::Scope,
                     v => return Err(format!("unknown visualization {v:?}")),
                 }

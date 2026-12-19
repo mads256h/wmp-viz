@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use wmpvis_core::alchemy::Alchemy;
-use wmpvis_core::wmp::Bars;
+use wmpvis_core::wmp::{Bars, Spikes};
 use wmpvis_core::{PlayState, TimedLevel, Visualization};
 
 struct Args {
@@ -103,17 +103,8 @@ fn alchemy_setup(vis: &mut Alchemy, meta: &HashMap<String, String>, w: usize, h:
 /// Applies the harness's `--set` calls (`set[0xOFF]=0xVAL -> 0xHR` lines in meta.txt,
 /// in order) to Bars and Waves' settings.
 fn bars_setters(b: &mut Bars, meta_text: &HashMap<String, String>) -> Result<(), String> {
-    let mut calls: Vec<(u32, u32)> = Vec::new();
-    for (k, v) in meta_text {
-        if let Some(off) = k.strip_prefix("set[0x").and_then(|k| k.strip_suffix(']')) {
-            let off = u32::from_str_radix(off, 16).map_err(|_| format!("meta.txt: bad {k}"))?;
-            let val = v.split(' ').next().unwrap_or("").trim_start_matches("0x");
-            calls.push((off, u32::from_str_radix(val, 16).map_err(|_| format!("meta.txt: bad {k}"))?));
-        }
-    }
-    calls.sort(); // a HashMap loses the order; tests set each property once.
     let s = &mut b.settings;
-    for (off, val) in calls {
+    for (off, val) in setter_calls(meta_text)? {
         let f = f32::from_bits(val);
         let i = val as i32;
         match off {
@@ -129,6 +120,32 @@ fn bars_setters(b: &mut Bars, meta_text: &HashMap<String, String>) -> Result<(),
             0x80 => s.gain = f,
             0x88 => s.fade_step = i,
             0x90 => s.fade = i,
+            _ => return Err(format!("unsupported setter 0x{off:x}")),
+        }
+    }
+    Ok(())
+}
+
+/// The harness's `--set` calls, `set[0xOFF]=0xVAL -> 0xHR` lines in meta.txt.
+fn setter_calls(meta_text: &HashMap<String, String>) -> Result<Vec<(u32, u32)>, String> {
+    let mut calls: Vec<(u32, u32)> = Vec::new();
+    for (k, v) in meta_text {
+        if let Some(off) = k.strip_prefix("set[0x").and_then(|k| k.strip_suffix(']')) {
+            let off = u32::from_str_radix(off, 16).map_err(|_| format!("meta.txt: bad {k}"))?;
+            let val = v.split(' ').next().unwrap_or("").trim_start_matches("0x");
+            calls.push((off, u32::from_str_radix(val, 16).map_err(|_| format!("meta.txt: bad {k}"))?));
+        }
+    }
+    calls.sort(); // a HashMap loses the order; tests set each property once.
+    Ok(calls)
+}
+
+/// `--set` calls for Spikes (see `bars_setters`).
+fn spikes_setters(s: &mut Spikes, meta: &HashMap<String, String>) -> Result<(), String> {
+    for (off, val) in setter_calls(meta)? {
+        match off {
+            0x30 => s.settings.dots = val != 0,
+            0x38 => s.settings.decay = f32::from_bits(val),
             _ => return Err(format!("unsupported setter 0x{off:x}")),
         }
     }
@@ -156,6 +173,7 @@ fn write_ppm(path: &Path, w: usize, h: usize, px: impl Iterator<Item = u32>) -> 
 enum Vis {
     Alchemy(Box<Alchemy>),
     Bars(Box<Bars>),
+    Spikes(Box<Spikes>),
 }
 
 impl Vis {
@@ -163,6 +181,7 @@ impl Vis {
         match self {
             Vis::Alchemy(v) => v.as_mut(),
             Vis::Bars(v) => v.as_mut(),
+            Vis::Spikes(v) => v.as_mut(),
         }
     }
 }
@@ -186,18 +205,29 @@ fn run(args: Args) -> Result<bool, String> {
         "alchemy" => Vis::Alchemy(Box::new(Alchemy::new(seed))),
         "bars" => {
             let mut b = Bars::new(w, h);
-            b.media_info(2); // the harness's MediaInfo(2, 44100, ...)
+            b.media_info(meta_num(&meta, "channels").unwrap_or(2)); // MediaInfo(channels, 44100, ...)
             if preset >= 0 && !b.set_preset(preset) {
                 return Err(format!("bad preset {preset}"));
             }
             bars_setters(&mut b, &meta)?;
             Vis::Bars(Box::new(b))
         }
+        "spikes" => {
+            let mut s = Spikes::new(w, h);
+            s.media_info(meta_num(&meta, "channels").unwrap_or(2));
+            if preset >= 0 && !s.set_preset(preset) {
+                return Err(format!("bad preset {preset}"));
+            }
+            spikes_setters(&mut s, &meta)?;
+            Vis::Spikes(Box::new(s))
+        }
         _ => return Err(format!("unsupported visualization {name:?}")),
     };
     if let Vis::Alchemy(a) = &mut vis {
         alchemy_setup(a, &meta, w, h)?;
     }
+    let repeat_every: usize =
+        meta.get("repeat_every").map(|_| meta_num(&meta, "repeat_every")).transpose()?.unwrap_or(0);
     let paint_every: usize = meta.get("paint").map(|_| meta_num(&meta, "paint")).transpose()?.unwrap_or(0);
     if let Some(out) = &args.out {
         fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -210,7 +240,8 @@ fn run(args: Args) -> Result<bool, String> {
     let (mut identical, mut first_diff) = (0usize, None);
     for f in 0..n {
         let raw = &levels[f * TimedLevel::RAW_LEN..][..TimedLevel::RAW_LEN];
-        let tl = TimedLevel::from_raw(raw, PlayState::Playing, (f as f64 * 10_000_000.0 / fps) as i64);
+        let tf = if repeat_every > 0 && f > 0 && f % repeat_every == 0 { f - 1 } else { f };
+        let tl = TimedLevel::from_raw(raw, PlayState::Playing, (tf as f64 * 10_000_000.0 / fps) as i64);
         if let Vis::Alchemy(a) = &mut vis
             && paint_every > 0
             && f >= 1

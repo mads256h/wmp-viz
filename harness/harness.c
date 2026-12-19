@@ -35,12 +35,14 @@
 
 /* creator: for wmp.dll, whose DllGetClassObject refuses these CLSIDs, the ATL object map's
  * CreateInstance (table at 0x4b9b1b98: CLSID*, creator, UpdateRegistry), called directly. */
-typedef struct { const char *name; const char *dll; CLSID clsid; DWORD creator; } KnownVis;
+/* fx_off: where IWMPEffects sits in the object (whose +0 is the property interface --set calls),
+ * when known. */
+typedef struct { const char *name; const char *dll; CLSID clsid; DWORD creator; int fx_off; } KnownVis;
 
 static const KnownVis g_known[] = {
     {"alchemy",   "mpvis.dll", {0x0AA02E8D, 0xF851, 0x4CB0, {0x9F, 0x64, 0xBB, 0xA9, 0xBE, 0x7A, 0x98, 0x3D}}},
-    {"bars",      "wmp.dll",   {0x48501FF0, 0xF6A9, 0x11D2, {0x94, 0x35, 0x00, 0xA0, 0xC9, 0x2A, 0x2F, 0x2D}}, 0x4b8cb3ea},
-    {"spikes",    "wmp.dll",   {0x4B657E70, 0x08EF, 0x11D3, {0x94, 0x47, 0x00, 0xA0, 0xC9, 0x2A, 0x2F, 0x2D}}, 0x4b8d45a7},
+    {"bars",      "wmp.dll",   {0x48501FF0, 0xF6A9, 0x11D2, {0x94, 0x35, 0x00, 0xA0, 0xC9, 0x2A, 0x2F, 0x2D}}, 0x4b8cb3ea, 0x10},
+    {"spikes",    "wmp.dll",   {0x4B657E70, 0x08EF, 0x11D3, {0x94, 0x47, 0x00, 0xA0, 0xC9, 0x2A, 0x2F, 0x2D}}, 0x4b8d45a7, 0x4},
     {"particle",  "wmp.dll",   {0x61180810, 0xEF20, 0x11D2, {0x94, 0x31, 0x00, 0xA0, 0xC9, 0x2A, 0x2F, 0x2D}}, 0x4b8cd670},
     {"ambience",  "wmp.dll",   {0x9CA6AD35, 0xA548, 0x4C7B, {0x8E, 0x0A, 0xEF, 0x29, 0x74, 0x8F, 0xAA, 0x16}}, 0x4b63aa69},
     {"plenoptic", "wmp.dll",   {0x607C27E9, 0xAB27, 0x11D3, {0xA1, 0x16, 0xA0, 0xEA, 0x50, 0xC1, 0x08, 0x01}}, 0x4b8ced34},
@@ -61,7 +63,7 @@ static struct {
     const char *setters;      /* OFF=VAL[,..]: wmp.dll property setters to call after the preset */
     const char *peek;         /* OFF:LEN[,OFF:LEN..]: interface-relative bytes dumped after each frame */
     unsigned fpucw;           /* x87 control word to render with */
-    int frames, width, height, preset, bmp_every, trace_rand, alchemy_check, paint;
+    int frames, width, height, preset, bmp_every, trace_rand, alchemy_check, paint, channels, repeat_every;
     double fps;
     unsigned seed;
 } opt = {
@@ -73,6 +75,7 @@ static struct {
     .width = 384,
     .height = 288,
     .preset = -1,
+    .channels = 2,
     .bmp_every = 30,
     .fps = 30.0,
     .seed = 12345,
@@ -353,6 +356,8 @@ static void usage(void) {
         "  --fps F           virtual frames per second (default 30)\n"
         "  --seed S          value returned by time(), i.e. the srand seed (default 12345)\n"
         "  --preset N        SetCurrentPreset(N) before rendering\n"
+        "  --channels N      channel count passed to MediaInfo (default 2)\n"
+        "  --repeat-every N  every Nth frame repeats the previous frame's time stamp\n"
         "  --levels FILE     read 4096-byte level frames instead of synthesizing\n"
         "  --crt PATH        bind the DLL's msvcrt.dll imports to this (renamed) native msvcrt\n"
         "  --fpucw CW        x87 control word (default 0x027F, the Windows default)\n"
@@ -388,6 +393,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--effects")) opt.effects = v;
         else if (!strcmp(a, "--peek")) opt.peek = v;
         else if (!strcmp(a, "--set")) opt.setters = v;
+        else if (!strcmp(a, "--channels")) opt.channels = atoi(v);
+        else if (!strcmp(a, "--repeat-every")) opt.repeat_every = atoi(v);
         else if (!strcmp(a, "--paint")) opt.paint = atoi(v);
         else if (!strcmp(a, "--fpucw")) opt.fpucw = (unsigned)strtoul(v, NULL, 0);
         else if (!strcmp(a, "--frames")) opt.frames = atoi(v);
@@ -530,7 +537,9 @@ int main(int argc, char **argv) {
 
     /* What WMP does on media change. */
     BSTR title = SysAllocString(L"wmp-viz harness");
-    fx->lpVtbl->MediaInfo(fx, 2, 44100, title);
+    fx->lpVtbl->MediaInfo(fx, opt.channels, 44100, title);
+    fprintf(meta, "channels=%d\n", opt.channels);
+    if (opt.repeat_every > 0) fprintf(meta, "repeat_every=%d\n", opt.repeat_every);
     SysFreeString(title);
     if (opt.preset >= 0) {
         hr = fx->lpVtbl->SetCurrentPreset(fx, opt.preset);
@@ -539,8 +548,8 @@ int main(int argc, char **argv) {
     for (const char *p = opt.setters; p && *p; ) {
         char *end;
         unsigned long off = strtoul(p, &end, 0), val = *end == '=' ? strtoul(end + 1, &end, 0) : 0;
-        if (!kv->creator || off < 0x1c || off % 4) { fprintf(stderr, "bad --set %s\n", opt.setters); return 2; }
-        void **obj = (void **)((BYTE *)fx - 0x10);
+        if (!kv->fx_off || off < 0x1c || off % 4) { fprintf(stderr, "bad --set %s\n", opt.setters); return 2; }
+        void **obj = (void **)((BYTE *)fx - kv->fx_off);
         HRESULT (WINAPI *set)(void *, unsigned long) = ((void ***)obj)[0][off / 4];
         hr = set(obj, val);
         fprintf(meta, "set[0x%lx]=0x%lx -> 0x%08lx\n", off, val, hr);
@@ -579,7 +588,10 @@ int main(int argc, char **argv) {
             synth_levels(f, &tl);
         }
         tl.state = play_state;
-        tl.timeStamp = (LONGLONG)((double)f * 10000000.0 / opt.fps);
+        {
+            int tf = opt.repeat_every > 0 && f > 0 && f % opt.repeat_every == 0 ? f - 1 : f;
+            tl.timeStamp = (LONGLONG)((double)tf * 10000000.0 / opt.fps);
+        }
         fwrite(&tl, 4096, 1, flevels);
 
         unsigned long r0 = g_rand_calls;

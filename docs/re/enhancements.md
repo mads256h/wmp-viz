@@ -67,3 +67,15 @@ See `docs/re/wmp-bars.md`.
 | **Scope and dots read only the left channel**; dots start at column 1 and stop at column 1023 | the right channel is ignored; wide windows get a partial dot plot | draw both channels; scale to the width |
 | **First frame skipped when its time stamp is 0** (the "last time" starts at 0) | one frame late at the start of the stream | start "last time" at an impossible value |
 | **Dirty-rectangle presentation** into a window DC repaints outside the drawn area only every 250 ms | old content can linger up to 250 ms outside the drawn area when drawing into a window (not in the port, which models a memory DC) | — |
+
+## Spikes (wmp.dll, `wmpvis_core::wmp::Spikes`)
+
+See `docs/re/wmp-spikes.md`.
+
+| quirk / bug | effect | fix idea |
+|---|---|---|
+| **Reads the waveform**, only its first 256 of 1024 samples, halved | the rays follow ~6 ms of raw signal, not frequencies; most of each frame's audio is ignored | use all samples (or the spectrum) across the 256 rays |
+| **Decay is unbounded**: the stored level keeps falling by `decay` every frame, far below the 64 floor it reports | after a few frames any sample beats the stored level, so rays follow the raw waveform (including below-centre samples, < 64) and the "decay" only shows right after a peak | clamp the stored level at 64 |
+| **Colour wraps**: each colour channel is `c − 180 + 4v`, capped at 255 but not floored | "Spike" (`#010000`) cycles its red through 77…255, 0…255 as levels rise instead of fading in | clamp at 0 |
+| **Repeated frames skip the 64 floor** (they draw `ftol(stored)`) | paused or repeated frames show different (shorter) rays than live ones | apply the same floor |
+| **Rays cover [0, π)**: 256 steps of π/256 starting at 0 | mono: the rightward ray is drawn twice, the leftward one never; stereo leaves a gap on the left | 257 rays, or offset by half a step |
