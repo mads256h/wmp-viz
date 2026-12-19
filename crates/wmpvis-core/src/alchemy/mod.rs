@@ -81,4 +81,9 @@ impl Visualization for Alchemy {
     fn frame(&self) -> &Surface {
         self.render_data.front()
     }
+
+    fn zoom_rect(&self) -> Option<[i32; 4]> {
+        let [l, t, r, b] = self.render_data.zoom_rect;
+        (l < r && t < b).then_some([l, t, r, b])
+    }
 }
