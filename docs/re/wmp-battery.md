@@ -1,9 +1,10 @@
 # Battery (wmp.dll)
 
-Ported as `wmpvis_core::wmp::Battery` (`crates/wmpvis-core/src/wmp/battery/`). **So far only the engine and
-the components of preset 1, brightsphere** (`CDotPlane` + `CRingSpinShift`). That preset is pixel-exact against
-the original under the harness at the default 384×288 (see "Verification"). Randomization (preset 0), the other
-movements and effects, and transitions between movements are not ported yet.
+Ported as `wmpvis_core::wmp::Battery` (`crates/wmpvis-core/src/wmp/battery/`): the engine, every movement the
+stock presets use, and the effects except `CJDar` and `CJiggyScribble` (and `CGalaxy`, which no stock preset
+uses). The presets made only of ported components are pixel-exact against the original under the harness at the
+default 384×288 (see "Verification"). Randomization (preset 0) and transitions between movements are not ported
+yet.
 
 Offsets are from the **object** unless noted. The engine E sits at obj+4 and its offsets are given from E.
 `IWMPEffects` sits at obj+0xcf8.
@@ -213,6 +214,53 @@ Polar helpers:
   r' = r − inv · fr · fr; θ' = θ + dbl1 → cartesian(θ', r')
   ```
 
+### The other movements
+
+Ctors clear +0x11c (off-surface → 0) for `CRingSpinShift` and `CStretchShift`; the others keep the pixel's own
+coordinate. `CTileShift` has flags 1, so pre effects with flags 1 (the edge effects) are skipped under it. All
+intermediates are doubles; `q` is `r / (w >> 1)`.
+
+| class | displace | what |
+|---|---|---|
+| `CLinearShift` | 0x4b8c5a6e | `(x + ftol(dbl1), y + ftol(dbl2))` |
+| `CStretchShift` | 0x4b8c5f86 | `n = ftol(h·dbl2)`, `q = w < 2 ? 0 : r/(w>>1)`; `r' = r − n·q·q·q`, `θ' = q·dbl1 + θ` |
+| `CTileShift` | 0x4b8c60b1 | `t = h·dbl1` (0 → 1e-4), `inv = 1/t`; per axis (y first) `f = c − ftol(inv·c)·t`, `v = inv·f`, `c' = c − ftol(v·v·v·f)` |
+| `CStarburstShift` | 0x4b8c667d | `n = ftol(h·dbl2)`. dbl4 == 0: `q = fsin(ftol(dbl3)·θ)·q`, `r' = n·q³ + r`. Else (dbl3 == 0 is stored as 1): `ftol(θ / (6.28/dbl3))` odd → `r' = n·q³ + r`, even → `r − n·q³`. `θ' = q·dbl1 + θ` |
+| `CSwirlShift` | 0x4b8c683d | `x += ftol(fsin(dbl3·6.28/h·y)·dbl2)`, `y += ftol(fcos(dbl3·6.28/w·x)·dbl2)` (the original x, y); polar of that; `θ' = θ + dbl1`, `r' = r − fsin(θ'·dbl3)·dbl2`; cartesian; then `d = rand() % 4 − 2` is added to y and x, negated for the original y < cy and x < cx respectively. **`rand()` once per pixel.** |
+| `CTwirlocity` | 0x4b8c69f0 | `s = h·0.5f`; `v = dbl3 == 0 ? (s ≠ 0 ? r/s : 0) : (r ≠ 0 ? s/r : 0)`; `θ' = fcos(v·π·dbl1)·dbl2 + θ` |
+| `CShiitake` | 0x4b8c6bf9 | `r' = r + dbl1`; `u = cy ≠ 0 ? 2π·r'/cy : r'` (2π as f32); `θ' = fcos(u·dbl4)·dbl2 + θ + u·dbl3` |
+
+## Effects
+
+Lines are 0x4b8c2a8a (Bresenham: `x0` in `edx`, then y0, x1, y1 and the colour on the stack; x-major when
+`|dx| > |dy|`, the error steps when it exceeds the major delta) or the clamped 0x4b8c2bc1, which clamps all four
+coordinates into the surface first. The edge effects draw the border as four lines: top, right, bottom, left.
+
+| class | flags | render | what |
+|---|---|---|---|
+| `CEdgeTrace` | 1 | 0x4b8c6ef6 | `p = max((p + 1) % ftol(dbl1) + 3, 3)` (+0xb0). Dashes `f5 ff ff f5` with `f5 f5` under the middle, every dbl1 pixels, clockwise: top (from x = p), right, bottom, left; after each side `p −= side length`, and `p < 3` adds one step |
+| `CEdgeGradiant` | 1 | 0x4b8c7196 | value +0xb0 (0), direction +0xb4 (1): if the value is outside 0..=255 the direction flips, then value += direction; the border in its low byte |
+| `CCosEdgeGradiant` | 1 | 0x4b8c7271 | `φ += dbl1`, reset to 0 above 2π (f32); the border in `ftol(fcos φ · 253 + 1)` |
+| `CWaveEdge` | 1 | 0x4b8c734b | dbl1 == 0: waveform, else spectrum. Top row x < w − 1 = ch0[x % 1024], bottom row = ch1; left column y < h − 1 = ch0[y % 1024], right = ch1 |
+| `CSpectrumEdge` | 1 | 0x4b8c7464 | only if dbl2 ≠ 0, dbl3 > 0, `ftol(dbl3) ≤ 15`, `ftol(dbl2) < 1023`. `idx = (idx + 1) % ftol(dbl3)` (+0xec); `hist[idx] = Σ freq1[i + 1] + freq0[i]` for even `i < dbl2`; `c = ftol(Σ_{j < dbl3} hist[j] / (dbl3·dbl2))`; dbl1 == 0 → `255 − c`, dbl1 > 5 → `ftol(c·0.9f)` |
+| `CCircleWaveform` | 2 | 0x4b8c766f | below |
+| `CDotPlane` | 2 | 0x4b8c560b | below |
+
+### CCircleWaveform (ctor 0x4b8c88f9)
+
++0xb0 radius offset (20), +0xb4 orbit angle (f32, 0), dbl2 = 1 by default.
+
+- `R = ftol(freq0[0] · (1/256) · (h >> 1))`, used as f32.
+- For each of `ftol(dbl2)` circles k: centre (w/2, h/2), and when there is more than one, plus
+  `ftol(fcos(a)·(w >> 3))`, `ftol(fsin(a)·(w >> 3))` with `a = 2π/dbl2·k + angle`.
+- dbl3 is clamped to 1 (stored); `count = ftol(dbl3·1024)`. For i < count: `f = i / f32(count)`, `θ = f·π`.
+  Colours by `ftol(dbl1)`: 0 `|s − 128| << 1` (as a byte), 1 the sample, 2 0xff, 3 `v = ftol(f32(f)·768)`,
+  `v`, or `255 − v` when `(v/256)` is odd; other modes keep the previous colours (0 at first).
+- Channel 0: `r = R·(s0/256) + 20`, point `(ftol(fcos θ · r) + cx, ftol(r · sin θ) + cy)` with the unrounded
+  cosine. Channel 1: `(ftol(cos θ · r) + cx, cy − ftol(r · sin θ))` with the cosine stored as a double. From
+  i = 1 on, clamped lines from the previous point in each channel's colour.
+- After all circles: `angle += π/64` (f32).
+
 ## CDotPlane (0xc690 bytes, ctor 0x4b8c585d, vtable 0x4b5b8b84)
 
 This is Particle's grid (see `wmp-particle.md`) as an effect. The camera at +0xd4 is the same object (0x4b8c8c98
@@ -259,9 +307,11 @@ Run `harness --vis battery --preset 1` at 384×288 and compare with `wmpvis-refd
 The first frames show no dots because the first points are not yet in view. The palette's first fade starts on
 frame 0, and it shows from frame 2.
 
+Presets 2, 4, 8, 11, 12, 14, 16, 19, 23 and 24 (sa-mix, 360 frames each) are identical as well.
+
 Not covered yet:
 
-- other presets and components;
+- the presets that use `CJDar` or `CJiggyScribble`;
 - Randomization;
 - preset switches (transitions);
 - other resolutions;

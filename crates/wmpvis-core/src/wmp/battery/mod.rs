@@ -7,6 +7,7 @@
 //! components brightsphere uses. See `docs/re/wmp-battery.md`.
 
 mod dotplane;
+mod effects;
 mod engine;
 mod movement;
 pub mod presets;
@@ -14,6 +15,7 @@ pub mod presets;
 pub use presets::PRESETS;
 
 use dotplane::DotPlane;
+use effects::{CircleWaveform, CosEdgeGradient, EdgeGradient, EdgeTrace, SpectrumEdge, WaveEdge};
 use engine::{Engine, Fade};
 use movement::{Kind, Movement};
 
@@ -54,15 +56,90 @@ pub const PRESET_NAMES: [&str; 26] = [
 ];
 
 /// An effect a preset draws before or after its movement.
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Effect {
+    EdgeTrace,
+    EdgeGradient,
+    CosEdgeGradient,
+    WaveEdge,
+    SpectrumEdge,
+    CircleWaveform,
     DotPlane,
 }
 
 impl Effect {
     fn from_class(class: &str) -> Option<Self> {
         match class {
+            "CEdgeTrace" => Some(Effect::EdgeTrace),
+            "CEdgeGradiant" => Some(Effect::EdgeGradient),
+            "CCosEdgeGradiant" => Some(Effect::CosEdgeGradient),
+            "CWaveEdge" => Some(Effect::WaveEdge),
+            "CSpectrumEdge" => Some(Effect::SpectrumEdge),
+            "CCircleWaveform" => Some(Effect::CircleWaveform),
             "CDotPlane" => Some(Effect::DotPlane),
             _ => None,
+        }
+    }
+
+    /// +0xa8: a pre effect sharing a bit with the movement's flags is skipped.
+    fn flags(self) -> u32 {
+        match self {
+            Effect::EdgeTrace => EdgeTrace::FLAGS,
+            Effect::EdgeGradient => EdgeGradient::FLAGS,
+            Effect::CosEdgeGradient => CosEdgeGradient::FLAGS,
+            Effect::WaveEdge => WaveEdge::FLAGS,
+            Effect::SpectrumEdge => SpectrumEdge::FLAGS,
+            Effect::CircleWaveform => CircleWaveform::FLAGS,
+            Effect::DotPlane => DotPlane::FLAGS,
+        }
+    }
+}
+
+/// The engine's effect instances (one per class, shared by all presets).
+struct Effects {
+    edge_trace: EdgeTrace,
+    edge_gradient: EdgeGradient,
+    cos_edge: CosEdgeGradient,
+    wave_edge: WaveEdge,
+    spectrum_edge: SpectrumEdge,
+    circle: CircleWaveform,
+    dots: DotPlane,
+}
+
+impl Effects {
+    fn new() -> Self {
+        Self {
+            edge_trace: EdgeTrace::new(),
+            edge_gradient: EdgeGradient::new(),
+            cos_edge: CosEdgeGradient::new(),
+            wave_edge: WaveEdge::new(),
+            spectrum_edge: SpectrumEdge::new(),
+            circle: CircleWaveform::new(),
+            dots: DotPlane::new(),
+        }
+    }
+
+    fn params_mut(&mut self, fx: Effect) -> &mut [f64; 8] {
+        match fx {
+            Effect::EdgeTrace => &mut self.edge_trace.params,
+            Effect::EdgeGradient => &mut self.edge_gradient.params,
+            Effect::CosEdgeGradient => &mut self.cos_edge.params,
+            Effect::WaveEdge => &mut self.wave_edge.params,
+            Effect::SpectrumEdge => &mut self.spectrum_edge.params,
+            Effect::CircleWaveform => &mut self.circle.params,
+            Effect::DotPlane => &mut self.dots.params,
+        }
+    }
+
+    fn render(&mut self, fx: Effect, levels: &TimedLevel, e: &mut Engine) {
+        match fx {
+            Effect::EdgeTrace => self.edge_trace.render(e),
+            Effect::EdgeGradient => self.edge_gradient.render(e),
+            Effect::CosEdgeGradient => self.cos_edge.render(e),
+            Effect::WaveEdge => self.wave_edge.render(levels, e),
+            Effect::SpectrumEdge => self.spectrum_edge.render(levels, e),
+            Effect::CircleWaveform => self.circle.render(levels, e),
+            Effect::DotPlane => self.dots.render(levels, e),
         }
     }
 }
@@ -76,7 +153,7 @@ pub struct Battery {
     fade: Fade,
     /// The engine's shared component instances: effects and movements keep their
     /// state across presets.
-    dots: DotPlane,
+    fx: Effects,
     movements: Vec<Movement>,
     /// Preset+0x618: index into `movements`.
     current: Option<usize>,
@@ -110,7 +187,7 @@ impl Battery {
             rng: MsvcRand::with_seed(state),
             e: Engine::new(w, h),
             fade,
-            dots: DotPlane::new(),
+            fx: Effects::new(),
             movements: Vec::new(),
             current: None,
             pre: Vec::new(),
@@ -154,11 +231,9 @@ impl Battery {
         for (list, shifts) in [(&mut self.pre, p.pre), (&mut self.post, p.post)] {
             for s in shifts {
                 let fx = Effect::from_class(s.class).expect("supported");
-                match fx {
-                    // Parameters go in as read (OLEAUT's VariantChangeTypeEx); the
-                    // effect's "changed" hook (vtable +8) does nothing.
-                    Effect::DotPlane => self.dots.params = s.params,
-                }
+                // Parameters go in as read (OLEAUT's VariantChangeTypeEx); the
+                // effects' "changed" hook (vtable +8) does nothing.
+                *self.fx.params_mut(fx) = s.params;
                 list.push(fx);
             }
         }
@@ -187,14 +262,10 @@ impl Battery {
     fn draw_effects(&mut self, post: bool, levels: &TimedLevel) {
         let flags = self.current.map_or(0, |i| self.movements[i].flags);
         let list = if post { &self.post } else { &self.pre };
-        for fx in list {
-            match fx {
-                Effect::DotPlane => {
-                    // Pre effects sharing a bit with the movement are skipped.
-                    if post || self.dots.flags & flags == 0 {
-                        self.dots.render(levels, &mut self.e);
-                    }
-                }
+        for &fx in list {
+            // Pre effects sharing a bit with the movement are skipped.
+            if post || fx.flags() & flags == 0 {
+                self.fx.render(fx, levels, &mut self.e);
             }
         }
     }
@@ -203,7 +274,7 @@ impl Battery {
     fn frame_step(&mut self, levels: &TimedLevel) {
         self.draw_effects(false, levels);
         if let Some(i) = self.current {
-            self.movements[i].apply(&mut self.e);
+            self.movements[i].apply(&mut self.e, &mut self.rng);
         }
         self.draw_effects(true, levels);
         self.e.blur(&self.fade.ring);

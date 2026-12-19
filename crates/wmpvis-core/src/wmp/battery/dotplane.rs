@@ -19,8 +19,6 @@ struct Point {
 pub(super) struct DotPlane {
     /// +8..+0x48.
     pub params: [f64; 8],
-    /// +0xa8.
-    pub flags: u32,
     /// +0xb4, +0xb8: the size the camera was set up for.
     size: (i32, i32),
     /// +0xd4.
@@ -49,11 +47,12 @@ pub(super) struct DotPlane {
 }
 
 impl DotPlane {
+    pub const FLAGS: u32 = 2;
+
     /// Ctor 0x4b8c585d, then the reset 0x4b8c4eb0.
     pub fn new() -> Self {
         Self {
             params: [0.0; 8],
-            flags: 2,
             size: (0, 0),
             camera: Camera::new(),
             points: vec![Point::default(); STRIDE * STRIDE],
