@@ -1,6 +1,7 @@
 # WMP9 audio analysis: the Spectrum Analyzer DMO (wmp.dll)
 
-Work in progress. `wmp.dll` 9.00.00.4503, image base 0x4b5b0000, no PDB, BBT-optimized: functions are split into
+Ported bit for bit as `wmpvis_core::sa` (16- and 8-bit PCM, 1–2 channels), verified against the DLL with
+`harness/run_sa.sh` + `sadiff` (see "Harness"). `wmp.dll` 9.00.00.4503, image base 0x4b5b0000, no PDB, BBT-optimized: functions are split into
 hot and cold blocks scattered over `.text`, so follow jumps rather than reading linearly. Addresses are VAs.
 
 ## How the player gets its `TimedLevel`
@@ -23,7 +24,7 @@ module lock count++, QI. ATL interface map at 0x4b6a2098, `_InternalQueryInterfa
 | +0x00 | `IMediaObject` vtable 0x4b5cf670 |
 | +0x20 | `IWMPSpectrumAnalyzer` vtable 0x4b5c0c80 |
 | +0x24, +0x28 | interfaces `f1392a70-024c-42bb-a998-73dfdfe7d5a7`, `f84ccf6e-b602-4d99-b385-a04f942594ae` (unknown) |
-| +0x2c | byte: when set, `ProcessOutput` only copies (no analysis) |
+| +0x2c | byte: bypass. Set at creation; while set, `ProcessOutput` only copies. Cleared by `IWMPSpectrumAnalyzer` method 6 |
 | +0x38 | int64 latency, 100 ns units (`IWMPSpectrumAnalyzer` +0x18) |
 | +0x58, +0x5c | finished-frame list head, tail (link at frame +0x1818) |
 | +0x60 | free-frame list |
@@ -51,7 +52,7 @@ for 16-bit (or wider) audio, analyses it with 0x4b722984. 8-bit audio takes 0x4b
 | 3 | 0x4b7e1ba5 | get the byte at +0xc |
 | 4 | 0x4b69e5ae | channels |
 | 5 | 0x4b69e68f | sample rate |
-| 6 | 0x4b69e553 | counter at +0x10; on its first call clears the byte at +0xc |
+| 6 | 0x4b69e553 | no arguments: add an analysis user (+0x10). The first call clears the bypass byte (+0xc, i.e. object +0x2c) |
 
 ### Framing (0x4b722984)
 
@@ -61,6 +62,20 @@ for 16-bit (or wider) audio, analyses it with 0x4b722984. 8-bit audio takes 0x4b
   (at most 2) call `0x4b72212c(frame, ch, window)`. Then copy the first 1024 waveform bytes to
   frame +0x800 + ch·0x400, and append the frame to the list.
 - Slide both buffers left by the hop (`memmove`); the window keeps `2048 − hop` samples.
+
+Exact state machine (`analyse` in `sa.rs`), with `start` the buffer offset where the current window began:
+1. `time = buffer timestamp − count·10⁷/rate` (signed 64-bit, truncating), `count` = samples already in the window.
+2. If `pending > 0`: begin reading at `pending` sample frames into the buffer, `time += pending·10⁷/rate`, `pending = 0`.
+3. Fill; on each full window: `count = 0`, make the frame, `start += hop`, `time += hop·10⁷/rate`. If `start` is past the
+   end of the buffer: `pending = 2048 − hop` and stop (no slide). Otherwise slide, `count = 2048 − hop`, and fill again
+   **from `start`**.
+
+Quirks, all reproduced by the port and confirmed with the harness (an index-encoded test signal):
+- The refill reads from `start`, not from `start + (2048 − hop)`. Frame 1 holds input 1470…2047 then 1470…2939 again
+  (44.1 kHz). From frame 2 on the window is contiguous again, ending at `(k + 1)·hop`.
+- The window is multiplied **in place** (see FFT), so the carried-over samples are windowed twice.
+- Framing depends on the buffer sizes. With 100 ms buffers (a whole number of hops) frames come every `hop`; with
+  250-sample buffers only every 2500 samples. Timestamps also step at every buffer, because of (1).
 
 ### Input (0x4b72286b)
 
@@ -91,15 +106,20 @@ double versions), critical section at +0x1c.
 5. **Spectrum A** (frame + ch·0x400):
    - 44.1 kHz (`|21.533203 − s| ≤ 0.001`): `memmove` p down by `skip` and zero the `skip` floats at the end,
      so `A[j] = dB(p[j + skip])`. At 44.1 kHz A starts at bin 2 and B at bin 3.
-   - otherwise: resample to 44.1 kHz bins into +0x10bc and copy back. For each of 1024 outputs, starting at input
-     bin `skip`: `need = 21.533203/s`; repeat `take = min(need, rem, 1)`, `acc += take · p[idx]`, `need −= take`,
-     `rem −= take`, and when `rem ≤ 0` advance `idx` and set `rem = 1`; stop when `need ≤ 0`. Stop once `idx > 0x3ff`.
-     (Check the float vs register precision in the assembly before porting.)
+   - otherwise: resample to 44.1 kHz bins into +0x10bc (zeroed) and copy back. `ratio = (float)(21.533203125/s)`,
+     `rem = 1.0f`, `idx = skip`. For each of 1024 outputs, stopping once `idx ≥ 0x400` at the start of one:
+     `acc = 0`, `need = ratio`; repeat `take = min(min(need, rem), 1)`, `acc += take·p[idx]`, `need −= take`,
+     `rem −= take`, and when `rem ≤ 0` advance `idx` and set `rem = 1`; until `!(need > 0)`. `acc`, `need`, `rem` stay
+     in registers (double); `rem` is stored as a float between outputs. **`idx` is not checked inside an output**, so
+     the last outputs read p[1024] (the raw Nyquist real part) and beyond (raw imaginary parts, possibly negative).
    - Then `A[j] = dB(v ≤ 0 ? 1.0 : v)`.
 
-`dB(x) = clamp(mant[(bits >> 12) & 0x7ff] + expo[(bits >> 23) & 0xff], 0, 255)` on the float's bit pattern; tables
-at 0x4b9aee18 (2048 ints, 0..10) and 0x4b9b0e18 (256 ints, step ≈ 9.63, 0 at exponent 127), static data.
-9.63 per doubling of power is about **3.2 units per dB**.
+`dB(x) = clamp(mant[(bits >> 12) & 0x7ff] + expo[(bits >> 23) & 0xff], 0, 255)` on the float's bit pattern (sign
+ignored); tables at 0x4b9aee18 (2048 ints) and 0x4b9b0e18 (256 ints), static data. Both are exactly, with
+`k = 255/80` units per dB and C's `(int)(v + 0.5)` rounding (which rounds negatives toward zero):
+`mant[i] = (int)(k·10·log10(1 + i/2048) + 0.5)`, `expo[e] = (int)(k·10·log10(2)·(e − 127) + 0.5)`.
+No entry is within 0.0003 of a rounding boundary, so the port computes them. 255 units span **80 dB**; a power of
+1.0 (= 2048 of FFT magnitude) is 0.
 
 ### Who asks, and for which spectrum
 
@@ -112,18 +132,27 @@ uses zero spectra and 0x80 waveforms. Then it calls the effect's render (vtable 
 `flag = !VARIABLEFREQSTEP`: a visualization without variable-step support gets A, resampled to the fixed 21.5 Hz step.
 Alchemy's capabilities are 0, so it would get **A**. Not yet confirmed; at 44.1 kHz A and B differ by one bin.
 
-`dB(x)` is a fast log of the float's bits: `mant[(bits >> 12) & 0x7ff] + expo[(bits >> 23) & 0xff]`, tables at
-0x4b9aee18 (2048 ints, 0..10) and 0x4b9b0e18 (256 ints, step ≈ 9.63, 0 at exponent 127). Static data. 9.63 per
-doubling of power means about **3.2 units per dB**.
-
 ## Harness
 
-Proven by `build/probe/sa_probe.c`: `LoadLibrary("wmp.dll")` at its base, call the creator at 0x4b647e9b with
-`IID_IMediaObject`, then QI `IWMPSpectrumAnalyzer` (obj+0x20). To do: set a PCM input type, push deterministic
-PCM through ProcessInput/ProcessOutput, and dump every frame (from the list at obj+0x58, or with
-`GetTimedLevel` and a fake clock) for `wmpvis-refdiff`-style comparison with the port.
+`harness/sa_harness.c`, run by `harness/run_sa.sh OUTDIR PCM [--rate --channels --bits --chunk A[,B...]]`:
+`LoadLibrary` wmp.dll **by full path** (by name, Wine loads its builtin wmp.dll), call the creator 0x4b647e9b,
+latency 0 (method 1), method 6 to clear the bypass, `SetInputType`/`SetOutputType` PCM, then each buffer through
+`ProcessInput` (with time and length) and `ProcessOutput`. With no clock set, `ProcessOutput` drops head frames
+stamped before the latency, so latency 0 keeps them all. After each buffer the harness dumps the frame list
+(obj+0x58, link +0x1818) and moves the frames to the free list (+0x60), as `GetTimedLevel` recycles them.
+
+`sadiff gen SIGNAL OUT.pcm` writes deterministic test signals; `sadiff OUTDIR` replays `input.pcm` through the
+port in the same buffers and compares every frame byte for byte (timestamp, both spectra, waveform).
+
+Verified identical: 44.1/48/22.05/11.025/8/32/96 kHz, mono, 8-bit, 8-bit mono 48 kHz, buffer sizes 1000, 2048,
+3996, 4410, 16000, 12346 bytes, 1 MB, and two cycling patterns of mixed sizes. Mutation testing catches the in-place
+window, frame-1 duplication, pending skip and its timestamp (needs mixed buffer sizes), time rebase, B's start bin,
+8-bit waveform offset, the `rem` carry, the resampling overrun, and each FFT rounding point. Survivors are changes
+of an ulp or so in the tables, the power sum or the accumulator, which rarely move a value across an 11-bit
+mantissa step of the dB table.
 
 ## Still to decode
 
-Where the host's flag (+0x97) comes from (see above); the double-precision path (>16-bit); the 8-bit path
-0x4b7321c1; frame recycling (`GetTimedLevel`'s 0x4b723818); exact precision of the resampling loop.
+Where the host's flag (+0x97) comes from (see above); the double-precision path (>16-bit, 0x4b7e1321);
+`GetTimedLevel`'s frame selection and recycling (0x4b723818) and the clock path in `ProcessOutput`
+(0x4b722d20), which decide which frame a visualization sees at a given moment.

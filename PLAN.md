@@ -151,7 +151,8 @@ Key design points:
 | M2.5 | RE: Alchemy core | ✅ render pipeline, beat detection, effect registry, render cycle and step scheduling, fade state machine, effect base class: `docs/re/alchemy-core.md`. Unused features: `docs/re/enhancements.md` |
 | M3 | Framework port | ✅ surface, RNG, beat detection, effect base, render cycle/step scheduling: **matches the original's rand() trace over 9000 frames** (`crates/wmpvis-core/tests/alchemy_schedule_trace.rs`). ✅ x87 model (`x87.rs`: double-double `fsin`/`fcos`/`fpatan`, `_ftol`, `RoundFloat`) |
 | M4 | Effects | Each effect ported and diffed, on both the MMX/SSE and the plain path. ✅ **Shift** with all four shift functions and transitions: pixel-exact (`docs/re/alchemy-shift.md`). ✅ **WonderWave** and the shared waveform helpers (`CTColor`, `CTLevelScale`, `CTLineRender`, `CTWaveformRender`): pixel-exact (`docs/re/alchemy-wonderwave.md`). ✅ **SuperStar** (`docs/re/alchemy-superstar.md`). ✅ **AtomBalls** (`docs/re/alchemy-atomballs.md`). ✅ **BassBounce** (`docs/re/alchemy-bassbounce.md`): invisible in WMP9, but its `rand()` calls matter; full Alchemy without `--effects` now matches. Next: Blur/SwitchBlur (enhanced mode only) |
-| M5 | Random mode + polish | Full Alchemy behaviour, audio calibration, fullscreen web demo |
+| M4.5 | Audio analysis | ✅ WMP9's Spectrum Analyzer DMO (wmp.dll) ported bit for bit: `wmpvis_core::sa`, verified frame for frame against the DLL with `harness/run_sa.sh` + `sadiff` over 7 sample rates, mono, 8-bit and many buffer sizes (`docs/re/wmp-spectrum.md`). Next: which spectrum the host passes (A or B), `GetTimedLevel`'s frame selection, then feed the app from it instead of the Web Audio model; the >16-bit (double) path |
+| M5 | Random mode + polish | Full Alchemy behaviour, fullscreen web demo |
 | M6 | wmp.dll visualizations | Bars and Waves, Spikes, Particle, Plenoptic, Ambience, Battery ported with the same harness method |
 
 ## 6. Decisions
