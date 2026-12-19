@@ -3,7 +3,7 @@
 //! (0x4b8c016f).
 
 use super::engine::Engine;
-use crate::x87::{fcos, fpatan, fsin, ftol};
+use crate::x87::{fcos, fpatan, fsin, fsin_fcos, ftol};
 use crate::{MsvcRand, Rand};
 
 /// 9.999999747378752e-05: what a zero ring or tile width becomes.
@@ -162,8 +162,9 @@ impl Movement {
 
     /// 0x4b8bf82b: back to a pixel, mirrored through the centre.
     fn cartesian(&self, theta: f64, r: f64) -> (i32, i32) {
-        let y = ftol(fsin(theta).fmul(r));
-        let x = ftol(fcos(theta).fmul(r));
+        let (sin, cos) = fsin_fcos(theta);
+        let y = ftol(sin.fmul(r));
+        let x = ftol(cos.fmul(r));
         ((self.w - self.cx) - x, (self.h - self.cy) - y)
     }
 
