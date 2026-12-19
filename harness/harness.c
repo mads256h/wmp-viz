@@ -33,16 +33,18 @@
 /* ------------------------------------------------------------------------ */
 /* Known visualizations                                                      */
 
-typedef struct { const char *name; const char *dll; CLSID clsid; } KnownVis;
+/* creator: for wmp.dll, whose DllGetClassObject refuses these CLSIDs, the ATL object map's
+ * CreateInstance (table at 0x4b9b1b98: CLSID*, creator, UpdateRegistry), called directly. */
+typedef struct { const char *name; const char *dll; CLSID clsid; DWORD creator; } KnownVis;
 
 static const KnownVis g_known[] = {
     {"alchemy",   "mpvis.dll", {0x0AA02E8D, 0xF851, 0x4CB0, {0x9F, 0x64, 0xBB, 0xA9, 0xBE, 0x7A, 0x98, 0x3D}}},
-    {"bars",      "wmp.dll",   {0x48501FF0, 0xF6A9, 0x11D2, {0x94, 0x35, 0x00, 0xA0, 0xC9, 0x2A, 0x2F, 0x2D}}},
-    {"spikes",    "wmp.dll",   {0x4B657E70, 0x08EF, 0x11D3, {0x94, 0x47, 0x00, 0xA0, 0xC9, 0x2A, 0x2F, 0x2D}}},
-    {"particle",  "wmp.dll",   {0x61180810, 0xEF20, 0x11D2, {0x94, 0x31, 0x00, 0xA0, 0xC9, 0x2A, 0x2F, 0x2D}}},
-    {"ambience",  "wmp.dll",   {0x9CA6AD35, 0xA548, 0x4C7B, {0x8E, 0x0A, 0xEF, 0x29, 0x74, 0x8F, 0xAA, 0x16}}},
-    {"plenoptic", "wmp.dll",   {0x607C27E9, 0xAB27, 0x11D3, {0xA1, 0x16, 0xA0, 0xEA, 0x50, 0xC1, 0x08, 0x01}}},
-    {"battery",   "wmp.dll",   {0x8D2A317B, 0xD98B, 0x4EFA, {0x89, 0xD6, 0xE4, 0x9F, 0x0A, 0xCF, 0x98, 0xA1}}},
+    {"bars",      "wmp.dll",   {0x48501FF0, 0xF6A9, 0x11D2, {0x94, 0x35, 0x00, 0xA0, 0xC9, 0x2A, 0x2F, 0x2D}}, 0x4b8cb3ea},
+    {"spikes",    "wmp.dll",   {0x4B657E70, 0x08EF, 0x11D3, {0x94, 0x47, 0x00, 0xA0, 0xC9, 0x2A, 0x2F, 0x2D}}, 0x4b8d45a7},
+    {"particle",  "wmp.dll",   {0x61180810, 0xEF20, 0x11D2, {0x94, 0x31, 0x00, 0xA0, 0xC9, 0x2A, 0x2F, 0x2D}}, 0x4b8cd670},
+    {"ambience",  "wmp.dll",   {0x9CA6AD35, 0xA548, 0x4C7B, {0x8E, 0x0A, 0xEF, 0x29, 0x74, 0x8F, 0xAA, 0x16}}, 0x4b63aa69},
+    {"plenoptic", "wmp.dll",   {0x607C27E9, 0xAB27, 0x11D3, {0xA1, 0x16, 0xA0, 0xEA, 0x50, 0xC1, 0x08, 0x01}}, 0x4b8ced34},
+    {"battery",   "wmp.dll",   {0x8D2A317B, 0xD98B, 0x4EFA, {0x89, 0xD6, 0xE4, 0x9F, 0x0A, 0xCF, 0x98, 0xA1}}, 0x4b8bf269},
 };
 
 /* ------------------------------------------------------------------------ */
@@ -406,6 +408,9 @@ int main(int argc, char **argv) {
     __asm__ volatile ("fldcw %0" : : "m"(cw));
 
     const char *dll = opt.dll ? opt.dll : kv->dll;
+    /* By bare name Wine would hand out its builtin wmp.dll, so use the full path. */
+    char full[MAX_PATH];
+    if (!strchr(dll, '\\') && !strchr(dll, '/') && GetFullPathNameA(dll, sizeof full, full, NULL)) dll = full;
     HMODULE crt = NULL;
     if (opt.crt) {
         crt = LoadLibraryA(opt.crt);
@@ -426,15 +431,24 @@ int main(int argc, char **argv) {
     if (opt.trace_rand) g_randlog = open_out("rand.txt", "w");
     set_clock(0);
 
-    HRESULT (WINAPI *gco)(REFCLSID, REFIID, void **) =
-        (void *)GetProcAddress(g_mod, "DllGetClassObject");
-    IClassFactory *cf = NULL;
-    HRESULT hr = gco ? gco(&kv->clsid, &IID_IClassFactory, (void **)&cf) : E_FAIL;
-    if (FAILED(hr)) { fprintf(stderr, "DllGetClassObject: 0x%08lx\n", hr); return 1; }
     IWMPEffects2 *fx = NULL;
-    hr = cf->lpVtbl->CreateInstance(cf, NULL, &IID_IWMPEffects, (void **)&fx);
-    cf->lpVtbl->Release(cf);
-    if (FAILED(hr)) { fprintf(stderr, "CreateInstance: 0x%08lx\n", hr); return 1; }
+    HRESULT hr;
+    if (kv->creator) {
+        const DWORD wmp_base = 0x4b5b0000;
+        if ((DWORD)(UINT_PTR)g_mod != wmp_base) { fprintf(stderr, "%s relocated to %p\n", dll, (void *)g_mod); return 1; }
+        HRESULT (WINAPI *create)(IUnknown *, REFIID, void **) = (void *)(UINT_PTR)kv->creator;
+        hr = create(NULL, &IID_IWMPEffects, (void **)&fx);
+        if (FAILED(hr)) { fprintf(stderr, "creator 0x%08lx: 0x%08lx\n", kv->creator, hr); return 1; }
+    } else {
+        HRESULT (WINAPI *gco)(REFCLSID, REFIID, void **) =
+            (void *)GetProcAddress(g_mod, "DllGetClassObject");
+        IClassFactory *cf = NULL;
+        hr = gco ? gco(&kv->clsid, &IID_IClassFactory, (void **)&cf) : E_FAIL;
+        if (FAILED(hr)) { fprintf(stderr, "DllGetClassObject: 0x%08lx\n", hr); return 1; }
+        hr = cf->lpVtbl->CreateInstance(cf, NULL, &IID_IWMPEffects, (void **)&fx);
+        cf->lpVtbl->Release(cf);
+        if (FAILED(hr)) { fprintf(stderr, "CreateInstance: 0x%08lx\n", hr); return 1; }
+    }
 
     /* Alchemy's CToleranceRenderData (object+0xd8, i.e. interface+0x5c) caches
      * CPUID: +0x32 = MMX, +0x33 = SSE. They pick the effects' code paths (e.g.
