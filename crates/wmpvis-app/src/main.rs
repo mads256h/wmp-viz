@@ -27,6 +27,8 @@ usage: wmpvis [options]
 
   --vis NAME        alchemy (default) or scope (debug view of the audio data)
   --seed N          seed for the visualization's rand() (default: current time, like the original)
+  --effects LIST    Alchemy: only use these effects (registry indices, e.g. 0,4 = Shift + SuperStar;
+                    0 Shift, 3 WonderWave, 4 SuperStar, 5 BassBounce, 6 AtomBalls). A debugging aid
   --fps F           render rate (default 30)
   --mic             capture the default input device instead of what is playing
   --device TEXT     capture the first input device whose name or id contains TEXT
@@ -44,9 +46,20 @@ enum VisKind {
 impl VisKind {
     const ALL: [VisKind; 2] = [VisKind::Alchemy, VisKind::Scope];
 
-    fn create(self, seed: u32) -> Box<dyn Visualization> {
+    fn create(self, seed: u32, effects: Option<u32>) -> Box<dyn Visualization> {
         match self {
-            VisKind::Alchemy => Box::new(Alchemy::new(seed)),
+            VisKind::Alchemy => {
+                let mut a = Alchemy::new(seed);
+                if let Some(mask) = effects {
+                    // Like the harness's --effects: an unused type, so no render step picks them.
+                    for (i, e) in a.effects.iter_mut().enumerate() {
+                        if mask & (1 << i) == 0 {
+                            e.base_mut().kind = 0x7fff;
+                        }
+                    }
+                }
+                Box::new(a)
+            }
             VisKind::Scope => Box::new(Scope::new(384, 288)),
         }
     }
@@ -55,13 +68,15 @@ impl VisKind {
 struct Options {
     vis: VisKind,
     seed: Option<u32>,
+    /// Bit mask of Alchemy registry indices to keep.
+    effects: Option<u32>,
     fps: f64,
     source: Source,
     verbose: bool,
 }
 
 fn parse_args() -> Result<Option<Options>, String> {
-    let mut o = Options { vis: VisKind::Alchemy, seed: None, fps: 30.0, source: Source::Playback, verbose: false };
+    let mut o = Options { vis: VisKind::Alchemy, seed: None, effects: None, fps: 30.0, source: Source::Playback, verbose: false };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = || args.next().ok_or(format!("{a} needs a value"));
@@ -74,6 +89,14 @@ fn parse_args() -> Result<Option<Options>, String> {
                 }
             }
             "--seed" => o.seed = Some(value()?.parse().map_err(|_| "bad --seed")?),
+            "--effects" => {
+                let mut mask = 0u32;
+                for part in value()?.split(',') {
+                    let i: u32 = part.trim().parse().ok().filter(|&i| i < 32).ok_or("bad --effects")?;
+                    mask |= 1 << i;
+                }
+                o.effects = Some(mask);
+            }
             "--fps" => o.fps = value()?.parse().ok().filter(|f: &f64| *f > 0.0).ok_or("bad --fps")?,
             "--mic" => o.source = Source::DefaultInput,
             "--verbose" => o.verbose = true,
@@ -132,7 +155,7 @@ impl App {
         }
         let kind = options.vis;
         Self {
-            vis: kind.create(options.seed.unwrap_or_else(time_seed)),
+            vis: kind.create(options.seed.unwrap_or_else(time_seed), options.effects),
             kind,
             capture,
             analyser: Analyser::new(),
@@ -205,7 +228,7 @@ impl App {
     fn next_vis(&mut self) {
         let i = VisKind::ALL.iter().position(|&k| k == self.kind).unwrap_or(0);
         self.kind = VisKind::ALL[(i + 1) % VisKind::ALL.len()];
-        self.vis = self.kind.create(time_seed());
+        self.vis = self.kind.create(time_seed(), self.options.effects);
         self.update_title();
     }
 
