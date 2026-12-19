@@ -13,6 +13,15 @@
  *               u8 spectrumB[2][1024]
  *             Channel 1 is zero for mono input.
  *
+ * With --events FILE the harness instead plays a script against a fake playback clock
+ * and records what GetTimedLevel returns (gtl.raw). One event per line:
+ *   P          ProcessInput + ProcessOutput of the next buffer
+ *   C t s      the clock now reads time t (100 ns) and state s (installs the clock)
+ *   N          remove the clock
+ *   L ms       IWMPSpectrumAnalyzer::SetLatency(ms)
+ *   G f        GetTimedLevel(f) into a buffer pre-filled with 0xCD; record:
+ *              int32 hr, int32 state, int64 timestamp, u8 frequency[2][1024], u8 waveform[2][1024]
+ *
  * See docs/re/wmp-spectrum.md for the object layout used here.
  */
 #define COBJMACROS
@@ -79,13 +88,25 @@ static HRESULT STDMETHODCALLTYPE buf_get(IMediaBuffer *t, BYTE **p, DWORD *n) {
 }
 static IMediaBufferVtbl buf_vtbl = {buf_qi, buf_addref, buf_release, buf_setlen, buf_getmax, buf_get};
 
+/* ---- a fake playback clock: the DMO calls +0xc GetTime and +0x10 GetState ---- */
+typedef struct {
+    void **vtbl;
+    LONGLONG time;
+    LONG state;
+} Clock;
+static HRESULT STDMETHODCALLTYPE clk_qi(Clock *t, REFIID iid, void **out) { *out = NULL; return E_NOINTERFACE; }
+static ULONG STDMETHODCALLTYPE clk_ref(Clock *t) { return 1; }
+static HRESULT STDMETHODCALLTYPE clk_time(Clock *t, LONGLONG *out) { *out = t->time; return S_OK; }
+static HRESULT STDMETHODCALLTYPE clk_state(Clock *t, LONG *out) { *out = t->state; return S_OK; }
+static void *clk_vtbl[] = {clk_qi, clk_ref, clk_ref, clk_time, clk_state};
+
 static void die(const char *what, HRESULT hr) {
     fprintf(stderr, "sa_harness: %s failed: 0x%08lx\n", what, (unsigned long)hr);
     exit(1);
 }
 
 int main(int argc, char **argv) {
-    const char *dll = "wmp.dll", *in = NULL, *out = NULL;
+    const char *dll = "wmp.dll", *in = NULL, *out = NULL, *events = NULL;
     unsigned rate = 44100, channels = 2, bits = 16;
     unsigned chunks[64], nchunks = 0;
     const char *chunkspec = NULL;
@@ -99,6 +120,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--channels")) channels = strtoul(v, NULL, 0);
         else if (!strcmp(a, "--bits")) bits = strtoul(v, NULL, 0);
         else if (!strcmp(a, "--chunk")) chunkspec = v;
+        else if (!strcmp(a, "--events")) events = v;
         else { fprintf(stderr, "sa_harness: unknown option %s\n", a); return 2; }
         i++;
     }
@@ -161,6 +183,8 @@ int main(int argc, char **argv) {
     if (FAILED(hr = IMediaObject_SetOutputType(mo, 0, &mt, 0))) die("SetOutputType", hr);
     if (FAILED(hr = IMediaObject_AllocateStreamingResources(mo))) die("AllocateStreamingResources", hr);
 
+    if (getenv("SA_DEBUG"))
+        fprintf(stderr, "initial latency %lld (100 ns), bypass %d\n", *(long long *)(obj + 0x38), obj[0x2c]);
     /* Latency 0: with no clock, ProcessOutput drops head frames stamped before the latency. */
     typedef HRESULT(STDMETHODCALLTYPE * SETLAT)(void *, LONG);
     void **sa = (void **)(obj + 0x20);
@@ -183,7 +207,51 @@ int main(int argc, char **argv) {
     static BYTE rec[0x1800];
     long frames = 0;
     unsigned ci = 0;
-    for (long pos = 0, chunk; pos < size; pos += chunk) {
+    FILE *ev = NULL, *gtl = NULL;
+    static Clock clock = {clk_vtbl, 0, 0};
+    long gets = 0;
+    if (events) {
+        ev = fopen(events, "r");
+        if (!ev) { perror(events); return 1; }
+        snprintf(path, sizeof path, "%s\\gtl.raw", out);
+        gtl = fopen(path, "wb");
+        if (!gtl) { perror(path); return 1; }
+    }
+    for (long pos = 0, chunk; pos < size || ev; pos += chunk) {
+        chunk = 0;
+        if (ev) {
+            char line[128];
+            if (!fgets(line, sizeof line, ev)) break;
+            long long a1 = 0, a2 = 0;
+            char op = line[0];
+            sscanf(line + 1, "%lld %lld", &a1, &a2);
+            if (op == 'C') {
+                clock.time = a1;
+                clock.state = (LONG)a2;
+                *(void **)(obj + 0x1138) = &clock;
+                continue;
+            } else if (op == 'N') {
+                *(void **)(obj + 0x1138) = NULL;
+                continue;
+            } else if (op == 'L') {
+                typedef HRESULT(STDMETHODCALLTYPE * SETLAT2)(void *, LONG);
+                ((SETLAT2)(*(void ***)sa)[4])(sa, (LONG)a1);
+                continue;
+            } else if (op == 'G') {
+                typedef HRESULT(STDMETHODCALLTYPE * GTL)(void *, LONG, BYTE *);
+                static BYTE tl[0x1010];
+                memset(tl, 0xCD, sizeof tl);
+                HRESULT r = ((GTL)(*(void ***)sa)[3])(sa, (LONG)a1, tl);
+                fwrite(&r, 4, 1, gtl);
+                fwrite(tl + 0x1000, 4, 1, gtl);  /* state */
+                fwrite(tl + 0x1008, 8, 1, gtl);  /* timestamp */
+                fwrite(tl, 0x1000, 1, gtl);      /* frequency, waveform */
+                gets++;
+                continue;
+            } else if (op != 'P' || pos >= size) {
+                continue;
+            }
+        }
         chunk = chunks[ci++ % nchunks];
         DWORD n = (DWORD)(size - pos < chunk ? size - pos : chunk);
         inb.data = pcm + pos;
@@ -205,6 +273,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "pos %ld: hr %08lx out %lu +2c %d +a8 %d +10c0 %d head %p free %p fmt %p\n", pos,
                     (unsigned long)hr, outb.len, obj[0x2c], *(int *)(obj + 0xa8), obj[0x10c0],
                     *(void **)(obj + SA_HEAD), *(void **)(obj + SA_FREE), *(void **)(obj + 0x1134));
+        if (ev) continue; /* frames stay queued for GetTimedLevel */
         /* Dump the finished frames, then recycle them as GetTimedLevel would (keeping none). */
         BYTE *fr = *(BYTE **)(obj + SA_HEAD);
         while (fr) {
@@ -227,12 +296,14 @@ int main(int argc, char **argv) {
         *(BYTE **)(obj + SA_TAIL) = NULL;
     }
     fclose(raw);
+    if (gtl) fclose(gtl);
 
     snprintf(path, sizeof path, "%s\\meta.txt", out);
     FILE *meta = fopen(path, "w");
     fprintf(meta, "rate=%u\nchannels=%u\nbits=%u\nchunk=", rate, channels, bits);
     for (unsigned i = 0; i < nchunks; i++) fprintf(meta, i ? ",%u" : "%u", chunks[i]);
     fprintf(meta, "\nframes=%ld\nrecord=%u\n", frames, 8 + (unsigned)sizeof rec);
+    if (ev) fprintf(meta, "events=1\ngets=%ld\n", gets);
     fclose(meta);
     printf("sa_harness: %ld frames\n", frames);
     return 0;
