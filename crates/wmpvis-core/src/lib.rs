@@ -11,6 +11,7 @@
 //! checked against the reference as the effects are ported.
 
 pub mod alchemy;
+pub mod analysis;
 pub mod audio;
 pub mod debug;
 pub mod rng;

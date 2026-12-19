@@ -4,6 +4,7 @@
 |---|---|
 | `wmpvis-core` | the visualizations: deterministic, no platform dependencies |
 | `wmpvis-web` | WebAssembly build of the core with a plain C ABI; used by `web/` |
+| `wmpvis-app` | desktop app (`wmpvis`): captures the audio that is playing and shows a visualization in a window |
 | `wmpvis-refdiff` | replays a `harness/run.sh` capture through the port and diffs the frames |
 
 Everything below runs inside `nix develop`.
@@ -11,12 +12,35 @@ Everything below runs inside `nix develop`.
 ```sh
 cargo test                                   # unit tests + reference tests (those skip without captures)
 web/build.sh && python3 -m http.server -d web 8000    # then open http://localhost:8000
+cargo run --release -p wmpvis-app            # desktop app; --help for options, --list-devices for inputs
 
 # Reference checks against the original DLL (needs wmp/mpvis.dll):
 harness/run.sh captures/rand-trace --frames 9000 --trace-rand   # input for the scheduler trace test
 harness/run.sh captures/alchemy --frames 300
 cargo run --release -p wmpvis-refdiff -- captures/alchemy --out captures/alchemy-port
 ```
+
+## Desktop app
+
+`wmpvis` uses winit (window, input), softbuffer (puts the CPU-rendered frame on
+screen) and cpal (audio), so it is meant to build for Linux, macOS and Windows.
+The one platform-specific piece is choosing the device that carries what is
+playing (`crates/wmpvis-app/src/capture.rs`):
+
+| platform | playback capture | status |
+|---|---|---|
+| Linux | default sink's monitor source, via PulseAudio or PipeWire's pipewire-pulse (cpal's pure-Rust `pulseaudio` backend, no libpulse) | tested on Wayland + PipeWire |
+| Windows | WASAPI loopback on the default output device | untested |
+| macOS | CoreAudio loopback on the default output device (macOS 14.6+) | untested |
+
+It renders at a fixed 30 fps (`--fps`), like the web page, and turns PCM into
+`TimedLevel`s with `wmpvis_core::analysis` (the Web Audio `AnalyserNode`
+algorithm, so both hosts feed the same data; WMP's own analysis is still to be
+reverse engineered). Visualizations only render while audio arrives, like WMP
+when paused. Keys: V next visualization, F / F11 / double click fullscreen,
+Esc leave fullscreen, Q quit. `--verbose` prints what the visualization is fed.
+
+In the Nix shell, `LD_LIBRARY_PATH` points at the Wayland/X11 libraries winit loads at runtime.
 
 Porting rules (see `PLAN.md`): output must match the original pixel for pixel. Keep
 the original's operation order and integer/float types, model `double` as `f64`

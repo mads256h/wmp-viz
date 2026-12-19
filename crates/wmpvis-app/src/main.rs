@@ -1,0 +1,357 @@
+//! `wmpvis`: plays the visualizations to whatever audio the system is playing.
+//!
+//! Platform-neutral by construction: winit for the window and input, softbuffer
+//! to put the CPU-rendered frame on screen, cpal for audio. The only
+//! platform-specific code is choosing the loopback device (`capture.rs`).
+
+mod capture;
+mod present;
+
+use std::num::NonZeroU32;
+use std::rc::Rc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use capture::{Capture, Source};
+use winit::application::ApplicationHandler;
+use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, NamedKey};
+use winit::window::{Fullscreen, Window, WindowId};
+use wmpvis_core::alchemy::Alchemy;
+use wmpvis_core::analysis::Analyser;
+use wmpvis_core::debug::Scope;
+use wmpvis_core::{PlayState, TimedLevel, Visualization};
+
+const USAGE: &str = "\
+usage: wmpvis [options]
+
+  --vis NAME        alchemy (default) or scope (debug view of the audio data)
+  --seed N          seed for the visualization's rand() (default: current time, like the original)
+  --fps F           render rate (default 30)
+  --mic             capture the default input device instead of what is playing
+  --device TEXT     capture the first input device whose name or id contains TEXT
+  --list-devices    list input devices and exit
+  --verbose         print audio statistics once per second
+
+keys: V next visualization, F / F11 / double click fullscreen, Esc leave fullscreen, Q quit";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisKind {
+    Alchemy,
+    Scope,
+}
+
+impl VisKind {
+    const ALL: [VisKind; 2] = [VisKind::Alchemy, VisKind::Scope];
+
+    fn create(self, seed: u32) -> Box<dyn Visualization> {
+        match self {
+            VisKind::Alchemy => Box::new(Alchemy::new(seed)),
+            VisKind::Scope => Box::new(Scope::new(384, 288)),
+        }
+    }
+}
+
+struct Options {
+    vis: VisKind,
+    seed: Option<u32>,
+    fps: f64,
+    source: Source,
+    verbose: bool,
+}
+
+fn parse_args() -> Result<Option<Options>, String> {
+    let mut o = Options { vis: VisKind::Alchemy, seed: None, fps: 30.0, source: Source::Playback, verbose: false };
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        let mut value = || args.next().ok_or(format!("{a} needs a value"));
+        match a.as_str() {
+            "--vis" => {
+                o.vis = match value()?.as_str() {
+                    "alchemy" => VisKind::Alchemy,
+                    "scope" => VisKind::Scope,
+                    v => return Err(format!("unknown visualization {v:?}")),
+                }
+            }
+            "--seed" => o.seed = Some(value()?.parse().map_err(|_| "bad --seed")?),
+            "--fps" => o.fps = value()?.parse().ok().filter(|f: &f64| *f > 0.0).ok_or("bad --fps")?,
+            "--mic" => o.source = Source::DefaultInput,
+            "--verbose" => o.verbose = true,
+            "--device" => o.source = Source::Named(value()?),
+            "--list-devices" => {
+                capture::list_devices()?;
+                return Ok(None);
+            }
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(None);
+            }
+            _ => return Err(format!("unknown option {a}\n\n{USAGE}")),
+        }
+    }
+    Ok(Some(o))
+}
+
+fn time_seed() -> u32 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as u32).unwrap_or(0)
+}
+
+/// What exists only while there is a window.
+struct Gfx {
+    window: Rc<Window>,
+    surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
+    scaler: present::Scaler,
+}
+
+struct App {
+    options: Options,
+    capture: Result<Capture, String>,
+    vis: Box<dyn Visualization>,
+    kind: VisKind,
+    analyser: Analyser,
+    levels: TimedLevel,
+    samples: [Vec<f32>; 2],
+    frames_seen: u64,
+    /// When audio last arrived.
+    last_audio: Option<Instant>,
+    /// Ticks since the last `--verbose` line that got new audio.
+    fresh_ticks: u32,
+    frame: u64,
+    period: Duration,
+    next_tick: Instant,
+    gfx: Option<Gfx>,
+    last_click: Option<Instant>,
+}
+
+impl App {
+    fn new(options: Options) -> Self {
+        let capture = Capture::open(&options.source);
+        match &capture {
+            Ok(c) => eprintln!("capturing {} at {} Hz", c.description, c.sample_rate),
+            Err(e) => eprintln!("audio capture failed: {e}"),
+        }
+        let kind = options.vis;
+        Self {
+            vis: kind.create(options.seed.unwrap_or_else(time_seed)),
+            kind,
+            capture,
+            analyser: Analyser::new(),
+            levels: TimedLevel::default(),
+            samples: [Vec::new(), Vec::new()],
+            frames_seen: 0,
+            last_audio: None,
+            fresh_ticks: 0,
+            frame: 0,
+            period: Duration::from_secs_f64(1.0 / options.fps),
+            next_tick: Instant::now(),
+            gfx: None,
+            last_click: None,
+            options,
+        }
+    }
+
+    fn title(&self) -> String {
+        let source = match &self.capture {
+            Ok(c) => match c.error() {
+                Some(e) => format!("audio error: {e}"),
+                None => c.description.clone(),
+            },
+            Err(e) => format!("no audio: {e}"),
+        };
+        format!("{} — {source}", self.vis.title())
+    }
+
+    /// One render step at the fixed frame rate.
+    fn tick(&mut self) {
+        // Like WMP, render only while audio is playing: when the capture stops
+        // delivering (nothing plays and the sink suspends) the picture holds.
+        // Audio arrives in chunks, so "playing" means "arrived recently".
+        if let Ok(c) = &self.capture {
+            let seen = c.latest(&mut self.samples);
+            if seen != self.frames_seen {
+                self.frames_seen = seen;
+                self.last_audio = Some(Instant::now());
+                self.fresh_ticks += 1;
+            }
+        }
+        let playing = self.last_audio.is_some_and(|t| t.elapsed() < Duration::from_millis(500));
+        if playing {
+            self.analyser.analyse([&self.samples[0], &self.samples[1]], &mut self.levels);
+        }
+        self.levels.state = if playing { PlayState::Playing } else { PlayState::Paused };
+        self.levels.time_stamp = (self.frame as f64 * 10_000_000.0 / self.options.fps) as i64;
+        self.vis.render(&self.levels);
+        self.frame += 1;
+    }
+
+    /// `--verbose`: what the visualization is being fed.
+    fn print_stats(&mut self) {
+        let l = &self.levels;
+        let wave_peak = l.waveform.iter().flatten().map(|&v| (v as i32 - 128).abs()).max().unwrap_or(0);
+        let (bin, peak) =
+            l.frequency[0].iter().enumerate().rev().max_by_key(|&(_, v)| *v).map(|(i, &v)| (i, v)).unwrap();
+        let rate = self.capture.as_ref().map(|c| c.sample_rate).unwrap_or(0);
+        eprintln!(
+            "frame {} {:?}: waveform peak {wave_peak}/128, spectrum peak {peak} at bin {bin} (~{} Hz), audio frames {}, {} of the last {} ticks had new audio",
+            self.frame,
+            l.state,
+            bin as u64 * rate as u64 / wmpvis_core::analysis::FFT_SIZE as u64,
+            self.frames_seen,
+            std::mem::take(&mut self.fresh_ticks),
+            (self.options.fps as u64).max(1),
+        );
+    }
+
+    fn next_vis(&mut self) {
+        let i = VisKind::ALL.iter().position(|&k| k == self.kind).unwrap_or(0);
+        self.kind = VisKind::ALL[(i + 1) % VisKind::ALL.len()];
+        self.vis = self.kind.create(time_seed());
+        self.update_title();
+    }
+
+    fn update_title(&self) {
+        if let Some(g) = &self.gfx {
+            g.window.set_title(&self.title());
+        }
+    }
+
+    fn toggle_fullscreen(&self) {
+        if let Some(g) = &self.gfx {
+            let full = g.window.fullscreen().is_some();
+            g.window.set_fullscreen(if full { None } else { Some(Fullscreen::Borderless(None)) });
+        }
+    }
+
+    fn redraw(&mut self) {
+        let Some(g) = &mut self.gfx else { return };
+        let size = g.window.inner_size();
+        let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
+        if let Err(e) = g.surface.resize(w, h) {
+            eprintln!("resize: {e}");
+            return;
+        }
+        let mut buf = match g.surface.buffer_mut() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("buffer: {e}");
+                return;
+            }
+        };
+        g.scaler.blit(self.vis.frame(), &mut buf, w.get() as usize, h.get() as usize);
+        if let Err(e) = buf.present() {
+            eprintln!("present: {e}");
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gfx.is_some() {
+            return;
+        }
+        let f = self.vis.frame();
+        let attrs = Window::default_attributes()
+            .with_title(self.title())
+            .with_inner_size(winit::dpi::LogicalSize::new(f.width() as f64 * 2.0, f.height() as f64 * 2.0));
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Rc::new(w),
+            Err(e) => {
+                eprintln!("cannot create a window: {e}");
+                event_loop.exit();
+                return;
+            }
+        };
+        let surface =
+            softbuffer::Context::new(window.clone()).and_then(|ctx| softbuffer::Surface::new(&ctx, window.clone()));
+        match surface {
+            Ok(surface) => self.gfx = Some(Gfx { window, surface, scaler: present::Scaler::default() }),
+            Err(e) => {
+                eprintln!("cannot draw to the window: {e}");
+                event_loop.exit();
+            }
+        }
+        self.next_tick = Instant::now();
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::RedrawRequested => self.redraw(),
+            WindowEvent::KeyboardInput {
+                event: KeyEvent { state: ElementState::Pressed, logical_key, .. }, ..
+            } => match logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    if let Some(g) = &self.gfx {
+                        g.window.set_fullscreen(None);
+                    }
+                }
+                Key::Named(NamedKey::F11) => self.toggle_fullscreen(),
+                Key::Character(c) => match c.to_lowercase().as_str() {
+                    "q" => event_loop.exit(),
+                    "f" => self.toggle_fullscreen(),
+                    "v" => self.next_vis(),
+                    _ => {}
+                },
+                _ => {}
+            },
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed, button: winit::event::MouseButton::Left, ..
+            } => {
+                let now = Instant::now();
+                if self.last_click.is_some_and(|t| now - t < Duration::from_millis(400)) {
+                    self.toggle_fullscreen();
+                    self.last_click = None;
+                } else {
+                    self.last_click = Some(now);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        if now >= self.next_tick {
+            // Render one frame per period. After a stall, skip ahead rather than
+            // rendering a burst: the visualizations advance per frame.
+            self.tick();
+            self.next_tick += self.period;
+            if self.next_tick < now {
+                self.next_tick = now + self.period;
+            }
+            if self.frame.is_multiple_of((self.options.fps as u64).max(1)) {
+                self.update_title();
+                if self.options.verbose {
+                    self.print_stats();
+                }
+            }
+            if let Some(g) = &self.gfx {
+                g.window.request_redraw();
+            }
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_tick));
+    }
+}
+
+fn main() {
+    let options = match parse_args() {
+        Ok(Some(o)) => o,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    let event_loop = match EventLoop::new() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("cannot start the event loop: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut app = App::new(options);
+    if let Err(e) = event_loop.run_app(&mut app) {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}

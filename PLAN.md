@@ -147,7 +147,7 @@ Key design points:
 |---|---|---|
 | M0 | Tooling | ✅ Ghidra via REA, ✅ PDBs, ✅ Wine + mingw, ✅ Rust + wasm32 (nixpkgs rustc, lld) |
 | M1 | Reference harness | ✅ for Alchemy (`harness/`): deterministic, byte-identical reruns, capture == internal surface. wmp.dll visualizations need their internal factory found first (see `harness/README.md`) |
-| M2 | Skeleton | ✅ workspace (`crates/`), web page (`web/`) with live audio, `wmpvis-refdiff`. Native viewer deferred (refdiff + web cover iteration for now) |
+| M2 | Skeleton | ✅ workspace (`crates/`), web page (`web/`) with live audio, `wmpvis-refdiff`. Desktop app `wmpvis` (`crates/wmpvis-app`: winit + softbuffer + cpal, captures what is playing; Linux/PulseAudio tested, Windows/macOS paths written but untested) |
 | M2.5 | RE: Alchemy core | ✅ render pipeline, beat detection, effect registry, render cycle and step scheduling, fade state machine, effect base class: `docs/re/alchemy-core.md`. Unused features: `docs/re/enhancements.md` |
 | M3 | Framework port | ✅ surface, RNG, beat detection, effect base, render cycle/step scheduling: **matches the original's rand() trace over 9000 frames** (`crates/wmpvis-core/tests/alchemy_schedule_trace.rs`). ✅ x87 model (`x87.rs`: double-double `fsin`/`fcos`/`fpatan`, `_ftol`, `RoundFloat`) |
 | M4 | Effects | Each effect ported and diffed, on both the MMX/SSE and the plain path. ✅ **Shift** with all four shift functions and transitions: pixel-exact (`docs/re/alchemy-shift.md`). Next: WonderWave, SuperStar, AtomBalls, BassBounce, then Blur/SwitchBlur (enhanced mode only) |

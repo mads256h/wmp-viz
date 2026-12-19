@@ -1,0 +1,26 @@
+[package]
+name = "wmpvis-app"
+description = "Desktop player for the visualizations: captures the audio that is playing and renders to a window"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "wmpvis"
+path = "src/main.rs"
+
+[dependencies]
+wmpvis-core = { path = "../wmpvis-core" }
+winit = "0.30"
+softbuffer = "0.4"
+
+# Audio capture goes through cpal on every platform. Capturing what is playing
+# (loopback) needs: Linux, a PulseAudio server (or PipeWire's pipewire-pulse) for
+# its sink monitor sources; Windows, WASAPI (built in); macOS 14.6+, CoreAudio
+# (built in).
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { version = "0.18", features = ["pulseaudio"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+cpal = "0.18"

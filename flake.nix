@@ -21,6 +21,16 @@
         "aarch64-linux"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      # Loaded with dlopen by winit (the desktop app's window): Wayland first, X11 as fallback.
+      appRuntimeLibs =
+        pkgs: with pkgs; [
+          wayland
+          libxkbcommon
+          libx11
+          libxcursor
+          libxrandr
+          libxi
+        ];
     in
     {
       devShells = forAllSystems (pkgs: {
@@ -41,6 +51,9 @@
             pkgs.rustfmt
             pkgs.rust-analyzer
             pkgs.lld
+            # The desktop app (crates/wmpvis-app): cpal always builds its ALSA backend.
+            pkgs.pkg-config
+            pkgs.alsa-lib
           ]
           ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isx86_64 [
             # Runs the 32-bit reference harness (WoW64 mode, no 32-bit host libs needed)
@@ -49,6 +62,8 @@
 
           # REA's Ghidra provider requires a JDK 25+.
           JAVA_HOME = "${pkgs.jdk25}/lib/openjdk";
+
+          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (appRuntimeLibs pkgs);
 
           shellHook = ''
             # Persist REA/Ghidra analysis edits (renames, comments) between sessions.
