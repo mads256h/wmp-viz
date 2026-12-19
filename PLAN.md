@@ -65,8 +65,8 @@ visualizations, simplest first: Bars and Waves → Spikes → Particle → Pleno
   (displacement tables: `BuildMultiplicationTables`, `PerformShift`), `CTRenderSuperStar`, `CTRenderWonderWave`,
   `CTStrongRenderAtomBalls`, `CTRenderBassBounce`, `CToleranceSurface`, `CToleranceTimer`.
   Several effects have both an MMX and a non-MMX path (`CToleranceBlur::MMXRender`/`NormalRender`,
-  `PerformNonMMXBlurShift`). We port the plain C paths, and check against the harness that they give the
-  same output as the MMX paths.
+  `PerformNonMMXBlurShift`). They do **not** always give the same output (Shift's MMX path has edge quirks),
+  so the port implements both, and the harness captures either (`--cpu sse|mmx|nommx`).
 - **`wmp.pdb` is not on the symbol server** (404 for every common variant). The wmp.dll visualizations have to be
   reverse engineered without symbols.
 
@@ -149,8 +149,8 @@ Key design points:
 | M1 | Reference harness | ✅ for Alchemy (`harness/`): deterministic, byte-identical reruns, capture == internal surface. wmp.dll visualizations need their internal factory found first (see `harness/README.md`) |
 | M2 | Skeleton | ✅ workspace (`crates/`), web page (`web/`) with live audio, `wmpvis-refdiff`. Native viewer deferred (refdiff + web cover iteration for now) |
 | M2.5 | RE: Alchemy core | ✅ render pipeline, beat detection, effect registry, render cycle and step scheduling, fade state machine, effect base class: `docs/re/alchemy-core.md`. Unused features: `docs/re/enhancements.md` |
-| M3 | Framework port | ✅ surface, RNG, beat detection, effect base, render cycle/step scheduling: **matches the original's rand() trace over 9000 frames** (`crates/wmpvis-core/tests/alchemy_schedule_trace.rs`). Remaining: first real effect diffing clean |
-| M4 | Effects | Each effect ported and diffed (tracked in a checklist in `docs/re/effects.md`) |
+| M3 | Framework port | ✅ surface, RNG, beat detection, effect base, render cycle/step scheduling: **matches the original's rand() trace over 9000 frames** (`crates/wmpvis-core/tests/alchemy_schedule_trace.rs`). ✅ x87 model (`x87.rs`: double-double `fsin`/`fcos`/`fpatan`, `_ftol`, `RoundFloat`) |
+| M4 | Effects | Each effect ported and diffed, on both the MMX/SSE and the plain path. ✅ **Shift** with all four shift functions and transitions: pixel-exact (`docs/re/alchemy-shift.md`). Next: WonderWave, SuperStar, AtomBalls, BassBounce, then Blur/SwitchBlur (enhanced mode only) |
 | M5 | Random mode + polish | Full Alchemy behaviour, audio calibration, fullscreen web demo |
 | M6 | wmp.dll visualizations | Bars and Waves, Spikes, Particle, Plenoptic, Ambience, Battery ported with the same harness method |
 

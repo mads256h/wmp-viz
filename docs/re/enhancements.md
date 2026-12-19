@@ -18,7 +18,10 @@ default output.
 | **Re-randomize Shift** | debug keys `m` / `M` | as above | "next look" button |
 | **Freeze frame** / stats overlay | debug keys `l` / `i` | as above | pause button / debug HUD |
 | `CMusicalChangeDetector` | `NextSample` discards its result | dead computation | detect song or section changes and start a new render cycle |
-| String table names **"Linear Shift" (105)**, **"Stretch Shift" (106)**, **"Shift O' Scope" (109)**, **"Funktional" (110)** | `mpvis.dll` string table | names for the Shift sub-effects (`CTShiftLinear`, `CTShiftStretch`, `CToleranceShiftOScope`, and probably `CTShiftSnafu`); they are used, but only inside Shift | let the user pick a shift style |
+| String table names **"Linear Shift" (105)**, **"Stretch Shift" (106)**, **"Shift O' Scope" (109)**, **"Funktional" (110)** | `mpvis.dll` string table | names for the Shift sub-effects (`CTShiftLinear` 0x69, `CTShiftStretch` 0x6a, `CToleranceShiftOScope` 0x6d; `CTShiftSnafu` uses 0x72, so "Funktional" belongs to something else); they are used, but only inside Shift | let the user pick a shift style |
+| Shift's **plain path without transitions** | `rd+0x30` makes `PerformShift` use `PerformNonMMXBlurShift` and switches off the 22-step transitions between shift tables | only the constructor writes it (0) | — (documents the flag; port: `RenderData::plain_shift`) |
+| Shift **MMX edge artefacts** | `PerformShift`'s first loop never advances its table pointer (rows 0–1 of staging repeat two pixels), the top and bottom rows wrap around and use the centre as the left neighbour, and the last pixel is never written (`docs/re/alchemy-shift.md`) | what everyone saw, since every WMP9 machine had MMX | a "clean edges" option |
+| Shift sub-effect **fallback** coordinates (`CToleranceShiftEffect` +0x4c/+0x50) | used for out-of-range results when `+0x4a` is clear | always (0, 0), so out-of-range pixels read from the top-left corner | — |
 | Higher internal resolution | DDraw path fixed at 384×288. The D3D path goes up to 1024² by window size | — | render at the canvas size |
 
 Fill this in for the other effects and visualizations as they are reverse engineered.

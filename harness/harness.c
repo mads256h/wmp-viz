@@ -52,11 +52,13 @@ static struct {
     const char *out;
     const char *levels;       /* input levels file, else synthetic */
     const char *crt;          /* native msvcrt.dll to bind the DLL to */
+    const char *cpu;          /* Alchemy CPU path: sse|mmx|nommx|host */
+    const char *effects;      /* Alchemy: comma-separated registry indices to keep */
     unsigned fpucw;           /* x87 control word to render with */
-    int frames, width, height, preset, bmp_every, trace_rand, alchemy_check;
+    int frames, width, height, preset, bmp_every, trace_rand, alchemy_check, paint;
     double fps;
     unsigned seed;
-} opt = { "alchemy", NULL, "out", NULL, NULL, 0x027F, 300, 384, 288, -1, 30, 0, 0, 30.0, 12345 };
+} opt = { "alchemy", NULL, "out", NULL, NULL, NULL, NULL, 0x027F, 300, 384, 288, -1, 30, 0, 0, 30.0, 12345 };
 
 /* ------------------------------------------------------------------------ */
 /* Deterministic environment (IAT hooks)                                     */
@@ -293,6 +295,33 @@ static int alchemy_surface_diff(IWMPEffects2 *fx, const DWORD *dib) {
     return diff;
 }
 
+/* Test pattern for --paint, so that effects which only move existing pixels
+ * (Shift, Blur) have something to move. Must match wmpvis-refdiff's
+ * `test_pattern`. */
+static DWORD test_pattern(unsigned gen, unsigned surf, int x, int y, int w, int h) {
+    DWORD v = (DWORD)x * 0x9E3779B1u + (DWORD)y * 0x85EBCA77u + gen * 0xC2B2AE3Du + surf * 0x27D4EB2Fu;
+    v ^= v >> 15; v *= 0x2C1B3C6Du; v ^= v >> 12; v *= 0x297A2D39u; v ^= v >> 15;
+    DWORD r = (DWORD)(x * 255 / w) ^ (v & 0x3f);
+    DWORD g = (DWORD)(y * 255 / h) ^ ((v >> 8) & 0x3f);
+    DWORD b = (v >> 16) & 0xff;
+    return r << 16 | g << 8 | b;
+}
+
+/* Fills Alchemy's three surfaces (CToleranceRenderData +0x3c/+0x40/+0x44, in
+ * that order) with the test pattern. */
+static void alchemy_paint(IWMPEffects2 *fx, unsigned gen) {
+    BYTE *rd = (BYTE *)fx + 0x5c;
+    for (unsigned k = 0; k < 3; k++) {
+        BYTE *surf = *(BYTE **)(rd + 0x3c + 4 * k);
+        if (!surf) continue;
+        int w = *(int *)(surf + 0x1c), h = *(int *)(surf + 0x20);
+        DWORD *bits = *(DWORD **)(surf + 0x70);
+        if (!bits) continue;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) bits[y * w + x] = test_pattern(gen, k, x, y, w, h);
+    }
+}
+
 /* ------------------------------------------------------------------------ */
 
 static void usage(void) {
@@ -309,6 +338,12 @@ static void usage(void) {
         "  --levels FILE     read 4096-byte level frames instead of synthesizing\n"
         "  --crt PATH        bind the DLL's msvcrt.dll imports to this (renamed) native msvcrt\n"
         "  --fpucw CW        x87 control word (default 0x027F, the Windows default)\n"
+        "  --cpu PATH        Alchemy only: sse|mmx|nommx|host. Overrides the CPUID results Alchemy\n"
+        "                    caches, selecting its SSE, MMX or plain C code paths (default sse)\n"
+        "  --effects LIST    Alchemy only: keep only these effects (registry indices, e.g. 0 or 0,3)\n"
+        "                    by giving the others an unused type, so no render step selects them\n"
+        "  --paint N         Alchemy only: before frames 1, 1+N, 1+2N, ... fill the front, back and\n"
+        "                    third surfaces with a test pattern (for effects that only move pixels)\n"
         "  --bmp-every K     also write frame_NNNNN.bmp every K frames\n"
         "  --trace-rand      log every rand()/srand() call with caller RVA\n"
         "  --alchemy-check   compare Render's output with Alchemy's internal surface\n");
@@ -327,6 +362,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--out")) opt.out = v;
         else if (!strcmp(a, "--levels")) opt.levels = v;
         else if (!strcmp(a, "--crt")) opt.crt = v;
+        else if (!strcmp(a, "--cpu")) opt.cpu = v;
+        else if (!strcmp(a, "--effects")) opt.effects = v;
+        else if (!strcmp(a, "--paint")) opt.paint = atoi(v);
         else if (!strcmp(a, "--fpucw")) opt.fpucw = (unsigned)strtoul(v, NULL, 0);
         else if (!strcmp(a, "--frames")) opt.frames = atoi(v);
         else if (!strcmp(a, "--fps")) opt.fps = atof(v);
@@ -384,10 +422,47 @@ int main(int argc, char **argv) {
     cf->lpVtbl->Release(cf);
     if (FAILED(hr)) { fprintf(stderr, "CreateInstance: 0x%08lx\n", hr); return 1; }
 
+    /* Alchemy's CToleranceRenderData (object+0xd8, i.e. interface+0x5c) caches
+     * CPUID: +0x32 = MMX, +0x33 = SSE. They pick the effects' code paths (e.g.
+     * CToleranceShiftData::PerformShift), so force them for reproducible,
+     * host-independent captures of each path. */
+    const char *cpu = opt.cpu ? opt.cpu : "sse";
+    int is_alchemy = !_stricmp(kv->name, "alchemy");
+    if (is_alchemy) {
+        BYTE *rd = (BYTE *)fx + 0x5c;
+        if (!strcmp(cpu, "sse")) { rd[0x32] = 1; rd[0x33] = 1; }
+        else if (!strcmp(cpu, "mmx")) { rd[0x32] = 1; rd[0x33] = 0; }
+        else if (!strcmp(cpu, "nommx")) { rd[0x32] = 0; rd[0x33] = 0; }
+        else if (strcmp(cpu, "host")) { fprintf(stderr, "bad --cpu %s\n", cpu); return 2; }
+    }
+    /* CToleranceEffects (object+0x3d8 = interface+0x35c): TArray<effect*> with
+     * data at +8 and count at +0xc. The effect's type is at +0x44. */
+    unsigned keep_mask = ~0u;
+    if (is_alchemy && opt.effects) {
+        BYTE *effects = (BYTE *)fx + 0x35c;
+        BYTE **list = *(BYTE ***)(effects + 8);
+        int count = *(int *)(effects + 0xc);
+        keep_mask = 0;
+        for (const char *p = opt.effects; *p; ) {
+            keep_mask |= 1u << strtoul(p, (char **)&p, 10);
+            if (*p == ',') p++;
+            else if (*p) { fprintf(stderr, "bad --effects %s\n", opt.effects); return 2; }
+        }
+        if (count <= 0) { fprintf(stderr, "--effects: no effects registered yet\n"); return 1; }
+        for (int i = 0; i < count; i++)
+            if (!(keep_mask & (1u << i))) *(int *)(list[i] + 0x44) = 0x7fff;
+    }
+
     FILE *meta = open_out("meta.txt", "w");
     fprintf(meta, "vis=%s\ndll=%s\nbase=%p\nframes=%d\nwidth=%d\nheight=%d\nfps=%g\nseed=%u\npreset=%d\nlevels=%s\n",
             kv->name, dll, (void *)g_mod, opt.frames, opt.width, opt.height, opt.fps, opt.seed,
             opt.preset, opt.levels ? opt.levels : "synthetic");
+    if (is_alchemy) {
+        BYTE *rd = (BYTE *)fx + 0x5c;
+        fprintf(meta, "cpu=%s\ncpu_mmx=%d\ncpu_sse=%d\n", cpu, rd[0x32], rd[0x33]);
+        if (opt.effects) fprintf(meta, "effects_keep_mask=0x%x\n", keep_mask);
+        if (opt.paint > 0) fprintf(meta, "paint=%d\n", opt.paint);
+    }
     for (size_t i = 0; i < NHOOKS; i++)
         fprintf(meta, "hook %s!%s patched=%d\n", g_hooks[i].dll, g_hooks[i].name, g_hooks[i].patched);
     /* Which C runtime did the DLL bind to? Wine's builtin DLLs carry a
@@ -464,6 +539,8 @@ int main(int argc, char **argv) {
         __asm__ volatile ("fnstcw %0" : "=m"(cw_before));
         if (cw_before != (unsigned short)opt.fpucw)
             fprintf(stderr, "frame %d: x87 control word changed to 0x%04x\n", f, cw_before);
+        if (is_alchemy && opt.paint > 0 && f >= 1 && (f - 1) % opt.paint == 0)
+            alchemy_paint((IWMPEffects2 *)fx, (unsigned)((f - 1) / opt.paint));
         hr = fx->lpVtbl->Render(fx, &tl, mem, &rc);
         GdiFlush();
 

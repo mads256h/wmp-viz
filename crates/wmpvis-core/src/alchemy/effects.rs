@@ -60,8 +60,14 @@ impl Effect for Placeholder {
     }
 }
 
-/// Builds the effects in registry order. Effect constructors may call `rand()`
-/// (the originals do, before `srand`), hence the generator argument.
-pub fn standard_effects(_rng: &mut dyn Rand) -> Vec<Box<dyn Effect>> {
-    REGISTRY.iter().map(|s| Box::new(Placeholder::new(s)) as Box<dyn Effect>).collect()
+/// Builds the effects in registry order. Effect constructors call `rand()` (the
+/// originals do, before `srand`), so construction order matters.
+pub fn standard_effects(rng: &mut dyn Rand) -> Vec<Box<dyn Effect>> {
+    REGISTRY
+        .iter()
+        .map(|s| match s.class_name {
+            "CToleranceShift" => Box::new(super::shift::Shift::new(s, rng)) as Box<dyn Effect>,
+            _ => Box::new(Placeholder::new(s)) as Box<dyn Effect>,
+        })
+        .collect()
 }

@@ -15,6 +15,7 @@ pub mod audio;
 pub mod debug;
 pub mod rng;
 pub mod surface;
+pub mod x87;
 
 pub use audio::{PlayState, TimedLevel};
 pub use rng::{MsvcRand, Rand};
