@@ -58,7 +58,19 @@ static struct {
     int frames, width, height, preset, bmp_every, trace_rand, alchemy_check, paint;
     double fps;
     unsigned seed;
-} opt = { "alchemy", NULL, "out", NULL, NULL, NULL, NULL, 0x027F, 300, 384, 288, -1, 30, 0, 0, 30.0, 12345 };
+} opt = {
+    /* Named, so adding a field can't shift the defaults (it once did). */
+    .vis = "alchemy",
+    .out = "out",
+    .fpucw = 0x027F,
+    .frames = 300,
+    .width = 384,
+    .height = 288,
+    .preset = -1,
+    .bmp_every = 30,
+    .fps = 30.0,
+    .seed = 12345,
+};
 
 /* ------------------------------------------------------------------------ */
 /* Deterministic environment (IAT hooks)                                     */

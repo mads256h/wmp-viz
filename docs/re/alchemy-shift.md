@@ -170,3 +170,11 @@ frames 1, 151, 301, … (Shift alone on a black screen stays black). `wmpvis-ref
   OScope's mirror and fold constant all fail. Computing the transition sine or Stretch's sine in `f64` instead
   of x87 extended precision does **not** fail. The difference is real but rare; the port keeps the x87 model
   (`x87.rs`).
+
+> **Note:** a harness bug (fixed with SuperStar) shifted the option defaults: runs that didn't pass `--fps` and
+> `--seed` used fps 12345, so the synthetic audio hardly changed, and seed 0. Those without `--paint` also got the
+> test pattern every 30 frames. The diffs were valid (refdiff reads the settings back from `meta.txt`), but the
+> runs exercised little level- and beat-driven behaviour. The runs below were redone with the real defaults.
+
+Redone at 30 fps, 3000 frames each: seeds 5 and 9 (`--cpu sse`) and seed 5 (`--cpu nommx`) are identical, and the
+combined-average and rows-per-frame mutants still fail.
