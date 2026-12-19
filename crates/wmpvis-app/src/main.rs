@@ -299,6 +299,7 @@ impl App {
             self.vis.resize(size.width as usize, size.height as usize);
         }
         self.vis.render(&self.levels);
+        self.vis.idle();
         self.frame += 1;
     }
 

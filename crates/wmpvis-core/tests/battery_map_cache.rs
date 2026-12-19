@@ -1,0 +1,31 @@
+//! Battery's movement map cache must not change a single pixel or `rand()` call:
+//! one instance builds every map when its preset is selected, the other has them
+//! all built ahead by `idle`, and both run the same preset switches.
+use wmpvis_core::wmp::Battery;
+use wmpvis_core::{MsvcRand, Rand, TimedLevel, Visualization};
+
+#[test]
+fn cached_maps_render_identically() {
+    let mut cold = Battery::with_rand_state(99);
+    let mut warm = Battery::with_rand_state(99);
+    for _ in 0..30 * 48 {
+        warm.idle();
+    }
+    let mut noise = MsvcRand::with_seed(7);
+    let mut lv = TimedLevel::default();
+    // Every preset, then back down: the second pass also hits `cold`'s own cache.
+    let order: Vec<usize> = (1..=25).chain((1..=25).rev()).collect();
+    for (step, &p) in order.iter().enumerate() {
+        assert!(cold.select_preset(p) && warm.select_preset(p));
+        for f in 0..3 {
+            for ch in 0..2 {
+                for v in lv.frequency[ch].iter_mut().chain(lv.waveform[ch].iter_mut()) {
+                    *v = (noise.rand() & 0xff) as u8;
+                }
+            }
+            cold.render(&lv);
+            warm.render(&lv);
+            assert!(cold.frame().pixels() == warm.frame().pixels(), "preset {p}, step {step}, frame {f}");
+        }
+    }
+}

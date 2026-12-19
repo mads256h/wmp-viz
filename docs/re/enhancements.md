@@ -143,7 +143,8 @@ See `docs/re/wmp-battery.md`.
 | **Blur wraps** horizontally into the neighbouring rows and vertically across the top and bottom edges | trails leak from one edge to the opposite one | clamp or mirror at the edges |
 | **CDotPlane reads both channels** whatever `MediaInfo` reported | none for real stereo; mono duplicates anyway | — |
 | **CDotPlane's grid size is unchecked** (`dbl1`); the point array is 50×50 | n > 50 reads and writes past the array | clamp (the port does) |
-| **Movement transitions depend on RAM** (`PlayerTransitions` defaults to on only with ≥ 500 MB and enough free memory) | the same preset switch animates on one machine and cuts on another | make it a setting |
+| **Movement transitions depend on RAM** (`PlayerTransitions` defaults to on only with ≥ 500 MB and enough free memory) | Randomization's movement changes animate on one machine and cut on another | make it a setting |
+| **Stock preset switches never transition**: the new movement replaces the old one at once (only Randomization uses the 18-step blend) | every preset switch is a hard cut | blend from the old movement's map, as Randomization does |
 | **Parameters are parsed by OLEAUT** (`VariantChangeTypeEx`, locale 0x409) | possibly an ulp away from a correctly rounded parse; no difference seen | parse exactly |
 | **Fixed 384×288**, stretched with COLORONCOLOR | blocky picture | expose the resolution; filtered scaling |
 | **`CSwirlShift` calls `rand()` for every pixel** of its map (a ±2 jitter) | ~110 000 calls into the shared generator whenever the map is built | own generator, or no jitter |
