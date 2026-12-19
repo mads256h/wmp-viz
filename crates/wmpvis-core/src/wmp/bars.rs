@@ -536,6 +536,22 @@ impl Visualization for Bars {
     fn frame(&self) -> &Surface {
         &self.out
     }
+
+    fn resize(&mut self, width: usize, height: usize) {
+        self.set_size(width, height);
+    }
+
+    fn preset_names(&self) -> &[&'static str] {
+        &PRESETS
+    }
+
+    fn current_preset(&self) -> usize {
+        self.preset as usize
+    }
+
+    fn select_preset(&mut self, index: usize) -> bool {
+        i32::try_from(index).is_ok_and(|i| self.set_preset(i))
+    }
 }
 
 /// 0x4b8c9629: moves each channel of `c` toward `target` by `step`, without

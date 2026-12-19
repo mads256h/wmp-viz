@@ -40,4 +40,20 @@ pub trait Visualization {
     fn zoom_rect(&self) -> Option<[i32; 4]> {
         None
     }
+    /// The size of the window the host draws into, in pixels. wmp.dll's GDI
+    /// visualizations draw at that size (the RECT `Render` gets); the others
+    /// render at a fixed resolution and ignore it.
+    fn resize(&mut self, _width: usize, _height: usize) {}
+    /// `GetPresetTitle` for each preset; empty if there are none.
+    fn preset_names(&self) -> &[&'static str] {
+        &[]
+    }
+    /// `GetCurrentPreset`.
+    fn current_preset(&self) -> usize {
+        0
+    }
+    /// `SetCurrentPreset`; false if `index` is out of range.
+    fn select_preset(&mut self, _index: usize) -> bool {
+        false
+    }
 }
