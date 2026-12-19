@@ -1,10 +1,9 @@
 # Battery (wmp.dll)
 
-Ported as `wmpvis_core::wmp::Battery` (`crates/wmpvis-core/src/wmp/battery/`): the engine, every movement the
-stock presets use, and the effects except `CJDar` and `CJiggyScribble` (and `CGalaxy`, which no stock preset
-uses). The presets made only of ported components are pixel-exact against the original under the harness at the
-default 384×288 (see "Verification"). Randomization (preset 0) and transitions between movements are not ported
-yet.
+Ported as `wmpvis_core::wmp::Battery` (`crates/wmpvis-core/src/wmp/battery/`): the engine, every movement and
+effect the stock presets use (all but `CGalaxy`, which no stock preset uses). All 25 stock presets are
+pixel-exact against the original under the harness at the default 384×288 (see "Verification"). Randomization
+(preset 0) and transitions between movements are not ported yet.
 
 Offsets are from the **object** unless noted. The engine E sits at obj+4 and its offsets are given from E.
 `IWMPEffects` sits at obj+0xcf8.
@@ -90,6 +89,14 @@ Fields:
 
 All three colour arrays hold 256 entries. The blend is 0x4b723888 (Ambience's): `a + trunc((b − a)·t)` per
 byte.
+
+**The lock is lost if the preset was chosen before the first frame.** Render creates the surfaces lazily
+(0x4b8be347 → 0x4b8be06e) and then passes the size to every preset (vt+0x14). The stock presets' handler
+(0x4b8c310d) saves E+0x7c, calls the common one (0x4b8c2ef3) and restores it. The Randomizer's vt+0x14 is the
+common one itself, and it calls vt+0x44 (0x4b8c2fd3, "message over"), which puts back the lock saved by vt+0x40
+("message shown", 0x4b8c2f9e: save E+0x7c at +0x658, then lock). The Randomizer never showed a message, so its
+saved byte is 0, and E+0x7c becomes 0 for every preset. A locked preset chosen afterwards keeps its lock. The
+forced fade to its palette runs either way; what is lost is the lock against the auto countdown.
 
 Step (0x4b8c0be1):
 
@@ -245,6 +252,8 @@ coordinates into the surface first. The edge effects draw the border as four lin
 | `CSpectrumEdge` | 1 | 0x4b8c7464 | only if dbl2 ≠ 0, dbl3 > 0, `ftol(dbl3) ≤ 15`, `ftol(dbl2) < 1023`. `idx = (idx + 1) % ftol(dbl3)` (+0xec); `hist[idx] = Σ freq1[i + 1] + freq0[i]` for even `i < dbl2`; `c = ftol(Σ_{j < dbl3} hist[j] / (dbl3·dbl2))`; dbl1 == 0 → `255 − c`, dbl1 > 5 → `ftol(c·0.9f)` |
 | `CCircleWaveform` | 2 | 0x4b8c766f | below |
 | `CDotPlane` | 2 | 0x4b8c560b | below |
+| `CJiggyScribble` | 2 | 0x4b8c8211 | below |
+| `CJDar` | 2 | 0x4b8c7b5d | below |
 
 ### CCircleWaveform (ctor 0x4b8c88f9)
 
@@ -260,6 +269,76 @@ coordinates into the surface first. The edge effects draw the border as four lin
   cosine. Channel 1: `(ftol(cos θ · r) + cx, cy − ftol(r · sin θ))` with the cosine stored as a double. From
   i = 1 on, clamped lines from the previous point in each channel's colour.
 - After all circles: `angle += π/64` (f32).
+
+### CJiggyScribble (ctor 0x4b8c8af9, vtable 0x4b5b7ddc)
+
++0xb8 rotation (double, 0). An epicycle in `ftol(dbl3)` points:
+
+- `lines = dbl7 == 9`; `step = dbl3 ≠ 0 ? 2π_f / dbl3 : 0` (2π_f is 2π as an f32, 6.2831854820251465).
+- `s = f1[5] + f1[3] + f1[1] + f0[4] + f0[2] + f0[0]`; `amp = s · 0.00065359477124183 · (dbl2 − dbl1)`
+  (1/1530: six bytes).
+- `v = dbl5 + rot`; `rot = v > 2π_f ? v − 2π_f : v`.
+- Point(t), with `u = t·dbl4`:
+  - `a = fcos(u)·dbl1 + fcos(t)·amp` and `b = fsin(u)·dbl1 + fsin(t)·amp`;
+  - `r = sqrt(b·b + a·a)` and `θ = fpatan(st1 = a, st0 = b) + rot`. That is the angle of (b, a): x and y are
+    swapped;
+  - `(fcos θ · r + w/2, fsin θ · r + h/2)`.
+- t runs from 0 by `t = step + t`. Dots: if the point lies in the surface (as doubles), A[ftol(Y)·w + ftol(X)] =
+  0xff. Lines: clamped lines from point(0), then from each point to the next, in 0xff.
+
+### CJDar (ctor 0x4b8c8969, vtable 0x4b5b7dac, randomize 0x4b8c7a48)
+
+Fields: +0xb0 colour (byte), +0xb8 angle (double), +0xc0 a bouncer, +0xf8 ray count, +0xfc toggle.
+
+The ctor runs inside the engine's ctor, **before FinalConstruct's `srand`**, so it draws from a fresh thread's
+generator (state 1) in the harness, and the effects are constructed in the order of the engine list (`CJDar`
+is the only stock one that calls `rand`):
+
+1. colour = rand % 256;
+2. angle = `rand · 3.051851e-05f · π_f` (stored as a double);
+3. y = rand % 200, then x = rand % 200 (the bouncer's position, as ints and f32);
+4. vy = `f32(rand · 3.051851e-05f)`, then vx the same.
+
+dbl2 = 1 and dbl7 = 100.
+
+The bouncer (0x4b8c792d, also in `CGalaxy`) keeps x, y (ints at +0, +4), a box of 0..512 × 0..352 (fixed,
+whatever the surface size), a size of 40×40, the velocity (f32, +0x28/+0x2c) and the position (f32,
++0x30/+0x34). Step (0x4b8c799f, k = 6.0f):
+
+- `fx = f32(k·vx + fx)`, and x = ftol of the **unrounded** sum; `fy = f32(k·vy + fy)`, y = ftol(fy).
+- vx flips if `x + 40 ≥ 512 && vx > 0` or `x ≤ 0 && vx < 0`; vy likewise with 352.
+
+Render, only if dbl4 ≠ 0:
+
+- n = ftol(dbl4) (+0xf8); step the bouncer.
+- `bass = (f1[0] + f0[1] + f0[0]) · f32(1/9000)`; `k = ftol(−6.0 · bass)`; `angle = bass + angle`;
+  `colour = (colour − k) % 256`; angle −= 2π_f if above it.
+- `len = rand() % (w >> 1)`; `sum = Σ_{j < 512} f0[2j] + f1[2j + 1]`; `per = 1024 / n`. Nothing more unless
+  sum, per and n are all non-zero.
+- For each ray i < n, starting at the centre:
+  - `part` sums pairs walking down from offset 0x7ff − i·per of the 2048-byte spectrum (the channels laid end to
+    end): `bin[q − 0x3ff] + bin[q]`, `(per − 2)/2 + 1` times (none if per ≤ 1), as doubles;
+  - `acc += ftol(part)`; `radius = acc · len / sum`;
+  - `off = (1/(per·255)) · part · dbl5`, negated by `ftol(dbl2)`: 0 for even i, 1 when the toggle (flipped
+    every ray, kept across frames) is 0, else when `rand % 2 == 1`;
+  - `θ = off + angle`; `(x, y) = (ftol(fcos θ · radius) + w/2, ftol(fsin θ · radius) + h/2)`;
+  - an arc from the previous point to (x, y) around the bouncer: 100 steps, the colour from +0xb0 to 0xff, mode
+    3, lines when dbl6 == 0. If dbl3 == 0, also the same arc mirrored through the centre (`w − …`, `h − …`).
+
+The arc (0x4b8c2c43, `x0` in `edx`, then y0, x1, y1, px, py, n, c0, c1, lines, mode):
+
+- Nothing when n = 0. `r0`, `r1` are the integer distances from the pivot, square-rooted; `dr = r1 − r0`.
+- The angles are `fpatan(dy, dx)`, or 0 when dx = 0, plus 2π_f if negative. **They stay in registers**: a0 is
+  used unrounded until the first step adds to it.
+- `d = a1 − a0`. Mode 1 always goes the other way round (`d − 2π_f`), 2 never, 4 when d < π_f, and others
+  (3) when d ≥ π_f.
+- For k < n: `rad = fsin(t)·dr + r0`, the point is `(ftol(fcos a · rad + px), ftol(fsin a · rad + py))`, in
+  colour `ftol(c)`, as a dot (if inside) or a clamped line from the previous point (from (x0, y0) at first).
+  Then `t += π_f/(2n)`, `a += d/n`, `c += (c1 − c0)/n`.
+
+A pivot far off-screen makes the first point land exactly on an integer, so whether it truncates one pixel
+lower depends on the 64-bit `fpatan`/`fcos` results. The port's x87 emulation rounds them to 64 bits for
+this reason.
 
 ## CDotPlane (0xc690 bytes, ctor 0x4b8c585d, vtable 0x4b5b8b84)
 
@@ -307,11 +386,13 @@ Run `harness --vis battery --preset 1` at 384×288 and compare with `wmpvis-refd
 The first frames show no dots because the first points are not yet in view. The palette's first fade starts on
 frame 0, and it shows from frame 2.
 
-Presets 2, 4, 8, 11, 12, 14, 16, 19, 23 and 24 (sa-mix, 360 frames each) are identical as well.
+Every other stock preset (2–25, `bat-pN`: sa-mix, 360 frames each) is identical as well. So are these:
+
+- 1500 synthetic frames of presets 3, 5, 7, 9, 13, 15, 18, 22 and 25 (`bat-long-pN`);
+- random spectra with seed 4242 for presets 6, 10, 20 and 21 (`bat-rand-pN`).
 
 Not covered yet:
 
-- the presets that use `CJDar` or `CJiggyScribble`;
 - Randomization;
 - preset switches (transitions);
 - other resolutions;

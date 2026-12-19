@@ -2,6 +2,7 @@
 //! fades between random gradients, and the blur every preset ends its frame with.
 
 use crate::wmp::ambience::blend;
+use crate::x87::{Ext, fcos_ext, fpatan, fsin, fsin_ext, ftol};
 use crate::{MsvcRand, Rand};
 
 /// The palette's colours as `0x00BBGGRR` (the bytes of a `PALETTEENTRY` without
@@ -294,3 +295,80 @@ impl Engine {
         self.line(cx(x0), cy(y0), cx(x1), cy(y1), c);
     }
 }
+
+impl Engine {
+    /// 0x4b8c2c43: `n` steps from (x0, y0) to (x1, y1) around the pivot (px, py): the
+    /// angle moves evenly (`mode` 1: the other way round; 2: as computed; 3: the
+    /// short way, 4: the long way), the radius eases by `sin(t)`, t = 0..π/2, and
+    /// the colour ramps from `c0` towards `c1`. Dots, or clamped lines when `lines`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn arc(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        px: i32,
+        py: i32,
+        n: i32,
+        c0: u8,
+        c1: u8,
+        lines: bool,
+        mode: u8,
+    ) {
+        if n == 0 {
+            return;
+        }
+        let nf = n as f64;
+        let cstep = (c1 as i32 - c0 as i32) as f64 / nf;
+        let (dx0, dy0, dx1, dy1) = (x0 - px, y0 - py, x1 - px, y1 - py);
+        let r0 = ((dx0.wrapping_mul(dx0)).wrapping_add(dy0.wrapping_mul(dy0)) as f64).sqrt();
+        let r1 = ((dx1.wrapping_mul(dx1)).wrapping_add(dy1.wrapping_mul(dy1)) as f64).sqrt();
+        let dr = r1 - r0;
+        // A vertical offset (dx == 0) counts as angle 0. The angles stay in registers:
+        // unrounded unless 2π is added.
+        let angle = |dx: i32, dy: i32| if dx == 0 { Ext::from_f64(0.0) } else { fpatan(dy as f64, dx as f64) };
+        let mut a0 = angle(dx0, dy0);
+        let mut a1 = angle(dx1, dy1);
+        if a0.hi < 0.0 {
+            a0 = Ext::from_f64(a0.fadd(TAU_F));
+        }
+        if a1.hi < 0.0 {
+            a1 = Ext::from_f64(a1.fadd(TAU_F));
+        }
+        let mut d = a1.fsub(a0);
+        let wrap = match mode {
+            1 => true,
+            2 => false,
+            4 => d < PI_F,
+            _ => d >= PI_F,
+        };
+        if wrap {
+            d = -(TAU_F - d);
+        }
+        let astep = d / nf;
+        let tstep = PI_F / (nf + nf);
+        let (pxf, pyf) = (px as f64, py as f64);
+        let (mut t, mut a, mut c) = (0.0f64, a0, c0 as f64);
+        let (mut lx, mut ly) = (x0, y0);
+        for _ in 0..n.max(0) {
+            let rad = fsin(t).fmul(dr) + r0;
+            let x = ftol(fcos_ext(a).fmul(rad) + pxf);
+            let y = ftol(fsin_ext(a).fmul(rad) + pyf);
+            if lines {
+                self.cline(lx, ly, x, y, ftol(c) as u8);
+                lx = x;
+                ly = y;
+            } else if (0..self.w).contains(&x) && (0..self.h).contains(&y) {
+                self.a[(y * self.w + x) as usize] = ftol(c) as u8;
+            }
+            t += tstep;
+            a = Ext::from_f64(a.fadd(astep));
+            c += cstep;
+        }
+    }
+}
+
+/// π and 2π as f32, as doubles.
+pub(super) const PI_F: f64 = 3.1415927410125732;
+pub(super) const TAU_F: f64 = 6.2831854820251465;
