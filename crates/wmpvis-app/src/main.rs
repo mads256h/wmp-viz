@@ -20,12 +20,14 @@ use winit::window::{Fullscreen, Window, WindowId};
 use wmpvis_core::alchemy::Alchemy;
 use wmpvis_core::analysis::Analyser;
 use wmpvis_core::debug::Scope;
+use wmpvis_core::wmp::Bars;
 use wmpvis_core::{PlayState, TimedLevel, Visualization};
 
 const USAGE: &str = "\
 usage: wmpvis [options]
 
-  --vis NAME        alchemy (default) or scope (debug view of the audio data)
+  --vis NAME        alchemy (default), bars (Bars and Waves) or scope (debug view of the audio data)
+  --preset N        start with preset N (Bars and Waves: 0 Bars, 1 Ocean Mist, 2 Fire Storm, 3 Scope)
   --seed N          seed for the visualization's rand() (default: current time, like the original)
   --effects LIST    Alchemy: only use these effects (registry indices, e.g. 0,4 = Shift + SuperStar;
                     0 Shift, 3 WonderWave, 4 SuperStar, 5 BassBounce, 6 AtomBalls). A debugging aid
@@ -37,18 +39,19 @@ usage: wmpvis [options]
   --list-devices    list input devices and exit
   --verbose         print audio statistics once per second
 
-keys: V next visualization, F / F11 / double click fullscreen, Esc leave fullscreen, Q quit";
+keys: V next visualization, P next preset, F / F11 / double click fullscreen, Esc leave fullscreen, Q quit";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VisKind {
     Alchemy,
+    Bars,
     Scope,
 }
 
 impl VisKind {
-    const ALL: [VisKind; 2] = [VisKind::Alchemy, VisKind::Scope];
+    const ALL: [VisKind; 3] = [VisKind::Alchemy, VisKind::Bars, VisKind::Scope];
 
-    fn create(self, seed: u32, effects: Option<u32>) -> Box<dyn Visualization> {
+    fn create(self, seed: u32, effects: Option<u32>, preset: usize) -> Box<dyn Visualization> {
         match self {
             VisKind::Alchemy => {
                 let mut a = Alchemy::new(seed);
@@ -62,6 +65,13 @@ impl VisKind {
                 }
                 Box::new(a)
             }
+            VisKind::Bars => {
+                // The window size arrives with the first tick.
+                let mut b = Bars::new(384, 288);
+                b.media_info(2); // the capture is always stereo
+                b.select_preset(preset);
+                Box::new(b)
+            }
             VisKind::Scope => Box::new(Scope::new(384, 288)),
         }
     }
@@ -72,6 +82,8 @@ struct Options {
     seed: Option<u32>,
     /// Bit mask of Alchemy registry indices to keep.
     effects: Option<u32>,
+    /// Preset to start with (WMP's default is 0).
+    preset: usize,
     /// Enhancement: apply BassBounce's zoom, which the original never showed.
     bass_bounce: bool,
     fps: f64,
@@ -84,6 +96,7 @@ fn parse_args() -> Result<Option<Options>, String> {
         vis: VisKind::Alchemy,
         seed: None,
         effects: None,
+        preset: 0,
         bass_bounce: false,
         fps: 30.0,
         source: Source::Playback,
@@ -96,12 +109,14 @@ fn parse_args() -> Result<Option<Options>, String> {
             "--vis" => {
                 o.vis = match value()?.as_str() {
                     "alchemy" => VisKind::Alchemy,
+                    "bars" => VisKind::Bars,
                     "scope" => VisKind::Scope,
                     v => return Err(format!("unknown visualization {v:?}")),
                 }
             }
             "--seed" => o.seed = Some(value()?.parse().map_err(|_| "bad --seed")?),
             "--bass-bounce" => o.bass_bounce = true,
+            "--preset" => o.preset = value()?.parse().map_err(|_| "bad --preset")?,
             "--effects" => {
                 let mut mask = 0u32;
                 for part in value()?.split(',') {
@@ -168,7 +183,7 @@ impl App {
         }
         let kind = options.vis;
         Self {
-            vis: kind.create(options.seed.unwrap_or_else(time_seed), options.effects),
+            vis: kind.create(options.seed.unwrap_or_else(time_seed), options.effects, options.preset),
             kind,
             capture,
             analyser: Analyser::new(),
@@ -194,7 +209,8 @@ impl App {
             },
             Err(e) => format!("no audio: {e}"),
         };
-        format!("{} — {source}", self.vis.title())
+        let preset = self.vis.preset_names().get(self.vis.current_preset()).map(|p| format!(": {p}"));
+        format!("{}{} — {source}", self.vis.title(), preset.unwrap_or_default())
     }
 
     /// One render step at the fixed frame rate.
@@ -216,6 +232,10 @@ impl App {
         }
         self.levels.state = if playing { PlayState::Playing } else { PlayState::Paused };
         self.levels.time_stamp = (self.frame as f64 * 10_000_000.0 / self.options.fps) as i64;
+        if let Some(g) = &self.gfx {
+            let size = g.window.inner_size();
+            self.vis.resize(size.width as usize, size.height as usize);
+        }
         self.vis.render(&self.levels);
         self.frame += 1;
     }
@@ -241,8 +261,16 @@ impl App {
     fn next_vis(&mut self) {
         let i = VisKind::ALL.iter().position(|&k| k == self.kind).unwrap_or(0);
         self.kind = VisKind::ALL[(i + 1) % VisKind::ALL.len()];
-        self.vis = self.kind.create(time_seed(), self.options.effects);
+        self.vis = self.kind.create(time_seed(), self.options.effects, 0);
         self.update_title();
+    }
+
+    fn next_preset(&mut self) {
+        let n = self.vis.preset_names().len();
+        if n > 0 {
+            self.vis.select_preset((self.vis.current_preset() + 1) % n);
+            self.update_title();
+        }
     }
 
     fn update_title(&self) {
@@ -327,6 +355,7 @@ impl ApplicationHandler for App {
                     "q" => event_loop.exit(),
                     "f" => self.toggle_fullscreen(),
                     "v" => self.next_vis(),
+                    "p" => self.next_preset(),
                     _ => {}
                 },
                 _ => {}
