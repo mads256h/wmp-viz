@@ -20,15 +20,18 @@ use winit::window::{Fullscreen, Window, WindowId};
 use wmpvis_core::alchemy::Alchemy;
 use wmpvis_core::analysis::Analyser;
 use wmpvis_core::debug::Scope;
-use wmpvis_core::wmp::{Bars, Particle, Spikes};
+use wmpvis_core::wmp::{Bars, Particle, Plenoptic, Spikes};
 use wmpvis_core::{PlayState, TimedLevel, Visualization};
 
 const USAGE: &str = "\
 usage: wmpvis [options]
 
-  --vis NAME        alchemy (default), bars (Bars and Waves), spikes, particle, or scope (debug view of the audio data)
+  --vis NAME        alchemy (default), bars (Bars and Waves), spikes, particle, plenoptic,
+                    or scope (debug view of the audio data)
   --preset N        start with preset N (Bars and Waves: 0 Bars, 1 Ocean Mist, 2 Fire Storm, 3 Scope;
-                    Spikes: 0 Spike, 1 Amoeba; Particle: 0 Particle, 1 Rotating Particle)
+                    Spikes: 0 Spike, 1 Amoeba; Particle: 0 Particle, 1 Rotating Particle;
+                    Plenoptic: 0 Random, 1 Smokey Circles, 2 Smokey Lines, 3 Vox, 4 Flame, 5 Fountain,
+                    6 Spyro)
   --seed N          seed for the visualization's rand() (default: current time, like the original)
   --effects LIST    Alchemy: only use these effects (registry indices, e.g. 0,4 = Shift + SuperStar;
                     0 Shift, 3 WonderWave, 4 SuperStar, 5 BassBounce, 6 AtomBalls). A debugging aid
@@ -48,11 +51,13 @@ enum VisKind {
     Bars,
     Spikes,
     Particle,
+    Plenoptic,
     Scope,
 }
 
 impl VisKind {
-    const ALL: [VisKind; 5] = [VisKind::Alchemy, VisKind::Bars, VisKind::Spikes, VisKind::Particle, VisKind::Scope];
+    const ALL: [VisKind; 6] =
+        [VisKind::Alchemy, VisKind::Bars, VisKind::Spikes, VisKind::Particle, VisKind::Plenoptic, VisKind::Scope];
 
     fn create(self, seed: u32, effects: Option<u32>, preset: usize) -> Box<dyn Visualization> {
         match self {
@@ -83,6 +88,13 @@ impl VisKind {
             }
             VisKind::Particle => {
                 let mut p = Particle::new(384, 288);
+                p.media_info(2);
+                p.select_preset(preset);
+                Box::new(p)
+            }
+            VisKind::Plenoptic => {
+                // Random's picks come from rand(), whose state WMP shares with other code.
+                let mut p = Plenoptic::with_rand_state(seed);
                 p.media_info(2);
                 p.select_preset(preset);
                 Box::new(p)
@@ -127,6 +139,7 @@ fn parse_args() -> Result<Option<Options>, String> {
                     "bars" => VisKind::Bars,
                     "spikes" => VisKind::Spikes,
                     "particle" => VisKind::Particle,
+                    "plenoptic" => VisKind::Plenoptic,
                     "scope" => VisKind::Scope,
                     v => return Err(format!("unknown visualization {v:?}")),
                 }

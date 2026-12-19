@@ -4,8 +4,10 @@
 pub mod bars;
 pub mod dib;
 pub mod particle;
+pub mod plenoptic;
 pub mod spikes;
 
 pub use bars::Bars;
 pub use particle::Particle;
+pub use plenoptic::Plenoptic;
 pub use spikes::Spikes;

@@ -62,6 +62,7 @@ static struct {
     const char *effects;      /* Alchemy: comma-separated registry indices to keep */
     const char *setters;      /* OFF=VAL[,..]: wmp.dll property setters to call after the preset */
     const char *peek;         /* OFF:LEN[,OFF:LEN..]: interface-relative bytes dumped after each frame */
+    const char *states;       /* F:S[,F:S..]: from frame F on, TimedLevel.state is S */
     unsigned fpucw;           /* x87 control word to render with */
     int frames, width, height, preset, bmp_every, trace_rand, alchemy_check, paint, channels, repeat_every;
     double fps;
@@ -358,6 +359,7 @@ static void usage(void) {
         "  --preset N        SetCurrentPreset(N) before rendering\n"
         "  --channels N      channel count passed to MediaInfo (default 2)\n"
         "  --repeat-every N  every Nth frame repeats the previous frame's time stamp\n"
+        "  --states F:S,..   from frame F on, pass play state S (0 stopped, 1 paused, 2 playing)\n"
         "  --levels FILE     read 4096-byte level frames instead of synthesizing\n"
         "  --crt PATH        bind the DLL's msvcrt.dll imports to this (renamed) native msvcrt\n"
         "  --fpucw CW        x87 control word (default 0x027F, the Windows default)\n"
@@ -395,6 +397,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--set")) opt.setters = v;
         else if (!strcmp(a, "--channels")) opt.channels = atoi(v);
         else if (!strcmp(a, "--repeat-every")) opt.repeat_every = atoi(v);
+        else if (!strcmp(a, "--states")) opt.states = v;
         else if (!strcmp(a, "--paint")) opt.paint = atoi(v);
         else if (!strcmp(a, "--fpucw")) opt.fpucw = (unsigned)strtoul(v, NULL, 0);
         else if (!strcmp(a, "--frames")) opt.frames = atoi(v);
@@ -540,6 +543,7 @@ int main(int argc, char **argv) {
     fx->lpVtbl->MediaInfo(fx, opt.channels, 44100, title);
     fprintf(meta, "channels=%d\n", opt.channels);
     if (opt.repeat_every > 0) fprintf(meta, "repeat_every=%d\n", opt.repeat_every);
+    if (opt.states) fprintf(meta, "states=%s\n", opt.states);
     SysFreeString(title);
     if (opt.preset >= 0) {
         hr = fx->lpVtbl->SetCurrentPreset(fx, opt.preset);
@@ -588,6 +592,13 @@ int main(int argc, char **argv) {
             synth_levels(f, &tl);
         }
         tl.state = play_state;
+        for (const char *p = opt.states; p && *p; ) {
+            int from, st, n = 0;
+            if (sscanf(p, "%d:%d%n", &from, &st, &n) != 2) { fprintf(stderr, "bad --states %s\n", opt.states); return 2; }
+            if (f >= from) tl.state = st;
+            p += n;
+            if (*p == ',') p++;
+        }
         {
             int tf = opt.repeat_every > 0 && f > 0 && f % opt.repeat_every == 0 ? f - 1 : f;
             tl.timeStamp = (LONGLONG)((double)tf * 10000000.0 / opt.fps);
