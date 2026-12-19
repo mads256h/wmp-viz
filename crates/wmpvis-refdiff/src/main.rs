@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use wmpvis_core::alchemy::Alchemy;
+use wmpvis_core::wmp::Bars;
 use wmpvis_core::{PlayState, TimedLevel, Visualization};
 
 struct Args {
@@ -73,41 +74,8 @@ fn paint(vis: &mut Alchemy, generation: u32) {
     }
 }
 
-fn read_meta(dir: &Path) -> Result<HashMap<String, String>, String> {
-    let text = fs::read_to_string(dir.join("meta.txt")).map_err(|e| format!("meta.txt: {e}"))?;
-    Ok(text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect())
-}
-
-fn meta_num<T: std::str::FromStr>(m: &HashMap<String, String>, k: &str) -> Result<T, String> {
-    m.get(k).ok_or(format!("meta.txt has no {k}"))?.parse().map_err(|_| format!("meta.txt: bad {k}"))
-}
-
-fn write_ppm(path: &Path, w: usize, h: usize, px: impl Iterator<Item = u32>) -> std::io::Result<()> {
-    let mut buf = format!("P6\n{w} {h}\n255\n").into_bytes();
-    for p in px {
-        buf.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
-    }
-    fs::write(path, buf)
-}
-
-fn run(args: Args) -> Result<bool, String> {
-    let meta = read_meta(&args.capture)?;
-    let vis = meta.get("vis").map(String::as_str).unwrap_or("");
-    if vis != "alchemy" {
-        return Err(format!("unsupported visualization {vis:?} (only alchemy so far)"));
-    }
-    let (w, h): (usize, usize) = (meta_num(&meta, "width")?, meta_num(&meta, "height")?);
-    let seed: u32 = meta_num(&meta, "seed")?;
-    let fps: f64 = meta_num(&meta, "fps")?;
-    let levels = fs::read(args.capture.join("levels.raw")).map_err(|e| format!("levels.raw: {e}"))?;
-    let reference = fs::read(args.capture.join("frames.raw")).map_err(|e| format!("frames.raw: {e}"))?;
-    let frame_bytes = w * h * 4;
-    let mut n = (levels.len() / TimedLevel::RAW_LEN).min(reference.len() / frame_bytes);
-    if let Some(f) = args.frames {
-        n = n.min(f);
-    }
-
-    let mut vis = Alchemy::new(seed);
+/// Applies the harness's Alchemy-only options.
+fn alchemy_setup(vis: &mut Alchemy, meta: &HashMap<String, String>, w: usize, h: usize) -> Result<(), String> {
     if (vis.frame().width(), vis.frame().height()) != (w, h) {
         return Err(format!(
             "capture is {w}x{h}, but Alchemy renders {}x{}; capture with --size 384x288",
@@ -129,6 +97,107 @@ fn run(args: Args) -> Result<bool, String> {
             }
         }
     }
+    Ok(())
+}
+
+/// Applies the harness's `--set` calls (`set[0xOFF]=0xVAL -> 0xHR` lines in meta.txt,
+/// in order) to Bars and Waves' settings.
+fn bars_setters(b: &mut Bars, meta_text: &HashMap<String, String>) -> Result<(), String> {
+    let mut calls: Vec<(u32, u32)> = Vec::new();
+    for (k, v) in meta_text {
+        if let Some(off) = k.strip_prefix("set[0x").and_then(|k| k.strip_suffix(']')) {
+            let off = u32::from_str_radix(off, 16).map_err(|_| format!("meta.txt: bad {k}"))?;
+            let val = v.split(' ').next().unwrap_or("").trim_start_matches("0x");
+            calls.push((off, u32::from_str_radix(val, 16).map_err(|_| format!("meta.txt: bad {k}"))?));
+        }
+    }
+    calls.sort(); // a HashMap loses the order; tests set each property once.
+    let s = &mut b.settings;
+    for (off, val) in calls {
+        let f = f32::from_bits(val);
+        let i = val as i32;
+        match off {
+            0x20 => s.mode = i,
+            0x28 => s.peaks = val as u16 != 0,
+            0x30 => s.peak_hold = i,
+            0x38 => s.peak_accel = f,
+            0x40 => s.peak_speed = f,
+            0x48 => s.bar_accel = f,
+            0x50 => s.bar_speed = f,
+            0x70 => s.gap = i,
+            0x78 => s.bar_width = i,
+            0x80 => s.gain = f,
+            0x88 => s.fade_step = i,
+            0x90 => s.fade = i,
+            _ => return Err(format!("unsupported setter 0x{off:x}")),
+        }
+    }
+    Ok(())
+}
+
+fn read_meta(dir: &Path) -> Result<HashMap<String, String>, String> {
+    let text = fs::read_to_string(dir.join("meta.txt")).map_err(|e| format!("meta.txt: {e}"))?;
+    Ok(text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect())
+}
+
+fn meta_num<T: std::str::FromStr>(m: &HashMap<String, String>, k: &str) -> Result<T, String> {
+    m.get(k).ok_or(format!("meta.txt has no {k}"))?.parse().map_err(|_| format!("meta.txt: bad {k}"))
+}
+
+fn write_ppm(path: &Path, w: usize, h: usize, px: impl Iterator<Item = u32>) -> std::io::Result<()> {
+    let mut buf = format!("P6\n{w} {h}\n255\n").into_bytes();
+    for p in px {
+        buf.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+    }
+    fs::write(path, buf)
+}
+
+/// The visualization under test, set up like the harness set up the original.
+enum Vis {
+    Alchemy(Box<Alchemy>),
+    Bars(Box<Bars>),
+}
+
+impl Vis {
+    fn get(&mut self) -> &mut dyn Visualization {
+        match self {
+            Vis::Alchemy(v) => v.as_mut(),
+            Vis::Bars(v) => v.as_mut(),
+        }
+    }
+}
+
+fn run(args: Args) -> Result<bool, String> {
+    let meta = read_meta(&args.capture)?;
+    let name = meta.get("vis").map(String::as_str).unwrap_or("");
+    let (w, h): (usize, usize) = (meta_num(&meta, "width")?, meta_num(&meta, "height")?);
+    let seed: u32 = meta_num(&meta, "seed")?;
+    let fps: f64 = meta_num(&meta, "fps")?;
+    let levels = fs::read(args.capture.join("levels.raw")).map_err(|e| format!("levels.raw: {e}"))?;
+    let reference = fs::read(args.capture.join("frames.raw")).map_err(|e| format!("frames.raw: {e}"))?;
+    let frame_bytes = w * h * 4;
+    let mut n = (levels.len() / TimedLevel::RAW_LEN).min(reference.len() / frame_bytes);
+    if let Some(f) = args.frames {
+        n = n.min(f);
+    }
+
+    let preset: i32 = meta_num(&meta, "preset")?;
+    let mut vis = match name {
+        "alchemy" => Vis::Alchemy(Box::new(Alchemy::new(seed))),
+        "bars" => {
+            let mut b = Bars::new(w, h);
+            b.media_info(2); // the harness's MediaInfo(2, 44100, ...)
+            if preset >= 0 && !b.set_preset(preset) {
+                return Err(format!("bad preset {preset}"));
+            }
+            bars_setters(&mut b, &meta)?;
+            Vis::Bars(Box::new(b))
+        }
+        _ => return Err(format!("unsupported visualization {name:?}")),
+    };
+    if let Vis::Alchemy(a) = &mut vis {
+        alchemy_setup(a, &meta, w, h)?;
+    }
     let paint_every: usize = meta.get("paint").map(|_| meta_num(&meta, "paint")).transpose()?.unwrap_or(0);
     if let Some(out) = &args.out {
         fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -142,17 +211,21 @@ fn run(args: Args) -> Result<bool, String> {
     for f in 0..n {
         let raw = &levels[f * TimedLevel::RAW_LEN..][..TimedLevel::RAW_LEN];
         let tl = TimedLevel::from_raw(raw, PlayState::Playing, (f as f64 * 10_000_000.0 / fps) as i64);
-        if paint_every > 0 && f >= 1 && (f - 1) % paint_every == 0 {
-            paint(&mut vis, ((f - 1) / paint_every) as u32);
+        if let Vis::Alchemy(a) = &mut vis
+            && paint_every > 0
+            && f >= 1
+            && (f - 1) % paint_every == 0
+        {
+            paint(a, ((f - 1) / paint_every) as u32);
         }
-        vis.render(&tl);
-        vis.frame().write_bgrx(&mut ours);
-        if let Some(z) = &zoom_ref {
+        vis.get().render(&tl);
+        vis.get().frame().write_bgrx(&mut ours);
+        if let (Some(z), Vis::Alchemy(a)) = (&zoom_ref, &vis) {
             let theirs: Vec<i32> =
                 z[f * 16..][..16].as_chunks::<4>().0.iter().map(|b| i32::from_le_bytes(*b)).collect();
-            if theirs != vis.render_data.zoom_rect {
+            if theirs != a.render_data.zoom_rect {
                 if !args.quiet && zoom_diffs < 10 {
-                    println!("frame {f}: zoom rect {:?}, original {theirs:?}", vis.render_data.zoom_rect);
+                    println!("frame {f}: zoom rect {:?}, original {theirs:?}", a.render_data.zoom_rect);
                 }
                 zoom_diffs += 1;
             }

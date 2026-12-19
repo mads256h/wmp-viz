@@ -423,13 +423,13 @@ fn skip_bins(rate: u32) -> usize {
 
 /// The fast log: `mant[(bits >> 12) & 0x7ff] + expo[(bits >> 23) & 0xff]` on a
 /// float's bit pattern, clamped to a byte. 255/80 units per dB of power.
-struct DbTables {
+pub(crate) struct DbTables {
     mant: [i32; 2048],
     expo: [i32; 256],
 }
 
 impl DbTables {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         // The tables in wmp.dll (0x4b9aee18, 0x4b9b0e18) are exactly these, rounded
         // as C's (int)(v + 0.5). No entry is within 0.0003 of a rounding boundary,
         // so libm differences can't change them.
@@ -447,7 +447,7 @@ impl DbTables {
     }
 
     #[inline]
-    fn convert(&self, v: f32) -> u8 {
+    pub(crate) fn convert(&self, v: f32) -> u8 {
         let bits = v.to_bits();
         let x = self.mant[(bits >> 12 & 0x7ff) as usize] + self.expo[(bits >> 23 & 0xff) as usize];
         x.clamp(0, 255) as u8

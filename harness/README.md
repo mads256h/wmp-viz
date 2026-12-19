@@ -111,9 +111,24 @@ because by bare name Wine hands out its builtin `wmp.dll`.
 
 | vis | creator | status under Wine |
 |---|---|---|
-| bars | 0x4b8cb3ea | renders |
+| bars | 0x4b8cb3ea | renders; ported and pixel-exact (`docs/re/wmp-bars.md`) |
 | spikes | 0x4b8d45a7 | renders |
 | particle | 0x4b8cd670 | renders |
 | ambience | 0x4b63aa69 | renders |
 | plenoptic | 0x4b8ced34 | renders, output not checked yet |
 | battery | 0x4b8bf269 | black: Wine's ddraw fails to create a texture (`SetSurfaceDesc`) |
+
+Two options help with these:
+
+- `--set OFF=VAL[,OFF=VAL..]` calls the property interface's (object + 0) method at vtable offset `OFF` with the
+  32-bit `VAL` (float setters take the float's bits, e.g. `0x3fc00000` for 1.5) after `--preset`. Each call is
+  logged in `meta.txt` as `set[0xOFF]=0xVAL -> 0xHRESULT`; `wmpvis-refdiff` replays them.
+- `--peek OFF:LEN[,..]` appends those bytes of the effect object (offsets from the `IWMPEffects` pointer) to
+  `peek.raw` after every frame, to compare internal state such as Bars' band edges.
+
+Example: Bars and Waves' dot mode with real levels (spectrum B and waveform taken from a `sadiff` capture):
+
+```sh
+harness/run.sh captures/bars-dots --vis bars --set 0x20=4 --levels Z:$PWD/captures/levels/sa-mix-1-B.raw --frames 360
+target/release/wmpvis-refdiff captures/bars-dots
+```
