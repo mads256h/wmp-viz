@@ -51,10 +51,12 @@ static struct {
     const char *dll;          /* override DLL path */
     const char *out;
     const char *levels;       /* input levels file, else synthetic */
+    const char *crt;          /* native msvcrt.dll to bind the DLL to */
+    unsigned fpucw;           /* x87 control word to render with */
     int frames, width, height, preset, bmp_every, trace_rand, alchemy_check;
     double fps;
     unsigned seed;
-} opt = { "alchemy", NULL, "out", NULL, 300, 384, 288, -1, 30, 0, 0, 30.0, 12345 };
+} opt = { "alchemy", NULL, "out", NULL, NULL, 0x027F, 300, 384, 288, -1, 30, 0, 0, 30.0, 12345 };
 
 /* ------------------------------------------------------------------------ */
 /* Deterministic environment (IAT hooks)                                     */
@@ -110,6 +112,51 @@ static Hook g_hooks[] = {
     {"kernel32.dll", "GetSystemTimeAsFileTime", h_GetSystemTimeAsFileTime},
 };
 #define NHOOKS (sizeof g_hooks / sizeof g_hooks[0])
+
+/* Resolve the imports of a module mapped with DONT_RESOLVE_DLL_REFERENCES,
+ * binding msvcrt.dll to `crt` instead of Wine's builtin, then run DllMain.
+ * Wine's own DLLs need the builtin msvcrt, so it can't be swapped
+ * process-wide. */
+static int load_with_crt(HMODULE mod, HMODULE crt) {
+    BYTE *base = (BYTE *)mod;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
+    IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    for (IMAGE_IMPORT_DESCRIPTOR *d = (IMAGE_IMPORT_DESCRIPTOR *)(base + dir.VirtualAddress); dir.VirtualAddress && d->Name; d++) {
+        const char *dll = (const char *)(base + d->Name);
+        HMODULE dep = !_stricmp(dll, "msvcrt.dll") ? crt : LoadLibraryA(dll);
+        if (!dep) { fprintf(stderr, "cannot load %s\n", dll); return 0; }
+        /* Always use the name table: the IAT holds addresses bound to XP's DLLs. */
+        IMAGE_THUNK_DATA *names = (IMAGE_THUNK_DATA *)(base + d->OriginalFirstThunk);
+        IMAGE_THUNK_DATA *iat = (IMAGE_THUNK_DATA *)(base + d->FirstThunk);
+        for (; names->u1.AddressOfData; names++, iat++) {
+            const char *fn = IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)
+                ? (const char *)(DWORD_PTR)IMAGE_ORDINAL(names->u1.Ordinal)
+                : (const char *)((IMAGE_IMPORT_BY_NAME *)(base + names->u1.AddressOfData))->Name;
+            /* Debug aid: WMPVIZ_CRT_BUILTIN=f1,f2 binds those msvcrt functions to
+             * Wine's builtin instead, to find which ones change the output. */
+            HMODULE src = dep;
+            const char *only = getenv("WMPVIZ_CRT_BUILTIN");
+            if (dep == crt && only && !IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) {
+                char list[512];
+                snprintf(list, sizeof list, ",%s,", only);
+                char key[128];
+                snprintf(key, sizeof key, ",%s,", fn);
+                if (strstr(list, key)) src = GetModuleHandleA("msvcrt.dll");
+            }
+            FARPROC p = GetProcAddress(src, fn);
+            if (!p) {
+                if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) fprintf(stderr, "unresolved %s!#%u\n", dll, (unsigned)(DWORD_PTR)fn);
+                else fprintf(stderr, "unresolved %s!%s\n", dll, fn);
+                return 0;
+            }
+            DWORD old;
+            VirtualProtect(&iat->u1.Function, sizeof(void *), PAGE_READWRITE, &old);
+            iat->u1.Function = (DWORD_PTR)p;
+            VirtualProtect(&iat->u1.Function, sizeof(void *), old, &old);
+        }
+    }
+    return 1;
+}
 
 static void patch_iat(HMODULE mod) {
     BYTE *base = (BYTE *)mod;
@@ -232,6 +279,8 @@ static void usage(void) {
         "  --seed S          value returned by time(), i.e. the srand seed (default 12345)\n"
         "  --preset N        SetCurrentPreset(N) before rendering\n"
         "  --levels FILE     read 4096-byte level frames instead of synthesizing\n"
+        "  --crt PATH        bind the DLL's msvcrt.dll imports to this (renamed) native msvcrt\n"
+        "  --fpucw CW        x87 control word (default 0x027F, the Windows default)\n"
         "  --bmp-every K     also write frame_NNNNN.bmp every K frames\n"
         "  --trace-rand      log every rand()/srand() call with caller RVA\n"
         "  --alchemy-check   compare Render's output with Alchemy's internal surface\n");
@@ -249,6 +298,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--dll")) opt.dll = v;
         else if (!strcmp(a, "--out")) opt.out = v;
         else if (!strcmp(a, "--levels")) opt.levels = v;
+        else if (!strcmp(a, "--crt")) opt.crt = v;
+        else if (!strcmp(a, "--fpucw")) opt.fpucw = (unsigned)strtoul(v, NULL, 0);
         else if (!strcmp(a, "--frames")) opt.frames = atoi(v);
         else if (!strcmp(a, "--fps")) opt.fps = atof(v);
         else if (!strcmp(a, "--seed")) opt.seed = (unsigned)strtoul(v, NULL, 0);
@@ -267,10 +318,31 @@ int main(int argc, char **argv) {
     CreateDirectoryA(opt.out, NULL);
     CoInitialize(NULL);
 
+    /* x87 precision matters for pixel-exact output. Windows starts threads
+     * with 0x027F (53-bit precision, round to nearest, all exceptions masked),
+     * which is what WMP ran with. MinGW's startup code switches to 64-bit
+     * extended precision (0x037F), so put the Windows default back. */
+    unsigned short cw = (unsigned short)opt.fpucw;
+    __asm__ volatile ("fldcw %0" : : "m"(cw));
+
     const char *dll = opt.dll ? opt.dll : kv->dll;
-    g_mod = LoadLibraryA(dll);
-    if (!g_mod) { fprintf(stderr, "LoadLibrary(%s) failed: %lu\n", dll, GetLastError()); return 1; }
-    patch_iat(g_mod);
+    HMODULE crt = NULL;
+    if (opt.crt) {
+        crt = LoadLibraryA(opt.crt);
+        if (!crt) { fprintf(stderr, "LoadLibrary(%s) failed: %lu\n", opt.crt, GetLastError()); return 1; }
+        g_mod = LoadLibraryExA(dll, NULL, DONT_RESOLVE_DLL_REFERENCES);
+        if (!g_mod) { fprintf(stderr, "LoadLibraryEx(%s) failed: %lu\n", dll, GetLastError()); return 1; }
+        if (!load_with_crt(g_mod, crt)) return 1;
+        patch_iat(g_mod);   /* hooks must be in place before DllMain / static ctors */
+        IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)((BYTE *)g_mod + ((IMAGE_DOS_HEADER *)g_mod)->e_lfanew);
+        BOOL (WINAPI *entry)(HINSTANCE, DWORD, void *) =
+            (void *)((BYTE *)g_mod + nt->OptionalHeader.AddressOfEntryPoint);
+        if (!entry(g_mod, DLL_PROCESS_ATTACH, NULL)) { fprintf(stderr, "DllMain failed\n"); return 1; }
+    } else {
+        g_mod = LoadLibraryA(dll);
+        if (!g_mod) { fprintf(stderr, "LoadLibrary(%s) failed: %lu\n", dll, GetLastError()); return 1; }
+        patch_iat(g_mod);
+    }
     if (opt.trace_rand) g_randlog = open_out("rand.txt", "w");
     set_clock(0);
 
@@ -290,11 +362,23 @@ int main(int argc, char **argv) {
             opt.preset, opt.levels ? opt.levels : "synthetic");
     for (size_t i = 0; i < NHOOKS; i++)
         fprintf(meta, "hook %s!%s patched=%d\n", g_hooks[i].dll, g_hooks[i].name, g_hooks[i].patched);
+    /* Which C runtime did the DLL bind to? Wine's builtin DLLs carry a
+     * "Wine builtin DLL" marker right after the DOS header. */
+    if (!crt) crt = GetModuleHandleA("msvcrt.dll");
+    if (crt) {
+        char path[MAX_PATH] = "";
+        GetModuleFileNameA(crt, path, sizeof path);
+        int builtin = !memcmp((char *)crt + 0x40, "Wine builtin DLL", 16);
+        fprintf(meta, "msvcrt=%s (%s)\n", path, builtin ? "wine builtin" : "native");
+    }
     BSTR s = NULL;
     if (SUCCEEDED(fx->lpVtbl->GetTitle(fx, &s))) { print_bstr(meta, "title=", s); SysFreeString(s); }
     DWORD caps = 0;
     fx->lpVtbl->GetCapabilities(fx, &caps);
     fprintf(meta, "capabilities=0x%lx\n", caps);
+    unsigned short fpucw;
+    __asm__ volatile ("fnstcw %0" : "=m"(fpucw));
+    fprintf(meta, "x87_control_word=0x%04x\n", fpucw);
     LONG npresets = 0;
     fx->lpVtbl->GetPresetCount(fx, &npresets);
     fprintf(meta, "preset_count=%ld\n", npresets);
@@ -348,6 +432,10 @@ int main(int argc, char **argv) {
         fwrite(&tl, 4096, 1, flevels);
 
         unsigned long r0 = g_rand_calls;
+        unsigned short cw_before;
+        __asm__ volatile ("fnstcw %0" : "=m"(cw_before));
+        if (cw_before != (unsigned short)opt.fpucw)
+            fprintf(stderr, "frame %d: x87 control word changed to 0x%04x\n", f, cw_before);
         hr = fx->lpVtbl->Render(fx, &tl, mem, &rc);
         GdiFlush();
 

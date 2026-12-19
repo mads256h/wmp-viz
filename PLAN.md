@@ -105,7 +105,10 @@ Work top-down. Write findings to `docs/re/` as we go: one markdown file per clas
    bass bands, beat detection).
 7. **Bitmaps 206–210:** how they are used.
 
-Floating-point note: MSVC 2002-era x87 code. Because the target is pixel-exact, every float→int conversion,
+Floating-point note (measured with the harness): the x87 control word must be `0x027F` (53-bit precision).
+At 53-bit precision x87 arithmetic matches IEEE `f64` almost everywhere, so Rust `f64` is the model. Open question: whether the
+D3D path ran at 24-bit precision (no `D3DCREATE_FPU_PRESERVE`). Wine's and XP's msvcrt maths gave identical frames.
+Original note: MSVC 2002-era x87 code. Because the target is pixel-exact, every float→int conversion,
 the order of operations, and the precision (x87 80-bit intermediates vs `f32` stores) must be mirrored
 exactly. `sin`/`cos`/`sqrt` from msvcrt or x87 instructions may need bit-exact software implementations
 in Rust (x87 `fsin` results differ from libm). The harness diff is the judge.

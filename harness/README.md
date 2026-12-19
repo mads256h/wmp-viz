@@ -44,10 +44,24 @@ are found by name. Run `harness.exe --help`-style usage (any bad flag) for all o
   the surface size is still to be checked (`CToleranceVis::AllocateD3D`).
 - The CPU-dependent MMX paths are what runs here (`CheckForMMXandSSE` uses `cpuid`).
 
-## Fidelity caveats
-- The DLL's msvcrt imports (`pow`, `acos`, `floor`, `_ftol`, …) resolve to **Wine's msvcrt**, not XP's.
-  Results within the last bit can differ from real XP. For a fully faithful reference, copy
-  `msvcrt.dll` from the same XP install into `wmp/` and run with `WINEDLLOVERRIDES=msvcrt=n`.
+## Fidelity
+- **x87 precision is the one setting that matters.** Windows starts threads with control word `0x027F`
+  (53-bit precision), which WMP ran with. MinGW's startup switches to `0x037F` (64-bit), which changed
+  ~half the frames of a 1800-frame Alchemy run by a few levels. The harness sets `0x027F` before
+  loading the DLL (`--fpucw` overrides) and warns if anything changes it.
+  *For the port:* x87 with 53-bit precision behaves like IEEE `f64` for nearly all operations, so plain Rust
+  `f64` arithmetic is the right model (watch out for `f32` stores and the extended exponent range).
+- **XP's C runtime:** if `wmp/msvcrt.dll` (XP SP3, 7.0.2600.5512) exists, `run.sh` binds the DLL's
+  `msvcrt.dll` imports to it (`--crt`). The DLL is mapped with `DONT_RESOLVE_DLL_REFERENCES`, its imports are
+  resolved by hand, the hooks are applied, and then its `DllMain` is called. Wine's own DLLs keep Wine's
+  msvcrt, because swapping it process-wide breaks Wine. XP's msvcrt refuses to initialise unless the OS
+  reports NT 5.1, so `run.sh` sets `harness.exe`'s Wine version to `winxp`.
+  With the FPU pinned, Wine's and XP's msvcrt gave **identical** output over 1800 frames (seed 777), so
+  `pow`/`acos`/`floor`/`_ftol` agree here. Set `WMPVIZ_WINE_CRT=1` to use Wine's.
+  `WMPVIZ_CRT_BUILTIN=fn1,fn2` binds individual functions back to Wine's msvcrt, to bisect differences.
+- Real WMP9 usually ran Alchemy through **Direct3D 8**. D3D8 switches the FPU to 24-bit precision unless
+  the device is created with `D3DCREATE_FPU_PRESERVE`. Whether `CToleranceVis::DoCreateDevice` passes that
+  flag decides which precision "real" Alchemy used. This is still to be checked.
 
 ## wmp.dll visualizations (not working yet)
 `wmp.dll`'s `DllGetClassObject` returns `CLASS_E_CLASSNOTAVAILABLE` (0x80040111) for every built-in
