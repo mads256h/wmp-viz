@@ -80,12 +80,36 @@ static void set_clock(int frame) {
 
 static DWORD caller_rva(void *ret) { return (DWORD)((char *)ret - (char *)g_mod); }
 
-static int __cdecl h_rand(void) {
+/* Writes up to `max` return-address RVAs above our caller to the rand log, comma
+ * separated, by walking the EBP chain. The visualization DLLs are built with frame
+ * pointers (hotpatch prologues), which is good enough to tell which scheduler or
+ * effect method a rand() call came from. Stops at the first frame outside the
+ * module or outside the thread's stack. */
+static void log_callchain(void **fp, int max) {
+    NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+    char *lo = (char *)tib->StackLimit, *hi = (char *)tib->StackBase;
+    const char *sep = "";
+    for (int i = 0; i < max; i++) {
+        void **next = (void **)fp[0];
+        if ((char *)next <= (char *)fp || (char *)next < lo || (char *)next + 8 > hi) break;
+        fp = next;
+        DWORD rva = caller_rva(fp[1]);
+        if (rva >= 0x01000000) break;   /* left the module */
+        fprintf(g_randlog, "%s%08lx", sep, rva);
+        sep = ",";
+    }
+    if (!*sep) fputc('-', g_randlog);
+}
+
+static int __cdecl __attribute__((noinline)) h_rand(void) {
     g_holdrand = g_holdrand * 214013UL + 2531011UL;
     int v = (int)((g_holdrand >> 16) & 0x7fff);
     g_rand_calls++;
-    if (g_randlog)
-        fprintf(g_randlog, "%d rand %08lx %d\n", g_frame, caller_rva(__builtin_return_address(0)), v);
+    if (g_randlog) {
+        fprintf(g_randlog, "%d rand %08lx %d ", g_frame, caller_rva(__builtin_return_address(0)), v);
+        log_callchain((void **)__builtin_frame_address(0), 8);
+        fputc('\n', g_randlog);
+    }
     return v;
 }
 static void __cdecl h_srand(unsigned s) {

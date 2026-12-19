@@ -33,6 +33,14 @@
             pkgs.python3
             # i686-w64-mingw32-gcc, for the reference harness that loads the original DLLs
             pkgs.pkgsCross.mingw-msvcrt-i686.buildPackages.gcc
+            # The Rust port. nixpkgs' rustc ships the wasm32-unknown-unknown std;
+            # lld links it.
+            pkgs.rustc
+            pkgs.cargo
+            pkgs.clippy
+            pkgs.rustfmt
+            pkgs.rust-analyzer
+            pkgs.lld
           ]
           ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isx86_64 [
             # Runs the 32-bit reference harness (WoW64 mode, no 32-bit host libs needed)

@@ -1,0 +1,10 @@
+[package]
+name = "wmpvis-refdiff"
+description = "Runs the Rust port on a reference-harness capture and diffs the frames"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wmpvis-core = { path = "../wmpvis-core" }

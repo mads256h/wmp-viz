@@ -259,6 +259,9 @@ vtable (base at 0x4b0d20e4):
 | 8 | +0x20 | **SizeChange()** |
 | 9–11 | +0x24.. | parameter hooks (`_GetParamEntries` / `OnSetParam(s)`), no-ops in the base |
 
+The base `MMXRender` and `NormalRender` are no-ops (one shared stub); in particular the base `MMXRender` does
+**not** fall back to `NormalRender`.
+
 Several base slots point at shared stubs that the linker folded together. That's why the PDB names them
 `DDrawError` / `CToleranceShift::OnSetParams`.
 

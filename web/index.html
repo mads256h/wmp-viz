@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>wmp-viz</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { color-scheme: dark; font: 14px system-ui, sans-serif; }
+  body { margin: 0; background: #000; color: #ccc; display: grid; grid-template-rows: auto 1fr; height: 100vh; }
+  header { display: flex; gap: .75rem; align-items: center; flex-wrap: wrap; padding: .5rem .75rem; background: #111; }
+  main { display: grid; place-items: center; min-height: 0; }
+  /* WMP blits with COLORONCOLOR (nearest neighbour), so scale without smoothing. */
+  canvas { image-rendering: pixelated; width: 100%; height: 100%; object-fit: contain; }
+  #status { margin-left: auto; opacity: .7; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<header>
+  <select id="vis">
+    <option value="0">Alchemy (skeleton: scheduler only, effects not ported yet)</option>
+    <option value="100">Debug scope</option>
+  </select>
+  <label>Audio file <input id="file" type="file" accept="audio/*"></label>
+  <button id="mic">Use microphone</button>
+  <button id="fullscreen">Fullscreen</button>
+  <span id="status">no audio</span>
+</header>
+<main><canvas id="canvas" width="384" height="288"></canvas></main>
+<script type="module" src="main.js"></script>
+</body>
+</html>

@@ -31,7 +31,7 @@ are found by name. Run `harness.exe --help`-style usage (any bad flag) for all o
 | `frames.raw` | `W*H*4` bytes per frame, BGRX, top-down |
 | `levels.raw` | the 4096-byte input of every frame |
 | `trace.txt` | frame, virtual ms, HRESULT, rand calls (+ surface diff with `--alchemy-check`) |
-| `rand.txt` | with `--trace-rand`: `frame rand|srand caller_rva value` |
+| `rand.txt` | with `--trace-rand`: `frame rand caller_rva value chain` / `frame srand caller_rva seed`. `chain` is up to 8 further return-address RVAs from an EBP walk (`-` if none). Functions without a frame pointer drop out of it |
 | `meta.txt` | parameters, hook status, title, presets |
 | `frame_NNNNN.bmp` | every `--bmp-every` frames |
 
