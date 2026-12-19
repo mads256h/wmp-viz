@@ -35,6 +35,8 @@ pub struct RenderData {
     third: usize,
     history: [f64; HISTORY],
     history_index: usize,
+    /// `+0x08`: this frame's audio data (the original keeps a pointer).
+    pub levels: Box<TimedLevel>,
 }
 
 impl RenderData {
@@ -60,6 +62,7 @@ impl RenderData {
             third: 2,
             history: [0.0; HISTORY],
             history_index: 0,
+            levels: Box::default(),
         }
     }
 
@@ -106,6 +109,7 @@ impl RenderData {
     /// `CToleranceRenderData::SetLevels` (0x4b0dbd3b): bass level and beat detection.
     pub fn set_levels(&mut self, levels: &TimedLevel) {
         self.frame_count += 1;
+        (*self.levels).clone_from(levels);
         // (CMusicalChangeDetector::NextSample runs here; its result is discarded.)
         let f = &levels.frequency;
         let s = f[0][1] as i32 + f[0][3] as i32 + f[0][5] as i32 + f[1][2] as i32 + f[1][4] as i32 + f[1][6] as i32;

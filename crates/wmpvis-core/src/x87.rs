@@ -99,6 +99,24 @@ impl Ext {
         self.hi + self.lo
     }
 
+    /// The value rounded once to `f32`, as `fstp dword` stores a register.
+    /// (`to_f64() as f32` would round twice.)
+    pub fn to_f32(self) -> f32 {
+        let f = self.hi as f32;
+        let back = f as f64;
+        if back == self.hi || self.lo == 0.0 {
+            return f;
+        }
+        // `hi` lies between two floats. It rounded to the nearer one, which is right
+        // unless `hi` is exactly halfway; then `lo` decides.
+        let other = if self.hi > back { f.next_up() } else { f.next_down() };
+        if (back + other as f64) * 0.5 != self.hi {
+            return f;
+        }
+        let (lower, upper) = if other > f { (f, other) } else { (other, f) };
+        if self.lo > 0.0 { upper } else { lower }
+    }
+
     /// `fmul` by a 53-bit operand: the exact product rounded to `f64`.
     #[inline]
     pub fn fmul(self, b: f64) -> f64 {
@@ -245,6 +263,18 @@ mod tests {
         let pi6 = Ext { hi: PIO2_1, lo: PIO2_2 }.div_f(3.0);
         let s = fsin_ext(pi6);
         assert!((s.hi - 0.5 + s.lo).abs() < 1e-25, "{s:?}");
+    }
+
+    #[test]
+    fn to_f32_rounds_once() {
+        // 1 + 2^-24 is halfway between 1.0f and 1.0f + 2^-23: ties go to even (1.0),
+        // unless the low part says the true value is above or below.
+        let mid = 1.0 + 2f64.powi(-24);
+        assert_eq!(Ext { hi: mid, lo: 0.0 }.to_f32(), 1.0);
+        assert_eq!(Ext { hi: mid, lo: 1e-30 }.to_f32(), 1.0 + 2f32.powi(-23));
+        assert_eq!(Ext { hi: mid, lo: -1e-30 }.to_f32(), 1.0);
+        assert_eq!(Ext { hi: -mid, lo: -1e-30 }.to_f32(), -(1.0 + 2f32.powi(-23)));
+        assert_eq!(Ext { hi: 0.3, lo: 1e-30 }.to_f32(), 0.3f32);
     }
 
     #[test]
