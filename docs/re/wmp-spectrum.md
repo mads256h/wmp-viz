@@ -32,7 +32,7 @@ module lock count++, QI. ATL interface map at 0x4b6a2098, `_InternalQueryInterfa
 | +0xa8 | samples in the window |
 | +0xac | per-channel waveform bytes, 2 × 0x800 |
 | +0x10b8 | FFT output buffer, 2048 floats, halfcomplex: `re[k] = b[k]`, `im[k] = b[2048−k]` |
-| +0x10c0 | byte: alternate analysis path (not yet decoded) |
+| +0x10c0 | byte: `wBitsPerSample > 16` (set by SetInputType 0x4b642cd7): use the double-precision buffers |
 | +0x10c8 | int64 running timestamp |
 | +0x10d8.. | pending input buffer (`ProcessInput`), its flags/timestamps |
 | +0x1134 | `WAVEFORMATEX *` (input type) |
@@ -62,15 +62,55 @@ for 16-bit (or wider) audio, analyses it with 0x4b722984. 8-bit audio takes 0x4b
   frame +0x800 + ch·0x400, and append the frame to the list.
 - Slide both buffers left by the hop (`memmove`); the window keeps `2048 − hop` samples.
 
-### Spectrum (0x4b72212c, per channel)
+### Input (0x4b72286b)
 
-1. FFT of the window (`0x4b722791`, object +0x64) into +0x10b8.
-2. Power of bins 1..1023: `(re² + im²) × 2⁻²²` (float), in place.
-3. `ebx` = the first bin at or above **20 Hz**, stepping by `rate × 2⁻¹¹` (`rate/2048` Hz).
-4. Spectrum B (frame +0x1018 + ch·0x400): `byte[i] = clamp(dB(bin[ebx + 1 + i]), 0, 255)` for i < 1023 − ebx; rest 0.
-5. If the bin width is not 44100/2048 = 21.533203125 Hz (±0.001), branch to 0x4b721560 / 0x4b72158d (presumably
-   resampling to 44.1 kHz spacing). Otherwise shift the bins down by `ebx` and convert into spectrum A
-   (frame + ch·0x400), with a `> 0.0` test first.
+Per sample frame and channel (at most 2 channels, `0xfff` guard): `v` = 8-bit `(b − 0x80) × 0x100`, 16-bit the
+`short`, wider the top two bytes as a `short`. The window gets `(float)v` (`(double)v` on the >16-bit path). The
+waveform byte is the sample's most significant byte, minus 0x80 for 16 bits and up (offset binary).
+
+### FFT (object at DMO+0x64; init 0x4b6410ad, called by AllocateStreamingResources 0x4b64125f with N = 2048)
+
+Object: +0x08 sine table (float), +0x0c window (float), +0x10 double flag, +0x14 N, +0x18 log2 N (+0, +4: the
+double versions), critical section at +0x1c.
+- Sine table, 2N floats: `t[k] = (float)fsin(π/N · k)` (x87, extended), `t[N−k] = t[k]`, `t[N+k] = t[2N−k] = −t[k]`
+  for 1 ≤ k < N/2; `t[0] = t[N] = 0`, `t[N/2] = 1`, `t[3N/2] = −1`.
+- Window, **4-term Blackman–Harris** (symmetric): `x = n · (2π/(N−1))`,
+  `w[n] = (float)(0.35875 − 0.48829·fcos(x) + 0.14128·fcos(2x) − 0.01168·fcos(3x))`, in x87 extended precision.
+  (Constants as the decompiler prints them: check the exact float/double encodings when porting.)
+- `0x4b722791(in, out, applyWindow)`: `in[n] *= w[n]` (in place, unrolled ×4), then `0x4b721c7e(in, out, N, log2 N, sin)`:
+  a **real-valued split-radix FFT** (Sorensen et al.): bit-reversed copy into `out`, a radix-2 pass, then log2 N − 1
+  L-shaped passes with `0.70710677` and the sine table. Output halfcomplex: `re[k] = out[k]`, `im[k] = out[N−k]`.
+
+### Spectrum (0x4b72212c, per channel; Ghidra decompiles it whole)
+
+1. FFT (above) into +0x10b8; on failure the buffer is zeroed.
+2. Power, bins 1..1023, in place: `p[k] = (re² + im²) × 2.3841858e−07` (2⁻²², float). `p[0]` and `p[1024]` keep raw values.
+3. `skip`: start 1; `f = 0`, step `s = (float)rate × 2⁻¹¹`; an unrolled loop adds `s` to `f` (in an x87 register)
+   and counts the bins until `f ≥ 20.0`, at most 0x400. 44.1 kHz → `skip = 2`.
+4. **Spectrum B** (frame +0x1018 + ch·0x400, zeroed first): `B[i] = dB(p[skip + 1 + i])` for `i < 0x3ff − skip`.
+5. **Spectrum A** (frame + ch·0x400):
+   - 44.1 kHz (`|21.533203 − s| ≤ 0.001`): `memmove` p down by `skip` and zero the `skip` floats at the end,
+     so `A[j] = dB(p[j + skip])`. At 44.1 kHz A starts at bin 2 and B at bin 3.
+   - otherwise: resample to 44.1 kHz bins into +0x10bc and copy back. For each of 1024 outputs, starting at input
+     bin `skip`: `need = 21.533203/s`; repeat `take = min(need, rem, 1)`, `acc += take · p[idx]`, `need −= take`,
+     `rem −= take`, and when `rem ≤ 0` advance `idx` and set `rem = 1`; stop when `need ≤ 0`. Stop once `idx > 0x3ff`.
+     (Check the float vs register precision in the assembly before porting.)
+   - Then `A[j] = dB(v ≤ 0 ? 1.0 : v)`.
+
+`dB(x) = clamp(mant[(bits >> 12) & 0x7ff] + expo[(bits >> 23) & 0xff], 0, 255)` on the float's bit pattern; tables
+at 0x4b9aee18 (2048 ints, 0..10) and 0x4b9b0e18 (256 ints, step ≈ 9.63, 0 at exponent 127), static data.
+9.63 per doubling of power is about **3.2 units per dB**.
+
+### Who asks, and for which spectrum
+
+The visualization host's render tick 0x4b72492d (`TimedLevel` on its stack) calls
+`GetTimedLevel(flag = byte at this+0x97, &levels)` on its analyser (this+0x174). If that fails, or state is 0, it
+uses zero spectra and 0x80 waveforms. Then it calls the effect's render (vtable +0x4c).
+
+**Open:** where +0x97 comes from. 0x4b6bb8c1 calls `IWMPEffects::GetCapabilities` and, for effect type 2, stores
+`(caps >> 2) & 1` (`EFFECT_VARIABLEFREQSTEP`) at +0x2f4 (types 3/4: `caps >> 3`). Likely the host passes
+`flag = !VARIABLEFREQSTEP`: a visualization without variable-step support gets A, resampled to the fixed 21.5 Hz step.
+Alchemy's capabilities are 0, so it would get **A**. Not yet confirmed; at 44.1 kHz A and B differ by one bin.
 
 `dB(x)` is a fast log of the float's bits: `mant[(bits >> 12) & 0x7ff] + expo[(bits >> 23) & 0xff]`, tables at
 0x4b9aee18 (2048 ints, 0..10) and 0x4b9b0e18 (256 ints, step ≈ 9.63, 0 at exponent 127). Static data. 9.63 per
@@ -85,6 +125,5 @@ PCM through ProcessInput/ProcessOutput, and dump every frame (from the list at o
 
 ## Still to decode
 
-The FFT (`0x4b722791`: window function, scaling, algorithm), the input conversion and waveform bytes
-(`0x4b72286b`), the non-44.1 kHz path, the exact spectrum A/B differences and the threshold, the 8-bit path,
-the +0x10c0 alternate path, the frame recycling, and which spectrum the visualization host requests.
+Where the host's flag (+0x97) comes from (see above); the double-precision path (>16-bit); the 8-bit path
+0x4b7321c1; frame recycling (`GetTimedLevel`'s 0x4b723818); exact precision of the resampling loop.
