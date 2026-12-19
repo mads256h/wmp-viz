@@ -1,0 +1,369 @@
+/*
+ * Reference harness for the original WMP9 visualization DLLs.
+ *
+ * Loads a visualization DLL (mpvis.dll, wmp.dll, ...), instantiates the
+ * effect via DllGetClassObject, and calls IWMPEffects::Render() into a
+ * memory DC once per frame with deterministic audio input and a virtual
+ * clock.  Every frame is dumped so a reimplementation can be diffed against
+ * it pixel for pixel.
+ *
+ * Determinism: the DLL's imports of time/srand/rand and all clock functions
+ * are redirected (IAT patching) to a seeded MSVC-compatible LCG and a
+ * virtual clock that advances a fixed amount per frame.
+ *
+ * Output directory contents:
+ *   frames.raw   W*H*4 bytes per frame, BGRX, top-down (what Render drew)
+ *   levels.raw   4096 bytes per frame: frequency[2][1024], waveform[2][1024]
+ *   trace.txt    one line per frame: frame, virtual ms, HRESULT, rand calls
+ *   rand.txt     (--trace-rand) every rand()/srand() call with caller RVA
+ *   meta.txt     run parameters, effect title, presets
+ *   frame_NNNNN.bmp  every --bmp-every frames, for viewing
+ */
+#include <windows.h>
+#include <objbase.h>
+#include <oleauto.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include "wmpeffects.h"
+
+/* ------------------------------------------------------------------------ */
+/* Known visualizations                                                      */
+
+typedef struct { const char *name; const char *dll; CLSID clsid; } KnownVis;
+
+static const KnownVis g_known[] = {
+    {"alchemy",   "mpvis.dll", {0x0AA02E8D, 0xF851, 0x4CB0, {0x9F, 0x64, 0xBB, 0xA9, 0xBE, 0x7A, 0x98, 0x3D}}},
+    {"bars",      "wmp.dll",   {0x48501FF0, 0xF6A9, 0x11D2, {0x94, 0x35, 0x00, 0xA0, 0xC9, 0x2A, 0x2F, 0x2D}}},
+    {"spikes",    "wmp.dll",   {0x4B657E70, 0x08EF, 0x11D3, {0x94, 0x47, 0x00, 0xA0, 0xC9, 0x2A, 0x2F, 0x2D}}},
+    {"particle",  "wmp.dll",   {0x61180810, 0xEF20, 0x11D2, {0x94, 0x31, 0x00, 0xA0, 0xC9, 0x2A, 0x2F, 0x2D}}},
+    {"ambience",  "wmp.dll",   {0x9CA6AD35, 0xA548, 0x4C7B, {0x8E, 0x0A, 0xEF, 0x29, 0x74, 0x8F, 0xAA, 0x16}}},
+    {"plenoptic", "wmp.dll",   {0x607C27E9, 0xAB27, 0x11D3, {0xA1, 0x16, 0xA0, 0xEA, 0x50, 0xC1, 0x08, 0x01}}},
+    {"battery",   "wmp.dll",   {0x8D2A317B, 0xD98B, 0x4EFA, {0x89, 0xD6, 0xE4, 0x9F, 0x0A, 0xCF, 0x98, 0xA1}}},
+};
+
+/* ------------------------------------------------------------------------ */
+/* Options                                                                   */
+
+static struct {
+    const char *vis;          /* name from g_known */
+    const char *dll;          /* override DLL path */
+    const char *out;
+    const char *levels;       /* input levels file, else synthetic */
+    int frames, width, height, preset, bmp_every, trace_rand, alchemy_check;
+    double fps;
+    unsigned seed;
+} opt = { "alchemy", NULL, "out", NULL, 300, 384, 288, -1, 30, 0, 0, 30.0, 12345 };
+
+/* ------------------------------------------------------------------------ */
+/* Deterministic environment (IAT hooks)                                     */
+
+static HMODULE g_mod;
+static int g_frame;
+static DWORD g_vt_ms;             /* virtual time in ms */
+static const DWORD VT_BASE_MS = 1000000;
+static unsigned long g_holdrand;
+static unsigned long g_rand_calls;
+static FILE *g_randlog;
+
+static void set_clock(int frame) {
+    g_frame = frame;
+    g_vt_ms = VT_BASE_MS + (DWORD)((double)frame * 1000.0 / opt.fps);
+}
+
+static DWORD caller_rva(void *ret) { return (DWORD)((char *)ret - (char *)g_mod); }
+
+static int __cdecl h_rand(void) {
+    g_holdrand = g_holdrand * 214013UL + 2531011UL;
+    int v = (int)((g_holdrand >> 16) & 0x7fff);
+    g_rand_calls++;
+    if (g_randlog)
+        fprintf(g_randlog, "%d rand %08lx %d\n", g_frame, caller_rva(__builtin_return_address(0)), v);
+    return v;
+}
+static void __cdecl h_srand(unsigned s) {
+    if (g_randlog)
+        fprintf(g_randlog, "%d srand %08lx %u\n", g_frame, caller_rva(__builtin_return_address(0)), s);
+    g_holdrand = s;
+}
+/* msvcrt.dll's `time` uses a 32-bit time_t. */
+static long __cdecl h_time(long *t) { long v = (long)opt.seed; if (t) *t = v; return v; }
+static DWORD WINAPI h_timeGetTime(void) { return g_vt_ms; }
+static DWORD WINAPI h_GetTickCount(void) { return g_vt_ms; }
+static BOOL WINAPI h_QPF(LARGE_INTEGER *f) { f->QuadPart = 1000000; return TRUE; }
+static BOOL WINAPI h_QPC(LARGE_INTEGER *c) { c->QuadPart = (LONGLONG)g_vt_ms * 1000; return TRUE; }
+static void WINAPI h_GetSystemTimeAsFileTime(FILETIME *ft) {
+    ULONGLONG v = 126000000000000000ULL + (ULONGLONG)g_vt_ms * 10000ULL;
+    ft->dwLowDateTime = (DWORD)v; ft->dwHighDateTime = (DWORD)(v >> 32);
+}
+
+typedef struct { const char *dll, *name; void *fn; int patched; } Hook;
+static Hook g_hooks[] = {
+    {"msvcrt.dll",   "rand",                    h_rand},
+    {"msvcrt.dll",   "srand",                   h_srand},
+    {"msvcrt.dll",   "time",                    h_time},
+    {"winmm.dll",    "timeGetTime",             h_timeGetTime},
+    {"kernel32.dll", "GetTickCount",            h_GetTickCount},
+    {"kernel32.dll", "QueryPerformanceFrequency", h_QPF},
+    {"kernel32.dll", "QueryPerformanceCounter", h_QPC},
+    {"kernel32.dll", "GetSystemTimeAsFileTime", h_GetSystemTimeAsFileTime},
+};
+#define NHOOKS (sizeof g_hooks / sizeof g_hooks[0])
+
+static void patch_iat(HMODULE mod) {
+    BYTE *base = (BYTE *)mod;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
+    IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return;
+    for (IMAGE_IMPORT_DESCRIPTOR *d = (IMAGE_IMPORT_DESCRIPTOR *)(base + dir.VirtualAddress); d->Name; d++) {
+        const char *dll = (const char *)(base + d->Name);
+        IMAGE_THUNK_DATA *names = (IMAGE_THUNK_DATA *)(base + (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));
+        IMAGE_THUNK_DATA *iat = (IMAGE_THUNK_DATA *)(base + d->FirstThunk);
+        for (; names->u1.AddressOfData; names++, iat++) {
+            if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
+            const char *fn = (const char *)((IMAGE_IMPORT_BY_NAME *)(base + names->u1.AddressOfData))->Name;
+            for (size_t i = 0; i < NHOOKS; i++) {
+                if (_stricmp(dll, g_hooks[i].dll) || strcmp(fn, g_hooks[i].name)) continue;
+                DWORD old;
+                VirtualProtect(&iat->u1.Function, sizeof(void *), PAGE_READWRITE, &old);
+                iat->u1.Function = (DWORD_PTR)g_hooks[i].fn;
+                VirtualProtect(&iat->u1.Function, sizeof(void *), old, &old);
+                g_hooks[i].patched++;
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Audio input                                                               */
+
+/* Private LCG so synthetic noise never touches the hooked rand() state. */
+static unsigned long g_noise = 1;
+static int noise(int range) {
+    g_noise = g_noise * 1103515245UL + 12345UL;
+    return (int)((g_noise >> 16) % (unsigned)range);
+}
+
+static unsigned char clamp_u8(double v) { return v < 0 ? 0 : v > 255 ? 255 : (unsigned char)v; }
+
+/* Deterministic, music-like input: a moving tone pair, a 120 BPM kick,
+ * and some noise.  Only its bytes matter (they're saved to levels.raw). */
+static void synth_levels(int frame, TimedLevel *tl) {
+    const double PI = 3.14159265358979323846;
+    double t = frame / opt.fps;
+    double beat_phase = fmod(t, 0.5);
+    double kick = exp(-beat_phase / 0.08);
+    for (int ch = 0; ch < 2; ch++) {
+        double f1 = 110.0 + 55.0 * sin(t * 0.7 + ch);
+        double f2 = 660.0 * (1.0 + 0.5 * sin(t * 0.23));
+        for (int i = 0; i < SA_BUFFER_SIZE; i++) {
+            double s = i / 44100.0;
+            double w = 0.40 * sin(2 * PI * f1 * s + t * 3.0 + ch)
+                     + 0.20 * sin(2 * PI * f2 * s)
+                     + 0.35 * kick * sin(2 * PI * 55.0 * s)
+                     + (noise(41) - 20) / 400.0;
+            tl->waveform[ch][i] = clamp_u8(128.0 + 127.0 * w);
+
+            double centre = 40.0 + 30.0 * sin(t * 0.5 + ch);
+            double v = 210.0 * exp(-i / 50.0) * (0.55 + 0.45 * kick)
+                     + 90.0 * exp(-((i - centre) * (i - centre)) / 300.0)
+                     + 60.0 * exp(-((i - f2 / 21.5) * (i - f2 / 21.5)) / 80.0)
+                     + noise(18);
+            tl->frequency[ch][i] = clamp_u8(v);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------ */
+/* Output helpers                                                            */
+
+static FILE *open_out(const char *name, const char *mode) {
+    char path[MAX_PATH];
+    snprintf(path, sizeof path, "%s\\%s", opt.out, name);
+    FILE *f = fopen(path, mode);
+    if (!f) { fprintf(stderr, "cannot open %s\n", path); exit(1); }
+    return f;
+}
+
+static void write_bmp(int frame, const void *bits) {
+    char name[64];
+    snprintf(name, sizeof name, "frame_%05d.bmp", frame);
+    FILE *f = open_out(name, "wb");
+    DWORD img = (DWORD)opt.width * opt.height * 4;
+    BITMAPFILEHEADER fh = {0x4D42, sizeof(fh) + sizeof(BITMAPINFOHEADER) + img, 0, 0, sizeof(fh) + sizeof(BITMAPINFOHEADER)};
+    BITMAPINFOHEADER ih = {sizeof ih, opt.width, -opt.height, 1, 32, BI_RGB, img, 2835, 2835, 0, 0};
+    fwrite(&fh, sizeof fh, 1, f);
+    fwrite(&ih, sizeof ih, 1, f);
+    fwrite(bits, img, 1, f);
+    fclose(f);
+}
+
+static void print_bstr(FILE *f, const char *label, BSTR s) {
+    fprintf(f, "%s", label);
+    for (UINT i = 0; s && i < SysStringLen(s); i++) fputc(s[i] < 128 ? (char)s[i] : '?', f);
+    fputc('\n', f);
+}
+
+/* Alchemy keeps its framebuffer in a CToleranceSurface (32-bit XRGB).
+ * Offsets from CToleranceVis::Render / CToleranceSurface::CreateSurface. */
+static int alchemy_surface_diff(IWMPEffects2 *fx, const DWORD *dib) {
+    BYTE *surf = *(BYTE **)((BYTE *)fx + 0x98);
+    if (!surf) return -1;
+    int w = *(int *)(surf + 0x1c), h = *(int *)(surf + 0x20);
+    const DWORD *bits = *(const DWORD **)(surf + 0x70);
+    if (!bits || w != opt.width || h != opt.height) return -2;
+    int diff = 0;
+    for (int i = 0; i < w * h; i++) diff += (bits[i] & 0xffffff) != (dib[i] & 0xffffff);
+    return diff;
+}
+
+/* ------------------------------------------------------------------------ */
+
+static void usage(void) {
+    fprintf(stderr,
+        "usage: harness [options]\n"
+        "  --vis NAME        alchemy|bars|spikes|particle|ambience|plenoptic|battery (default alchemy)\n"
+        "  --dll PATH        DLL to load (default: name from the table, next to the exe's cwd)\n"
+        "  --out DIR         output directory (default out)\n"
+        "  --frames N        frames to render (default 300)\n"
+        "  --size WxH        render rect (default 384x288 = Alchemy's internal size)\n"
+        "  --fps F           virtual frames per second (default 30)\n"
+        "  --seed S          value returned by time(), i.e. the srand seed (default 12345)\n"
+        "  --preset N        SetCurrentPreset(N) before rendering\n"
+        "  --levels FILE     read 4096-byte level frames instead of synthesizing\n"
+        "  --bmp-every K     also write frame_NNNNN.bmp every K frames\n"
+        "  --trace-rand      log every rand()/srand() call with caller RVA\n"
+        "  --alchemy-check   compare Render's output with Alchemy's internal surface\n");
+    exit(2);
+}
+
+int main(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        const char *v = i + 1 < argc ? argv[i + 1] : NULL;
+        if (!strcmp(a, "--trace-rand")) { opt.trace_rand = 1; continue; }
+        if (!strcmp(a, "--alchemy-check")) { opt.alchemy_check = 1; continue; }
+        if (!v) usage();
+        if (!strcmp(a, "--vis")) opt.vis = v;
+        else if (!strcmp(a, "--dll")) opt.dll = v;
+        else if (!strcmp(a, "--out")) opt.out = v;
+        else if (!strcmp(a, "--levels")) opt.levels = v;
+        else if (!strcmp(a, "--frames")) opt.frames = atoi(v);
+        else if (!strcmp(a, "--fps")) opt.fps = atof(v);
+        else if (!strcmp(a, "--seed")) opt.seed = (unsigned)strtoul(v, NULL, 0);
+        else if (!strcmp(a, "--preset")) opt.preset = atoi(v);
+        else if (!strcmp(a, "--bmp-every")) opt.bmp_every = atoi(v);
+        else if (!strcmp(a, "--size")) { if (sscanf(v, "%dx%d", &opt.width, &opt.height) != 2) usage(); }
+        else usage();
+        i++;
+    }
+
+    const KnownVis *kv = NULL;
+    for (size_t i = 0; i < sizeof g_known / sizeof g_known[0]; i++)
+        if (!_stricmp(opt.vis, g_known[i].name)) kv = &g_known[i];
+    if (!kv) usage();
+
+    CreateDirectoryA(opt.out, NULL);
+    CoInitialize(NULL);
+
+    const char *dll = opt.dll ? opt.dll : kv->dll;
+    g_mod = LoadLibraryA(dll);
+    if (!g_mod) { fprintf(stderr, "LoadLibrary(%s) failed: %lu\n", dll, GetLastError()); return 1; }
+    patch_iat(g_mod);
+    if (opt.trace_rand) g_randlog = open_out("rand.txt", "w");
+    set_clock(0);
+
+    HRESULT (WINAPI *gco)(REFCLSID, REFIID, void **) =
+        (void *)GetProcAddress(g_mod, "DllGetClassObject");
+    IClassFactory *cf = NULL;
+    HRESULT hr = gco ? gco(&kv->clsid, &IID_IClassFactory, (void **)&cf) : E_FAIL;
+    if (FAILED(hr)) { fprintf(stderr, "DllGetClassObject: 0x%08lx\n", hr); return 1; }
+    IWMPEffects2 *fx = NULL;
+    hr = cf->lpVtbl->CreateInstance(cf, NULL, &IID_IWMPEffects, (void **)&fx);
+    cf->lpVtbl->Release(cf);
+    if (FAILED(hr)) { fprintf(stderr, "CreateInstance: 0x%08lx\n", hr); return 1; }
+
+    FILE *meta = open_out("meta.txt", "w");
+    fprintf(meta, "vis=%s\ndll=%s\nbase=%p\nframes=%d\nwidth=%d\nheight=%d\nfps=%g\nseed=%u\npreset=%d\nlevels=%s\n",
+            kv->name, dll, (void *)g_mod, opt.frames, opt.width, opt.height, opt.fps, opt.seed,
+            opt.preset, opt.levels ? opt.levels : "synthetic");
+    for (size_t i = 0; i < NHOOKS; i++)
+        fprintf(meta, "hook %s!%s patched=%d\n", g_hooks[i].dll, g_hooks[i].name, g_hooks[i].patched);
+    BSTR s = NULL;
+    if (SUCCEEDED(fx->lpVtbl->GetTitle(fx, &s))) { print_bstr(meta, "title=", s); SysFreeString(s); }
+    DWORD caps = 0;
+    fx->lpVtbl->GetCapabilities(fx, &caps);
+    fprintf(meta, "capabilities=0x%lx\n", caps);
+    LONG npresets = 0;
+    fx->lpVtbl->GetPresetCount(fx, &npresets);
+    fprintf(meta, "preset_count=%ld\n", npresets);
+    for (LONG p = 0; p < npresets; p++) {
+        char label[32];
+        snprintf(label, sizeof label, "preset[%ld]=", p);
+        s = NULL;
+        if (SUCCEEDED(fx->lpVtbl->GetPresetTitle(fx, p, &s))) { print_bstr(meta, label, s); SysFreeString(s); }
+    }
+
+    /* What WMP does on media change. */
+    BSTR title = SysAllocString(L"wmp-viz harness");
+    fx->lpVtbl->MediaInfo(fx, 2, 44100, title);
+    SysFreeString(title);
+    if (opt.preset >= 0) {
+        hr = fx->lpVtbl->SetCurrentPreset(fx, opt.preset);
+        fprintf(meta, "SetCurrentPreset=0x%08lx\n", hr);
+    }
+    fclose(meta);
+
+    /* Render target: top-down 32-bit DIB section. */
+    BITMAPINFO bi = {{sizeof(BITMAPINFOHEADER), opt.width, -opt.height, 1, 32, BI_RGB}};
+    void *bits = NULL;
+    HDC screen = GetDC(NULL);
+    HDC mem = CreateCompatibleDC(screen);
+    ReleaseDC(NULL, screen);
+    HBITMAP dib = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!dib) { fprintf(stderr, "CreateDIBSection failed\n"); return 1; }
+    SelectObject(mem, dib);
+    size_t frame_bytes = (size_t)opt.width * opt.height * 4;
+    memset(bits, 0, frame_bytes);
+    RECT rc = {0, 0, opt.width, opt.height};
+
+    FILE *lin = NULL;
+    if (opt.levels && !(lin = fopen(opt.levels, "rb"))) { fprintf(stderr, "cannot open %s\n", opt.levels); return 1; }
+    FILE *fframes = open_out("frames.raw", "wb");
+    FILE *flevels = open_out("levels.raw", "wb");
+    FILE *ftrace = open_out("trace.txt", "w");
+    fprintf(ftrace, "# frame vt_ms hresult rand_calls%s\n", opt.alchemy_check ? " surface_diff" : "");
+
+    static TimedLevel tl;
+    for (int f = 0; f < opt.frames; f++) {
+        set_clock(f);
+        if (lin) {
+            if (fread(&tl, 4096, 1, lin) != 1) { fprintf(stderr, "levels file ended at frame %d\n", f); break; }
+        } else {
+            synth_levels(f, &tl);
+        }
+        tl.state = play_state;
+        tl.timeStamp = (LONGLONG)((double)f * 10000000.0 / opt.fps);
+        fwrite(&tl, 4096, 1, flevels);
+
+        unsigned long r0 = g_rand_calls;
+        hr = fx->lpVtbl->Render(fx, &tl, mem, &rc);
+        GdiFlush();
+
+        fwrite(bits, frame_bytes, 1, fframes);
+        fprintf(ftrace, "%d %lu 0x%08lx %lu", f, g_vt_ms, hr, g_rand_calls - r0);
+        if (opt.alchemy_check) fprintf(ftrace, " %d", alchemy_surface_diff(fx, bits));
+        fputc('\n', ftrace);
+        if (opt.bmp_every > 0 && f % opt.bmp_every == 0) write_bmp(f, bits);
+    }
+
+    fclose(fframes); fclose(flevels); fclose(ftrace);
+    if (lin) fclose(lin);
+    if (g_randlog) fclose(g_randlog);
+    fx->lpVtbl->Release(fx);
+    DeleteDC(mem);
+    DeleteObject(dib);
+    printf("rendered %d frames to %s\n", opt.frames, opt.out);
+    return 0;
+}

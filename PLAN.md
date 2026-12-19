@@ -143,7 +143,7 @@ Key design points:
 | # | Milestone | Done when |
 |---|---|---|
 | M0 | Tooling | ✅ Ghidra via REA, ✅ PDBs, ✅ Wine + mingw. Remaining: Rust/wasm toolchain |
-| M1 | Reference harness | Wine dumps deterministic frames from the original DLL |
+| M1 | Reference harness | ✅ for Alchemy (`harness/`): deterministic, byte-identical reruns, capture == internal surface. wmp.dll visualizations need their internal factory found first (see `harness/README.md`) |
 | M2 | Skeleton | `wmpvis-core` + native viewer + web page show a test pattern driven by live audio |
 | M3 | Framework port | Surface, palette, RNG, render cycle, transitions; harness diff passes on "Blur" alone |
 | M4 | Effects | Each effect ported and diffed (tracked in a checklist in `docs/re/effects.md`) |
