@@ -76,7 +76,14 @@ struct Options {
 }
 
 fn parse_args() -> Result<Option<Options>, String> {
-    let mut o = Options { vis: VisKind::Alchemy, seed: None, effects: None, fps: 30.0, source: Source::Playback, verbose: false };
+    let mut o = Options {
+        vis: VisKind::Alchemy,
+        seed: None,
+        effects: None,
+        fps: 30.0,
+        source: Source::Playback,
+        verbose: false,
+    };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = || args.next().ok_or(format!("{a} needs a value"));

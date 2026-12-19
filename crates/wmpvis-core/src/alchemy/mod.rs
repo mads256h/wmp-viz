@@ -1,6 +1,7 @@
 //! Alchemy (`mpvis.dll`, internal name "Tolerance").
 //! Reverse-engineering notes: `docs/re/alchemy-core.md`.
 
+pub mod atomballs;
 pub mod effect;
 pub mod effects;
 pub mod random;
