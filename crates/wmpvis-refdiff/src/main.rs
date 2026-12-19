@@ -1,0 +1,163 @@
+//! Replays a capture made by `harness/run.sh` through the Rust port and compares
+//! the frames pixel for pixel.
+//!
+//! ```text
+//! wmpvis-refdiff CAPTURE_DIR [--out DIR] [--frames N] [--quiet]
+//! ```
+//! Reads `meta.txt`, `levels.raw` and `frames.raw` from the capture. With `--out`,
+//! writes the port's `frames.raw` and, for the first differing frame, PPMs of the
+//! reference, the port and a difference mask.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use wmpvis_core::alchemy::Alchemy;
+use wmpvis_core::{PlayState, TimedLevel, Visualization};
+
+struct Args {
+    capture: PathBuf,
+    out: Option<PathBuf>,
+    frames: Option<usize>,
+    quiet: bool,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut it = std::env::args().skip(1);
+    let (mut capture, mut out, mut frames, mut quiet) = (None, None, None, false);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--out" => out = Some(it.next().ok_or("--out needs a value")?.into()),
+            "--frames" => {
+                frames = Some(it.next().ok_or("--frames needs a value")?.parse().map_err(|e| format!("--frames: {e}"))?)
+            }
+            "--quiet" => quiet = true,
+            "-h" | "--help" => return Err(String::new()),
+            _ if capture.is_none() && !a.starts_with('-') => capture = Some(a.into()),
+            _ => return Err(format!("unexpected argument {a}")),
+        }
+    }
+    Ok(Args { capture: capture.ok_or("missing CAPTURE_DIR")?, out, frames, quiet })
+}
+
+fn read_meta(dir: &Path) -> Result<HashMap<String, String>, String> {
+    let text = fs::read_to_string(dir.join("meta.txt")).map_err(|e| format!("meta.txt: {e}"))?;
+    Ok(text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect())
+}
+
+fn meta_num<T: std::str::FromStr>(m: &HashMap<String, String>, k: &str) -> Result<T, String> {
+    m.get(k).ok_or(format!("meta.txt has no {k}"))?.parse().map_err(|_| format!("meta.txt: bad {k}"))
+}
+
+fn write_ppm(path: &Path, w: usize, h: usize, px: impl Iterator<Item = u32>) -> std::io::Result<()> {
+    let mut buf = format!("P6\n{w} {h}\n255\n").into_bytes();
+    for p in px {
+        buf.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+    }
+    fs::write(path, buf)
+}
+
+fn run(args: Args) -> Result<bool, String> {
+    let meta = read_meta(&args.capture)?;
+    let vis = meta.get("vis").map(String::as_str).unwrap_or("");
+    if vis != "alchemy" {
+        return Err(format!("unsupported visualization {vis:?} (only alchemy so far)"));
+    }
+    let (w, h): (usize, usize) = (meta_num(&meta, "width")?, meta_num(&meta, "height")?);
+    let seed: u32 = meta_num(&meta, "seed")?;
+    let fps: f64 = meta_num(&meta, "fps")?;
+    let levels = fs::read(args.capture.join("levels.raw")).map_err(|e| format!("levels.raw: {e}"))?;
+    let reference = fs::read(args.capture.join("frames.raw")).map_err(|e| format!("frames.raw: {e}"))?;
+    let frame_bytes = w * h * 4;
+    let mut n = (levels.len() / TimedLevel::RAW_LEN).min(reference.len() / frame_bytes);
+    if let Some(f) = args.frames {
+        n = n.min(f);
+    }
+
+    let mut vis = Alchemy::new(seed);
+    if (vis.frame().width(), vis.frame().height()) != (w, h) {
+        return Err(format!(
+            "capture is {w}x{h}, but Alchemy renders {}x{}; capture with --size 384x288",
+            vis.frame().width(),
+            vis.frame().height()
+        ));
+    }
+    if let Some(out) = &args.out {
+        fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    }
+    let mut ours = vec![0u8; frame_bytes];
+    let mut all_ours = Vec::new();
+    let (mut identical, mut first_diff) = (0usize, None);
+    for f in 0..n {
+        let raw = &levels[f * TimedLevel::RAW_LEN..][..TimedLevel::RAW_LEN];
+        let tl = TimedLevel::from_raw(raw, PlayState::Playing, (f as f64 * 10_000_000.0 / fps) as i64);
+        vis.render(&tl);
+        vis.frame().write_bgrx(&mut ours);
+        let theirs = &reference[f * frame_bytes..][..frame_bytes];
+        // Compare RGB only: the X byte is undefined in the original's surfaces.
+        let diff =
+            ours.as_chunks::<4>().0.iter().zip(theirs.as_chunks::<4>().0).filter(|(a, b)| a[..3] != b[..3]).count();
+        if diff == 0 {
+            identical += 1;
+        } else {
+            if !args.quiet && first_diff.is_none_or(|d| f < d + 10) {
+                println!("frame {f}: {diff} of {} pixels differ", w * h);
+            }
+            if first_diff.is_none() {
+                first_diff = Some(f);
+                if let Some(out) = &args.out {
+                    let px = |b: &[u8]| {
+                        b.as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], 0]))
+                            .collect::<Vec<_>>()
+                    };
+                    let (a, b) = (px(theirs), px(&ours));
+                    let io = |e: std::io::Error| e.to_string();
+                    write_ppm(&out.join(format!("diff{f:05}_ref.ppm")), w, h, a.iter().copied()).map_err(io)?;
+                    write_ppm(&out.join(format!("diff{f:05}_port.ppm")), w, h, b.iter().copied()).map_err(io)?;
+                    write_ppm(
+                        &out.join(format!("diff{f:05}_mask.ppm")),
+                        w,
+                        h,
+                        a.iter().zip(&b).map(|(x, y)| if x == y { 0 } else { 0xffffff }),
+                    )
+                    .map_err(io)?;
+                }
+            }
+        }
+        if args.out.is_some() {
+            all_ours.extend_from_slice(&ours);
+        }
+    }
+    if let Some(out) = &args.out {
+        fs::write(out.join("frames.raw"), &all_ours).map_err(|e| format!("frames.raw: {e}"))?;
+    }
+    println!(
+        "{identical}/{n} frames identical{}",
+        first_diff.map(|f| format!(", first difference at frame {f}")).unwrap_or_default()
+    );
+    Ok(identical == n)
+}
+
+fn main() -> ExitCode {
+    match parse_args() {
+        Err(e) => {
+            if !e.is_empty() {
+                eprintln!("error: {e}");
+            }
+            eprintln!("usage: wmpvis-refdiff CAPTURE_DIR [--out DIR] [--frames N] [--quiet]");
+            ExitCode::from(2)
+        }
+        Ok(args) => match run(args) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(2)
+            }
+        },
+    }
+}

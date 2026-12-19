@@ -1,0 +1,33 @@
+//! Pixel-exact reimplementation of the Windows Media Player 9 visualizations.
+//!
+//! Everything here is deterministic and platform independent: given the same
+//! [`TimedLevel`] stream and seed, a visualization produces the same pixels as
+//! the original DLL running under the reference harness (`harness/`).
+//!
+//! Floating point: the originals run on x87 with precision control set to 53 bits
+//! (control word `0x027F`), so `double` arithmetic is modelled as `f64` and `float`
+//! constants as `f32 as f64`. Transcendentals (`sin`, `cos`, `pow`, …) are a known
+//! risk, because msvcrt evaluates them with x87 instructions; each one gets
+//! checked against the reference as the effects are ported.
+
+pub mod alchemy;
+pub mod audio;
+pub mod debug;
+pub mod rng;
+pub mod surface;
+
+pub use audio::{PlayState, TimedLevel};
+pub use rng::{MsvcRand, Rand};
+pub use surface::Surface;
+
+/// A visualization, mirroring the parts of `IWMPEffects` that affect pixels.
+pub trait Visualization {
+    /// Display name (the original's `GetTitle`).
+    fn title(&self) -> &str;
+    /// Renders one frame. Like the originals, nothing happens unless
+    /// `levels.state` is [`PlayState::Playing`]: the previous frame stays.
+    fn render(&mut self, levels: &TimedLevel);
+    /// The image to display. Its size is the visualization's internal resolution,
+    /// which the host scales to the window.
+    fn frame(&self) -> &Surface;
+}

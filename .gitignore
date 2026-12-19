@@ -21,3 +21,5 @@ symbols/
 # Build outputs and harness captures
 build/
 captures/
+/target/
+/web/pkg/

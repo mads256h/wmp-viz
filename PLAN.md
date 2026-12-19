@@ -122,9 +122,9 @@ crates/
     rng.rs          # bit-exact MSVC rand()/srand()
     surface.rs      # framebuffer + palette → RGBA conversion
     alchemy/        # one module per effect, plus render_cycle.rs, transition.rs, params.rs
-  wmpvis-web/       # wasm-bindgen wrapper: new(w,h), render(freq, wave, t) -> ptr to RGBA
-  wmpvis-native/    # desktop viewer (winit+pixels or minifb) for fast iteration, plus wav/mic input
-  wmpvis-refdiff/   # CLI that runs core on the same inputs as the Wine harness and diffs frames
+  wmpvis-web/       # cdylib with a plain C ABI over linear memory (no wasm-bindgen, no deps)
+  wmpvis-native/    # (deferred) desktop viewer
+  wmpvis-refdiff/   # CLI that runs core on a harness capture's levels.raw and diffs against its frames.raw
 harness/            # i686 mingw C harness for the original DLL (runs under Wine)
 web/                # small JS/HTML frontend: Web Audio, canvas, fullscreen, preset picker
 ```
@@ -145,11 +145,11 @@ Key design points:
 
 | # | Milestone | Done when |
 |---|---|---|
-| M0 | Tooling | ✅ Ghidra via REA, ✅ PDBs, ✅ Wine + mingw. Remaining: Rust/wasm toolchain |
+| M0 | Tooling | ✅ Ghidra via REA, ✅ PDBs, ✅ Wine + mingw, ✅ Rust + wasm32 (nixpkgs rustc, lld) |
 | M1 | Reference harness | ✅ for Alchemy (`harness/`): deterministic, byte-identical reruns, capture == internal surface. wmp.dll visualizations need their internal factory found first (see `harness/README.md`) |
-| M2 | Skeleton | `wmpvis-core` + native viewer + web page show a test pattern driven by live audio |
+| M2 | Skeleton | ✅ workspace (`crates/`), web page (`web/`) with live audio, `wmpvis-refdiff`. Native viewer deferred (refdiff + web cover iteration for now) |
 | M2.5 | RE: Alchemy core | ✅ render pipeline, beat detection, effect registry, render cycle and step scheduling, fade state machine, effect base class: `docs/re/alchemy-core.md`. Unused features: `docs/re/enhancements.md` |
-| M3 | Framework port | Surface, palette, RNG, render cycle, transitions; harness diff passes on "Blur" alone |
+| M3 | Framework port | ✅ surface, RNG, beat detection, effect base, render cycle/step scheduling: **matches the original's rand() trace over 9000 frames** (`crates/wmpvis-core/tests/alchemy_schedule_trace.rs`). Remaining: first real effect diffing clean |
 | M4 | Effects | Each effect ported and diffed (tracked in a checklist in `docs/re/effects.md`) |
 | M5 | Random mode + polish | Full Alchemy behaviour, audio calibration, fullscreen web demo |
 | M6 | wmp.dll visualizations | Bars and Waves, Spikes, Particle, Plenoptic, Ambience, Battery ported with the same harness method |
