@@ -8,6 +8,7 @@ pub mod render_data;
 pub mod schedule;
 pub mod shift;
 pub mod shift_effects;
+pub mod superstar;
 pub mod wave;
 pub mod wonderwave;
 
