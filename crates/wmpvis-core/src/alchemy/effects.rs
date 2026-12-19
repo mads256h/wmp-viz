@@ -70,6 +70,7 @@ pub fn standard_effects(rng: &mut dyn Rand) -> Vec<Box<dyn Effect>> {
             "CTRenderWonderWave" => Box::new(super::wonderwave::WonderWave::new(s, rng)),
             "CTRenderSuperStar" => Box::new(super::superstar::SuperStar::new(s, rng)),
             "CTStrongRenderAtomBalls" => Box::new(super::atomballs::AtomBalls::new(s, rng)),
+            "CTRenderBassBounce" => Box::new(super::bassbounce::BassBounce::new(s)),
             _ => Box::new(Placeholder::new(s)) as Box<dyn Effect>,
         })
         .collect()
