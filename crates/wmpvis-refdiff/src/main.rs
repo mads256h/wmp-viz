@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use wmpvis_core::alchemy::Alchemy;
-use wmpvis_core::wmp::{Bars, Particle, Spikes};
+use wmpvis_core::wmp::{Bars, Particle, Plenoptic, Spikes};
 use wmpvis_core::{PlayState, TimedLevel, Visualization};
 
 struct Args {
@@ -168,6 +168,28 @@ fn spikes_setters(s: &mut Spikes, meta: &HashMap<String, String>) -> Result<(), 
     Ok(())
 }
 
+/// `states=F:S,..` (harness `--states`): from frame F on, the play state is S.
+fn parse_states(meta: &HashMap<String, String>) -> Result<Vec<(usize, PlayState)>, String> {
+    let Some(v) = meta.get("states") else { return Ok(Vec::new()) };
+    v.split(',')
+        .map(|e| {
+            let (f, s) = e.split_once(':').ok_or(format!("bad states {v}"))?;
+            let f = f.parse().map_err(|_| format!("bad states {v}"))?;
+            let s = match s {
+                "0" => PlayState::Stopped,
+                "1" => PlayState::Paused,
+                "2" => PlayState::Playing,
+                _ => return Err(format!("bad states {v}")),
+            };
+            Ok((f, s))
+        })
+        .collect()
+}
+
+fn state_at(states: &[(usize, PlayState)], f: usize) -> PlayState {
+    states.iter().rfind(|(from, _)| f >= *from).map_or(PlayState::Playing, |s| s.1)
+}
+
 fn read_meta(dir: &Path) -> Result<HashMap<String, String>, String> {
     let text = fs::read_to_string(dir.join("meta.txt")).map_err(|e| format!("meta.txt: {e}"))?;
     Ok(text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect())
@@ -191,6 +213,7 @@ enum Vis {
     Bars(Box<Bars>),
     Spikes(Box<Spikes>),
     Particle(Box<Particle>),
+    Plenoptic(Box<Plenoptic>),
 }
 
 impl Vis {
@@ -200,6 +223,7 @@ impl Vis {
             Vis::Bars(v) => v.as_mut(),
             Vis::Spikes(v) => v.as_mut(),
             Vis::Particle(v) => v.as_mut(),
+            Vis::Plenoptic(v) => v.as_mut(),
         }
     }
 }
@@ -248,6 +272,18 @@ fn run(args: Args) -> Result<bool, String> {
             particle_setters(&mut p, &meta)?;
             Vis::Particle(Box::new(p))
         }
+        "plenoptic" => {
+            // Compared at the internal resolution, where StretchDIBits copies 1:1.
+            if (w, h) != (256, 192) {
+                return Err("plenoptic captures must be 256x192".into());
+            }
+            let mut p = Plenoptic::new();
+            p.media_info(meta_num(&meta, "channels").unwrap_or(2));
+            if preset >= 0 && !p.set_preset(preset) {
+                return Err(format!("bad preset {preset}"));
+            }
+            Vis::Plenoptic(Box::new(p))
+        }
         _ => return Err(format!("unsupported visualization {name:?}")),
     };
     if let Vis::Alchemy(a) = &mut vis {
@@ -255,6 +291,7 @@ fn run(args: Args) -> Result<bool, String> {
     }
     let repeat_every: usize =
         meta.get("repeat_every").map(|_| meta_num(&meta, "repeat_every")).transpose()?.unwrap_or(0);
+    let states = parse_states(&meta)?;
     let paint_every: usize = meta.get("paint").map(|_| meta_num(&meta, "paint")).transpose()?.unwrap_or(0);
     if let Some(out) = &args.out {
         fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -268,13 +305,17 @@ fn run(args: Args) -> Result<bool, String> {
     for f in 0..n {
         let raw = &levels[f * TimedLevel::RAW_LEN..][..TimedLevel::RAW_LEN];
         let tf = if repeat_every > 0 && f > 0 && f % repeat_every == 0 { f - 1 } else { f };
-        let tl = TimedLevel::from_raw(raw, PlayState::Playing, (tf as f64 * 10_000_000.0 / fps) as i64);
+        let tl = TimedLevel::from_raw(raw, state_at(&states, f), (tf as f64 * 10_000_000.0 / fps) as i64);
         if let Vis::Alchemy(a) = &mut vis
             && paint_every > 0
             && f >= 1
             && (f - 1) % paint_every == 0
         {
             paint(a, ((f - 1) / paint_every) as u32);
+        }
+        if let Vis::Plenoptic(p) = &mut vis {
+            // The harness's GetTickCount.
+            p.set_clock(1_000_000 + (f as f64 * 1000.0 / fps) as u32);
         }
         vis.get().render(&tl);
         vis.get().frame().write_bgrx(&mut ours);

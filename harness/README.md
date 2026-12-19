@@ -115,7 +115,7 @@ because by bare name Wine hands out its builtin `wmp.dll`.
 | spikes | 0x4b8d45a7 | renders; ported and pixel-exact (`docs/re/wmp-spikes.md`) |
 | particle | 0x4b8cd670 | renders; ported and pixel-exact (`docs/re/wmp-particle.md`) |
 | ambience | 0x4b63aa69 | renders |
-| plenoptic | 0x4b8ced34 | renders, output not checked yet |
+| plenoptic | 0x4b8ced34 | ported; capture at 256x192 (its internal resolution) |
 | battery | 0x4b8bf269 | black: Wine's ddraw fails to create a texture (`SetSurfaceDesc`) |
 
 These options help with them (`--set` only where the object layout is known; the others work for every visualization):
@@ -124,6 +124,8 @@ These options help with them (`--set` only where the object layout is known; the
   32-bit `VAL` (float setters take the float's bits, e.g. `0x3fc00000` for 1.5) after `--preset`. Each call is
   logged in `meta.txt` as `set[0xOFF]=0xVAL -> 0xHRESULT`; `wmpvis-refdiff` replays them.
 - `--channels N` is what `MediaInfo` reports (default 2; `--channels 1` exercises mono paths).
+- `--states F:S[,F:S..]` passes play state S (0 stopped, 1 paused, 2 playing) from frame F on, to test the
+  paused and stopped paths; refdiff reads it from `meta.txt`.
 - `--repeat-every N` repeats the previous frame's time stamp every Nth frame, which the wmp.dll effects treat as
   "nothing new" (Bars skips drawing, Spikes redraws from stored levels).
 - `--peek OFF:LEN[,..]` appends those bytes of the effect object (offsets from the `IWMPEffects` pointer) to

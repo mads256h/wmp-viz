@@ -93,3 +93,22 @@ See `docs/re/wmp-particle.md`.
 | **Rotations ignore pause** | paused, the grid freezes but keeps spinning | probably intended; keep |
 | **"Rotating Particle" seeds `rand` and starts a 250 ms timer** that does nothing | dead code | drop |
 | **Only 50 of 1024 bins** (`1.096` spacing from bin 1), only the top 6 bits (`>> 2`) of each | coarse and treble-blind | more bins / full resolution |
+
+## Plenoptic (wmp.dll, `wmpvis_core::wmp::Plenoptic`)
+
+See `docs/re/wmp-plenoptic.md`.
+
+| quirk / bug | effect | fix idea |
+|---|---|---|
+| **Beat flash never drawn**: the layer run after every effect detects beats and tints a W/16 radial sprite white→black over a second, but never blits it | no beat response at all | blit the sprite (e.g. Add mode, centred) |
+| **Two unused layers** (+0x10aa8, vtable 0x4b8cdde0; +0x108cc8, a textured quad, vtable 0x4b8ce05c) | dead code | reverse engineer and offer as extra presets |
+| **Fixed 256×192** (registry `Plenoptic_Resolution` can pick up to 640×480), stretched with COLORONCOLOR | blocky picture | expose the resolution setting; filtered scaling |
+| **Vox reads one bin in eight** (`i·2048/w + 1`, bin 0 skipped) and draws its vertical lines on **every second row** | sparse, striped bars | average the bins; plot every row |
+| **Sprites placed by their top left corner** | the particle cloud sits half a sprite right of and below its projected position | centre the sprite |
+| **No culling behind the camera** (only a zero divisor is skipped) | particles behind the eye are still projected (with flipped coordinates) | skip `w ≤ 0` |
+| **Blur runs across row ends** (one linear run from (1,1)) | the left and right edge columns bleed into each other | blur rows separately |
+| **Spyro turns the camera when no time passes** (`dt = 0` falls back to 1/60 s) | while the clock stalls the view keeps rotating | use 0 |
+| **Preset 7 accepted** by SetCurrentPreset though there are 7 presets (0..6) | the picture freezes with only the black frame redrawn | reject 7 |
+| **Random's picks**: Spyro calls no `rand()`, so from a fresh `rand()` state the first two picks are both Spyro (41 % 6 = 18467 % 6 = 5) | the same effect twice in a row | re-pick when unchanged |
+| **Spyro's emission steps with `ftol(level/5)`** (1 to 4 pairs a frame, frame-rate dependent like every emitter) | density depends on the frame rate | emit per second |
+
