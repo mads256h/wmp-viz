@@ -3,5 +3,7 @@
 
 pub mod bars;
 pub mod dib;
+pub mod spikes;
 
 pub use bars::Bars;
+pub use spikes::Spikes;
