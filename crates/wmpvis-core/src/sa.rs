@@ -17,6 +17,9 @@
 //! Floating point follows the original's x87 code at 53-bit precision: values kept
 //! in registers are `f64` here, and every store to a `float` is an `as f32`.
 
+use std::collections::VecDeque;
+
+use crate::audio::{PlayState, TimedLevel};
 use crate::x87::{fcos, fsin};
 
 /// Window length, samples per channel.
@@ -74,7 +77,34 @@ pub struct SpectrumAnalyzer {
     /// Resampling scratch (+0x10bc), 1024 floats.
     resampled: Vec<f32>,
     db: DbTables,
+    /// Finished frames (+0x58 list), oldest first.
+    queue: VecDeque<Frame>,
+    /// Latency, 100 ns units (+0x38).
+    latency: i64,
+    /// Clock time seen by the last `ProcessOutput` (+0x10d0).
+    last_clock: i64,
 }
+
+/// What the playback clock (DMO +0x1138) reports: `GetTime` and `GetState`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clock {
+    /// 100 ns units.
+    pub time: i64,
+    /// 0 stopped, 1 paused, 2 playing.
+    pub state: i32,
+}
+
+/// The `TimedLevel` that `GetTimedLevel` writes, with the state as the raw value.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RawLevels {
+    pub frequency: [[u8; BINS]; 2],
+    pub waveform: [[u8; BINS]; 2],
+    pub state: i32,
+    pub time_stamp: i64,
+}
+
+/// `E_POINTER`, which `GetTimedLevel` returns when it has no frame at all.
+pub const E_POINTER: i32 = 0x80004003u32 as i32;
 
 impl SpectrumAnalyzer {
     /// `SetInputType` with PCM of this format (and `AllocateStreamingResources`).
@@ -101,6 +131,9 @@ impl SpectrumAnalyzer {
             buf: vec![0.0; WINDOW],
             resampled: vec![0.0; BINS],
             db: DbTables::new(),
+            queue: VecDeque::new(),
+            latency: 0,
+            last_clock: 0,
         })
     }
 
@@ -124,6 +157,93 @@ impl SpectrumAnalyzer {
         let mut frame = Frame::default();
         self.time = start_time;
         self.analyse(pcm, &mut frame, &mut emit);
+    }
+
+    /// `IWMPSpectrumAnalyzer` method 1 (0x4b7e1b4e): latency in ms, 0..=1000.
+    pub fn set_latency_ms(&mut self, ms: i32) -> bool {
+        if !(0..=1000).contains(&ms) {
+            return false;
+        }
+        self.latency = ms as i64 * 10_000;
+        true
+    }
+
+    /// Frames waiting to be fetched.
+    pub fn queued(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// `ProcessInput` + `ProcessOutput` of one buffer, keeping the frames for
+    /// [`get_timed_level`](Self::get_timed_level). `clock` is the clock's time when
+    /// the DMO has a clock (`None` without one).
+    pub fn push(&mut self, pcm: &[u8], start_time: i64, clock: Option<i64>) {
+        let mut queue = std::mem::take(&mut self.queue);
+        self.process(pcm, start_time, |f| queue.push_back(f.clone()));
+        self.queue = queue;
+        // Then ProcessOutput trims the list (inline without a clock, 0x4b722d20 with one).
+        let now = clock.unwrap_or(0);
+        let discontinuity = self.last_clock > now;
+        self.last_clock = now;
+        let threshold = now + self.latency;
+        while let Some(head) = self.queue.front() {
+            if (head.time >= threshold && !discontinuity) || self.queue.len() == 1 {
+                break;
+            }
+            self.queue.pop_front();
+        }
+    }
+
+    /// `IWMPSpectrumAnalyzer::GetTimedLevel` (0x4b723391). `variable_freq_step` is the
+    /// host's flag: non-zero picks spectrum A, zero spectrum B. Fields of `out` that the
+    /// original leaves alone are left alone. Returns the HRESULT.
+    pub fn get_timed_level(&mut self, variable_freq_step: bool, clock: Option<Clock>, out: &mut RawLevels) -> i32 {
+        match clock.map(|c| c.state) {
+            None | Some(0) => out.state = 0,
+            Some(s @ (1 | 2)) => out.state = s,
+            Some(_) => {} // other values leave the state as it was
+        }
+        out.time_stamp = 0;
+        let Some(clock) = clock else { return 0 };
+        if out.state == 0 {
+            return 0;
+        }
+        let t = clock.time + self.latency;
+        while let Some(head) = self.queue.front() {
+            if t <= head.time || self.queue.len() == 1 {
+                let spectrum = if variable_freq_step { &head.spectrum_a } else { &head.spectrum_b };
+                let c1 = if self.channels < 2 { 0 } else { 1 };
+                out.frequency[0] = spectrum[0];
+                out.frequency[1] = spectrum[c1];
+                out.waveform[0] = head.waveform[0];
+                out.waveform[1] = head.waveform[c1];
+                out.time_stamp = head.time;
+                return 0;
+            }
+            self.queue.pop_front();
+        }
+        E_POINTER
+    }
+
+    /// What the visualization host's render tick (0x4b72492d) passes to the effect:
+    /// `GetTimedLevel`, or silence (zero spectra, 0x80 waveforms, stopped, time 0)
+    /// when that fails or reports state 0.
+    pub fn host_levels(&mut self, variable_freq_step: bool, clock: Option<Clock>) -> TimedLevel {
+        let mut raw = RawLevels { frequency: [[0; BINS]; 2], waveform: [[0; BINS]; 2], state: 0, time_stamp: 0 };
+        let hr = self.get_timed_level(variable_freq_step, clock, &mut raw);
+        let state = match raw.state {
+            1 => PlayState::Paused,
+            2 => PlayState::Playing,
+            _ => PlayState::Stopped,
+        };
+        if hr < 0 || state == PlayState::Stopped {
+            return TimedLevel {
+                frequency: [[0; BINS]; 2],
+                waveform: [[0x80; BINS]; 2],
+                state: PlayState::Stopped,
+                time_stamp: 0,
+            };
+        }
+        TimedLevel { frequency: raw.frequency, waveform: raw.waveform, state, time_stamp: raw.time_stamp }
     }
 
     /// 0x4b722984.

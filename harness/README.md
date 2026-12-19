@@ -92,6 +92,16 @@ Buffer sizes change how the DMO frames the audio, so test a few. The capture hol
 input as `input.pcm`, and `sa.raw`: per frame an int64 timestamp, then spectrum A, waveform and spectrum B,
 each 2 × 1024 bytes. `SA_DEBUG=1` prints the DMO's state after each buffer.
 
+Clock mode checks which frame `GetTimedLevel` hands out over a simulated playback (pauses, seeks, latency):
+
+```sh
+target/release/sadiff gen-events captures/sa-ev --seconds 30 --seed 1   # writes captures/sa-ev/events.txt
+harness/run_sa.sh captures/sa-ev /tmp/mix.pcm                           # sees events.txt, writes gtl.raw
+target/release/sadiff captures/sa-ev
+```
+
+The script format is documented at the top of `sa_harness.c`; scripts can also be written by hand.
+
 ## wmp.dll visualizations (not working yet)
 `wmp.dll`'s `DllGetClassObject` returns `CLASS_E_CLASSNOTAVAILABLE` (0x80040111) for every built-in
 visualization CLSID. WMP9's registry script (REGISTRY #223) even deletes their COM registrations.

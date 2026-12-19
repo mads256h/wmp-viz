@@ -46,8 +46,8 @@ for 16-bit (or wider) audio, analyses it with 0x4b722984. 8-bit audio takes 0x4b
 
 | # | address | |
 |---|---|---|
-| 0 | 0x4b723391 | `GetTimedLevel(BOOL flag, TimedLevel *)`: the first frame whose timestamp ≥ clock time + latency. Waveforms from frame +0x800/+0xc00. Spectra from frame +0/+0x400, or from +0x1018/+0x1418 when `flag` is 0. Sets `state` 2 when playing |
-| 1 | 0x4b7e1b4e | set latency, ms (0..1000) |
+| 0 | 0x4b723391 | `GetTimedLevel(BOOL flag, TimedLevel *)`, see "Frame selection" |
+| 1 | 0x4b7e1b4e | set latency, ms: rejects values outside 0..1000 (`E_INVALIDARG`), else latency = ms·10⁴ |
 | 2 | 0x4b7e1b15 | get latency, ms |
 | 3 | 0x4b7e1ba5 | get the byte at +0xc |
 | 4 | 0x4b69e5ae | channels |
@@ -121,16 +121,45 @@ ignored); tables at 0x4b9aee18 (2048 ints) and 0x4b9b0e18 (256 ints), static dat
 No entry is within 0.0003 of a rounding boundary, so the port computes them. 255 units span **80 dB**; a power of
 1.0 (= 2048 of FFT magnitude) is 0.
 
+### Frame selection (ported as `SpectrumAnalyzer::push` / `get_timed_level` / `host_levels`)
+
+The playback clock sits at object +0x1138 (`GetTimedLevel` reaches it as interface +0x1118): vtable +0xc
+`GetTime(LONGLONG *)` (100 ns), +0x10 `GetState(LONG *)` (0 stopped, 1 paused, 2 playing). How the player sets
+it is not traced (probably through one of the unknown interfaces at +0x24/+0x28); the harness writes the slot.
+
+**Trimming, at the end of every `ProcessOutput`** (inline without a clock, 0x4b722d20 with one):
+`now` = `GetTime()`, or 0 without a clock. `discontinuity = last_now > now` (signed 64-bit), then `last_now = now`
+(+0x10d0). Then drop head frames (to the free list, 0x4b722dfd) while the list has more than one frame
+(0x4b722de6) and `!(frame.time ≥ now + latency && !discontinuity)`. So a backward clock jump drops all but the
+newest frame.
+
+**`GetTimedLevel(flag, out)`:**
+1. No clock: `out.state = 0`. With a clock, `GetState`: 1 or 2 are copied, 0 gives 0, any other value leaves
+   `out.state` as it was. `out.timestamp = 0`. If the state is now 0, return `S_OK` with the levels untouched.
+2. `t = GetTime() + latency` (a failing `GetTime` returns its HRESULT).
+3. Walk from the head: return the first frame with `t ≤ frame.time`, or the head if it is the only frame;
+   drop the others. The returned frame **stays** in the list, so later calls return it again until the clock passes it.
+4. Copy: spectra from A (frame +0/+0x400) if `flag`, else B (+0x1018/+0x1418); waveforms +0x800/+0xc00;
+   `timestamp = frame.time`. **Mono** (`nChannels < 2`): channel 0 goes into both slots.
+5. An empty list returns `E_POINTER` (0x80004003), levels untouched.
+
 ### Who asks, and for which spectrum
 
-The visualization host's render tick 0x4b72492d (`TimedLevel` on its stack) calls
-`GetTimedLevel(flag = byte at this+0x97, &levels)` on its analyser (this+0x174). If that fails, or state is 0, it
-uses zero spectra and 0x80 waveforms. Then it calls the effect's render (vtable +0x4c).
+The visualization host (ctor around 0x4b63bb2d; an `IWMPEffects` pointer at +0x154, an interface at +0x9c whose
+render tick is 0x4b72492d, another at +0xf4 that receives the analyser at +0x11c, i.e. object +0x210) calls
+`GetTimedLevel(flag = byte at +0x133, &levels)` with a `TimedLevel` on its stack. If the analyser is missing, the
+call fails or the state is 0, it passes zero spectra, 0x80 waveforms, state 0 and time 0 instead. Then it calls
+the effect's `Render` (vtable +0x4c). 0x4b723379 is a second render path with the same call.
 
-**Open:** where +0x97 comes from. 0x4b6bb8c1 calls `IWMPEffects::GetCapabilities` and, for effect type 2, stores
-`(caps >> 2) & 1` (`EFFECT_VARIABLEFREQSTEP`) at +0x2f4 (types 3/4: `caps >> 3`). Likely the host passes
-`flag = !VARIABLEFREQSTEP`: a visualization without variable-step support gets A, resampled to the fixed 21.5 Hz step.
-Alchemy's capabilities are 0, so it would get **A**. Not yet confirmed; at 44.1 kHz A and B differ by one bin.
+**The flag is `EFFECT_VARIABLEFREQSTEP` itself**: 0x4b63a477 calls `GetCapabilities` and stores `(caps >> 2) & 1` at
++0x133 (the ctor's default is 1; `caps >> 1` and `caps >> 3` go to +0x135 and +0x136). So visualizations **without**
+the flag get **spectrum B**, at the audio's own bin spacing (`rate/2048`, from bin 3 at 44.1 kHz), and those with it
+get A, resampled to 44.1 kHz spacing. That is the opposite of what the name suggests. **Alchemy (capabilities 0)
+gets B.** At 44.1 kHz B is A shifted by one bin; at 48 kHz bin k of B is 23.4·k Hz instead of 21.5·k Hz.
+
+The latency the player sets is not known: the DMO starts at 0 and nothing in the visualization host calls the
+setter. It may come from the player core (the method is only reached through the vtable). A breakpoint on
+0x4b7e1b4e in a real WMP9 would settle it.
 
 ## Harness
 
@@ -144,6 +173,16 @@ stamped before the latency, so latency 0 keeps them all. After each buffer the h
 `sadiff gen SIGNAL OUT.pcm` writes deterministic test signals; `sadiff OUTDIR` replays `input.pcm` through the
 port in the same buffers and compares every frame byte for byte (timestamp, both spectra, waveform).
 
+**Clock mode**: `sadiff gen-events OUTDIR` first writes `OUTDIR/events.txt`, a playback script (buffers processed
+ahead of a fake clock, renders at ~30 fps with jitter, pauses, stops, backward and forward seeks, latency changes
+including rejected ones, stretches without a clock, both flag values, and a fetch before any audio). `run_sa.sh`
+then plays it against the DLL with a fake clock object in the +0x1138 slot and records every `GetTimedLevel`
+result (HRESULT, state, timestamp, levels; the output buffer is pre-filled with 0xCD so untouched fields show).
+`sadiff OUTDIR` replays the script through the port and compares. Identical for 13 random scripts (44.1/48/22.05 kHz,
+mono, 8-bit, mixed buffer sizes) and two hand-written ones (`sa-evA`: a rejected latency; `sa-evB`: a backward seek
+between `ProcessOutput` and the next fetch). Mutation testing catches every change to the selection, the trimming,
+the mono copy, the state handling, the latency check and the empty-list result.
+
 Verified identical: 44.1/48/22.05/11.025/8/32/96 kHz, mono, 8-bit, 8-bit mono 48 kHz, buffer sizes 1000, 2048,
 3996, 4410, 16000, 12346 bytes, 1 MB, and two cycling patterns of mixed sizes. Mutation testing catches the in-place
 window, frame-1 duplication, pending skip and its timestamp (needs mixed buffer sizes), time rebase, B's start bin,
@@ -153,6 +192,5 @@ mantissa step of the dB table.
 
 ## Still to decode
 
-Where the host's flag (+0x97) comes from (see above); the double-precision path (>16-bit, 0x4b7e1321);
-`GetTimedLevel`'s frame selection and recycling (0x4b723818) and the clock path in `ProcessOutput`
-(0x4b722d20), which decide which frame a visualization sees at a given moment.
+The double-precision path (>16-bit, 0x4b7e1321); the latency the player core sets (see above); how the clock is
+installed and what it reports in practice (renderer time vs stream time).
