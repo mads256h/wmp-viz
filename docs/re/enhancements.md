@@ -1,8 +1,8 @@
-# Dormant features: candidates for an "enhanced" mode
+# Dormant features and bugs: candidates for an "enhanced" / fixed mode
 
-Things present in the original binaries that the shipped configuration never uses. The faithful port
-reproduces the shipped behaviour exactly. These are opt-in ideas for later, and none of them may change
-default output.
+Things present in the original binaries that the shipped configuration never uses, and bugs and quirks the
+faithful port reproduces on purpose. The port matches the shipped behaviour exactly. Everything here is an
+opt-in idea for later, and none of it may change default output.
 
 ## Alchemy (mpvis.dll)
 
@@ -28,5 +28,22 @@ default output.
 | AtomBalls' **re-placement** on resize | SizeChange re-places the ball at random when it is outside the screen | unreachable: `SetBounceRect` has already moved it inside | — |
 | **BassBounce's zoom** | writes a zoom rectangle that shrinks on strong beats (RenderData +0x48) | only the DirectDraw presenter reads it, and nothing calls that, so it has no effect | zoom the presented picture with `RenderData::zoom_rect`: the bass bounce as designed |
 | Higher internal resolution | DDraw path fixed at 384×288. The D3D path goes up to 1024² by window size | — | render at the canvas size |
+
+## Audio analysis (wmp.dll's Spectrum Analyzer DMO, `wmpvis_core::sa`)
+
+All reproduced by the port and confirmed against the DLL (`docs/re/wmp-spectrum.md`). These change the data
+every visualization sees, so a fixed analyser is one switch shared by all of them.
+
+| quirk / bug | effect | fix idea |
+|---|---|---|
+| **In-place windowing**: the Blackman–Harris window multiplies the sample buffer itself, which then slides by the hop | the 578 carried-over samples (44.1 kHz) are windowed twice, so they barely count | window a copy |
+| **Refill from the wrong offset**: after a frame, filling resumes at `start + hop` instead of `start + (2048 − hop)` | frame 1 repeats 446 samples (1470…1915 at 44.1 kHz); later windows are fine but lag | read from the end of the retained samples |
+| **Buffer-size dependent framing**: when a hop runs past the buffer end, the window restarts after a fixed skip of `2048 − hop` samples, and a skip longer than the next buffer is dropped instead of carried | fewer frames with small buffers (250-sample buffers: 17.5 frames/s instead of 30) and gaps or overlaps at buffer joins | keep one continuous sample FIFO; frame every `hop` samples regardless of buffering |
+| **Timestamps rebased per buffer** (`buffer time − samples in window / rate`) and stepped by truncated `hop·10⁷/rate` | frame times jitter at buffer joins; drift of up to ~1 tick per frame | derive time from a running sample count |
+| **Resampler overrun**: averaging non-44.1 kHz bins into 21.53 Hz bins doesn't check the input index inside one output | the top outputs mix in the raw Nyquist value and raw FFT imaginary parts (can be negative) | stop at bin 1023 |
+| **Spectrum A/B one-bin offset**: B starts one bin above A (bins 3… vs 2… at 44.1 kHz), and both drop everything below ~43 Hz | sub-bass is missing; the two variants disagree by one bin | start both at the first bin ≥ 20 Hz, or keep bin 1 |
+| **Waveform is the oldest 1024 samples** of the 2048-sample window | the waveform lags the spectrum's centre by ~23 ms (more for frame 1) | take the newest 1024, or the centre |
+| **> 2 channels**: only two are analysed, but the read pointer advances per analysed channel only | 5.1 audio is read misaligned: garbage spectra | analyse (or downmix) all channels with the correct stride |
+| Coarse dB: 255/80 units per dB, an 11-bit mantissa table, 80 dB range, power normalised so that full scale sits near the top | fine detail and quiet signals clip to 0 | — (part of the look; maybe a "high dynamic range" option) |
 
 Fill this in for the other effects and visualizations as they are reverse engineered.
