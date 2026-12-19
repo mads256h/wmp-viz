@@ -65,7 +65,11 @@ static HMODULE g_mod;
 static int g_frame;
 static DWORD g_vt_ms;             /* virtual time in ms */
 static const DWORD VT_BASE_MS = 1000000;
-static unsigned long g_holdrand;
+/* msvcrt's per-thread rand state starts at 1. Alchemy calls rand() before its
+ * own srand(time(NULL)) (effect constructors randomize themselves), so the
+ * initial state is observable. In real WMP it depends on whatever else used
+ * rand() on that thread first; a fresh thread's 1 is the reproducible choice. */
+static unsigned long g_holdrand = 1;
 static unsigned long g_rand_calls;
 static FILE *g_randlog;
 
