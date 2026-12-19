@@ -130,3 +130,19 @@ See `docs/re/wmp-ambience.md`.
 | **M3 (Falloff) has no radius check**, M5 (Bubble) leaves pixels outside `cy−10` unmapped and would leave the whole map unset when `cy ≤ 10` | negative radii sample the mirrored point | clamp / guard |
 | **Random seeds `rand()` with `time()`** every time it is selected | the sequence repeats for selections within the same second, and reseeds the process-wide `rand()` other visualizations share | own generator |
 | **The +0x220 variant** (other map slots and constants) is never used under GDI | dead code | offer its maps as extra presets |
+
+## Battery (wmp.dll, `wmpvis_core::wmp::Battery`)
+
+See `docs/re/wmp-battery.md`.
+
+| quirk / bug | effect | fix idea |
+|---|---|---|
+| **Palette changes show a frame late**: Render takes the surfaces' DCs before `SetEntries` | every fade step lags the picture by one frame | take the DC after the palette step |
+| **A fade never reaches its target**: the last step is at t = (total − 1)/total, and the blend truncates | the palette stops just short of the generated gradient, and the gradient never reaches its stops either (`j / (len)`) | finish with t = 1 |
+| **`new_palette` sorts only the first m + 1 positions** | gradients are only partly ordered by brightness, and the dark and bright end stops can land anywhere | sort them all, or keep the ends fixed |
+| **Blur wraps** horizontally into the neighbouring rows and vertically across the top and bottom edges | trails leak from one edge to the opposite one | clamp or mirror at the edges |
+| **CDotPlane reads both channels** whatever `MediaInfo` reported | none for real stereo; mono duplicates anyway | — |
+| **CDotPlane's grid size is unchecked** (`dbl1`); the point array is 50×50 | n > 50 reads and writes past the array | clamp (the port does) |
+| **Movement transitions depend on RAM** (`PlayerTransitions` defaults to on only with ≥ 500 MB and enough free memory) | the same preset switch animates on one machine and cuts on another | make it a setting |
+| **Parameters are parsed by OLEAUT** (`VariantChangeTypeEx`, locale 0x409) | possibly an ulp away from a correctly rounded parse; no difference seen | parse exactly |
+| **Fixed 384×288**, stretched with COLORONCOLOR | blocky picture | expose the resolution; filtered scaling |

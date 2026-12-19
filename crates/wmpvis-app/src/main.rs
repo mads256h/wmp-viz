@@ -20,20 +20,21 @@ use winit::window::{Fullscreen, Window, WindowId};
 use wmpvis_core::alchemy::Alchemy;
 use wmpvis_core::analysis::Analyser;
 use wmpvis_core::debug::Scope;
-use wmpvis_core::wmp::{Ambience, Bars, Particle, Plenoptic, Spikes};
+use wmpvis_core::wmp::{Ambience, Bars, Battery, Particle, Plenoptic, Spikes};
 use wmpvis_core::{PlayState, TimedLevel, Visualization};
 
 const USAGE: &str = "\
 usage: wmpvis [options]
 
   --vis NAME        alchemy (default), bars (Bars and Waves), spikes, particle, plenoptic,
-                    ambience, or scope (debug view of the audio data)
+                    ambience, battery, or scope (debug view of the audio data)
   --preset N        start with preset N (Bars and Waves: 0 Bars, 1 Ocean Mist, 2 Fire Storm, 3 Scope;
                     Spikes: 0 Spike, 1 Amoeba; Particle: 0 Particle, 1 Rotating Particle;
                     Plenoptic: 0 Random, 1 Smokey Circles, 2 Smokey Lines, 3 Vox, 4 Flame, 5 Fountain,
                     6 Spyro; Ambience: 0 Random, 1 Swirl, 2 Warp, 3 Anon, 4 Falloff, 5 Water,
                     6 Bubble, 7 Dizzy, 8 Windmill, 9 Niagara, 10 Blender, 11 X Marks the Spot,
-                    12 Down the Drain, 13 Thingus)
+                    12 Down the Drain, 13 Thingus; Battery: 1 brightsphere, the only preset
+                    ported so far)
   --seed N          seed for the visualization's rand() (default: current time, like the original)
   --effects LIST    Alchemy: only use these effects (registry indices, e.g. 0,4 = Shift + SuperStar;
                     0 Shift, 3 WonderWave, 4 SuperStar, 5 BassBounce, 6 AtomBalls). A debugging aid
@@ -55,17 +56,19 @@ enum VisKind {
     Particle,
     Plenoptic,
     Ambience,
+    Battery,
     Scope,
 }
 
 impl VisKind {
-    const ALL: [VisKind; 7] = [
+    const ALL: [VisKind; 8] = [
         VisKind::Alchemy,
         VisKind::Bars,
         VisKind::Spikes,
         VisKind::Particle,
         VisKind::Plenoptic,
         VisKind::Ambience,
+        VisKind::Battery,
         VisKind::Scope,
     ];
 
@@ -118,6 +121,14 @@ impl VisKind {
                 a.select_preset(preset);
                 Box::new(a)
             }
+            VisKind::Battery => {
+                // Palette changes come from rand(), seeded with time() on creation.
+                let mut b = Battery::with_rand_state(seed);
+                if !b.select_preset(preset) {
+                    b.select_preset(1); // Randomization is not ported yet
+                }
+                Box::new(b)
+            }
             VisKind::Scope => Box::new(Scope::new(384, 288)),
         }
     }
@@ -160,6 +171,7 @@ fn parse_args() -> Result<Option<Options>, String> {
                     "particle" => VisKind::Particle,
                     "plenoptic" => VisKind::Plenoptic,
                     "ambience" => VisKind::Ambience,
+                    "battery" => VisKind::Battery,
                     "scope" => VisKind::Scope,
                     v => return Err(format!("unknown visualization {v:?}")),
                 }
@@ -317,8 +329,9 @@ impl App {
 
     fn next_preset(&mut self) {
         let n = self.vis.preset_names().len();
-        if n > 0 {
-            self.vis.select_preset((self.vis.current_preset() + 1) % n);
+        // The next preset that can be selected (Battery's are not all ported).
+        let cur = self.vis.current_preset();
+        if (1..=n).any(|k| self.vis.select_preset((cur + k) % n)) {
             self.update_title();
         }
     }

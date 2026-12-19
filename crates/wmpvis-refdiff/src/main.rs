@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use wmpvis_core::alchemy::Alchemy;
-use wmpvis_core::wmp::{Ambience, Bars, Particle, Plenoptic, Spikes};
+use wmpvis_core::wmp::{Ambience, Bars, Battery, Particle, Plenoptic, Spikes};
 use wmpvis_core::{PlayState, TimedLevel, Visualization};
 
 struct Args {
@@ -215,6 +215,7 @@ enum Vis {
     Particle(Box<Particle>),
     Plenoptic(Box<Plenoptic>),
     Ambience(Box<Ambience>),
+    Battery(Box<Battery>),
 }
 
 impl Vis {
@@ -226,6 +227,7 @@ impl Vis {
             Vis::Particle(v) => v.as_mut(),
             Vis::Plenoptic(v) => v.as_mut(),
             Vis::Ambience(v) => v.as_mut(),
+            Vis::Battery(v) => v.as_mut(),
         }
     }
 }
@@ -297,6 +299,17 @@ fn run(args: Args) -> Result<bool, String> {
                 return Err(format!("bad preset {preset}"));
             }
             Vis::Ambience(Box::new(a))
+        }
+        "battery" => {
+            if (w, h) != (384, 288) {
+                return Err("battery captures must be 384x288".into());
+            }
+            // FinalConstruct: srand(time()), with the hooked time().
+            let mut b = Battery::with_rand_state(seed);
+            if preset >= 0 && !b.set_preset(preset) {
+                return Err(format!("preset {preset} is not ported"));
+            }
+            Vis::Battery(Box::new(b))
         }
         _ => return Err(format!("unsupported visualization {name:?}")),
     };

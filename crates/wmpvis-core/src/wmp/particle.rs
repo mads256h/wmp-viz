@@ -22,9 +22,9 @@ const GRID: usize = 50;
 /// The colour table's size (+0xcb4c, 8 bytes an entry).
 const COLORS: usize = 41;
 
-type Mat = [f32; 16];
+pub(super) type Mat = [f32; 16];
 
-const IDENTITY: Mat = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+pub(super) const IDENTITY: Mat = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
 
 /// 0x4b8c4b86 sums each element's four products in its own order (`k` of
 /// `a[r][k]·b[k][c]`, elements row by row).
@@ -48,7 +48,7 @@ const MUL_ORDER: [[usize; 4]; 16] = [
 ];
 
 /// 0x4b8c4b86: `a · b` (row vectors, row-major).
-fn mul(a: &Mat, b: &Mat) -> Mat {
+pub(super) fn mul(a: &Mat, b: &Mat) -> Mat {
     let mut out = [0.0; 16];
     for (e, order) in MUL_ORDER.iter().enumerate() {
         let (r, c) = (e / 4, e % 4);
@@ -63,7 +63,7 @@ fn mul(a: &Mat, b: &Mat) -> Mat {
 }
 
 /// 0x4b8c4e09: the point `p` times `m`; per component the `k` order of `p[k]·m[k][c]`.
-fn transform(p: &[f32; 4], m: &Mat) -> [f32; 4] {
+pub(super) fn transform(p: &[f32; 4], m: &Mat) -> [f32; 4] {
     const ORDER: [[usize; 4]; 4] = [[3, 2, 1, 0], [3, 0, 2, 1], [3, 0, 2, 1], [3, 0, 2, 1]];
     let mut out = [0.0; 4];
     for (c, order) in ORDER.iter().enumerate() {
@@ -75,6 +75,45 @@ fn transform(p: &[f32; 4], m: &Mat) -> [f32; 4] {
         out[c] = sum as f32;
     }
     out
+}
+
+/// Step `n` of the rotation about `axis` (300 steps a turn): the matrix and the
+/// stored angle. x: the angle is rounded to f32 first; y, z: the first cosine
+/// takes the unrounded angle.
+pub(super) fn rotation(axis: usize, n: i32) -> (Mat, f32) {
+    let n = n as f64;
+    let (a, a32) = if axis == 0 {
+        let a = (n * f32::from_bits(0x3cab92a6) as f64) as f32; // 2π/300
+        (a as f64, a)
+    } else {
+        let a = n * f32::from_bits(0x40c90fdb) as f64 * f32::from_bits(0x3b5a740e) as f64; // 2π · 1/300
+        (a, a as f32)
+    };
+    let c = fcos(a).to_f32();
+    let s = fsin(a32 as f64).to_f32();
+    let c32 = fcos(a32 as f64).to_f32();
+    let mut m = IDENTITY;
+    match axis {
+        0 => {
+            m[5] = fcos(a32 as f64).to_f32();
+            m[6] = -s;
+            m[9] = s;
+            m[10] = c32;
+        }
+        1 => {
+            m[0] = c;
+            m[2] = -s;
+            m[8] = s;
+            m[10] = c32;
+        }
+        _ => {
+            m[0] = c;
+            m[1] = -s;
+            m[4] = s;
+            m[5] = c32;
+        }
+    }
+    (m, a32)
 }
 
 /// 0x4b8c8bcd: scales `v` to length 1 (unless it is 0).
@@ -98,25 +137,25 @@ fn cross(a: &[f32; 3], b: &[f32; 3]) -> [f32; 3] {
 
 /// The camera (+0x68, set up by 0x4b8c8c98 and 0x4b8c8d68).
 #[derive(Clone, Debug)]
-struct Camera {
+pub(super) struct Camera {
     up: [f32; 3],
     /// +0x8c: negative, the image plane's distance.
     near: f32,
     /// +0x90: field of view, radians.
     fov: f32,
     /// +0x114: view · projection.
-    combined: Mat,
+    pub(super) combined: Mat,
     /// +0x154: unit vector from the target to the eye.
-    dir: [f32; 3],
+    pub(super) dir: [f32; 3],
 }
 
 impl Camera {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self { up: [0.0, 1.0, 0.0], near: -1.0, fov: f32::from_bits(0x3f860a92), combined: [0.0; 16], dir: [0.0; 3] }
     }
 
     /// 0x4b8c8d68: looks from `eye` at `target` onto a `width`×`height` surface.
-    fn look(&mut self, eye: [f32; 3], target: [f32; 3], width: i32, height: i32) {
+    pub(super) fn look(&mut self, eye: [f32; 3], target: [f32; 3], width: i32, height: i32) {
         let mut d = [0usize, 1, 2].map(|i| (eye[i] as f64 - target[i] as f64) as f32);
         normalize(&mut d);
         self.dir = d;
@@ -433,41 +472,9 @@ impl Particle {
     /// One step of the rotation about `axis` (300 steps a turn).
     fn turn(&mut self, axis: usize) {
         self.counter[axis] += 1;
-        let n = self.counter[axis] as f64;
-        // x: the angle is rounded to f32 first; y, z: cos takes the unrounded angle.
-        let (a, a32) = if axis == 0 {
-            let a = (n * f32::from_bits(0x3cab92a6) as f64) as f32; // 2π/300
-            (a as f64, a)
-        } else {
-            let a = n * f32::from_bits(0x40c90fdb) as f64 * f32::from_bits(0x3b5a740e) as f64; // 2π · 1/300
-            (a, a as f32)
-        };
+        let (m, a32) = rotation(axis, self.counter[axis]);
+        self.rot[axis] = m;
         self.angle[axis] = a32;
-        let c = fcos(a).to_f32();
-        let s = fsin(a32 as f64).to_f32();
-        let c32 = fcos(a32 as f64).to_f32();
-        let m = &mut self.rot[axis];
-        *m = IDENTITY;
-        match axis {
-            0 => {
-                m[5] = fcos(a32 as f64).to_f32();
-                m[6] = -s;
-                m[9] = s;
-                m[10] = c32;
-            }
-            1 => {
-                m[0] = c;
-                m[2] = -s;
-                m[8] = s;
-                m[10] = c32;
-            }
-            _ => {
-                m[0] = c;
-                m[1] = -s;
-                m[4] = s;
-                m[5] = c32;
-            }
-        }
         if self.counter[axis] == 300 {
             self.counter[axis] = 0;
             self.angle[axis] = 0.0;

@@ -3,11 +3,293 @@
 //! locked palette. Preset 0, Randomization, is built in; the stock presets follow
 //! it in [`presets::PRESETS`].
 //!
-//! The port of the engine itself is in progress; see `docs/re/wmp-battery.md`.
+//! Ported so far: the engine (surfaces, palette, blur, movement maps) with the
+//! components brightsphere uses. See `docs/re/wmp-battery.md`.
 
+mod dotplane;
+mod engine;
+mod movement;
 pub mod presets;
 
 pub use presets::PRESETS;
+
+use dotplane::DotPlane;
+use engine::{Engine, Fade};
+use movement::{Kind, Movement};
+
+use crate::surface::Surface;
+use crate::{MsvcRand, PlayState, TimedLevel, Visualization};
+
+/// The resolution table at 0x4b9c8b60, indexed by `obj+0xd24` (default 1).
+pub const RESOLUTIONS: [(i32, i32); 3] = [(256, 192), (384, 288), (512, 384)];
+
+/// Preset titles as `GetPresetTitle` lists them: Randomization, then the stock presets.
+pub const PRESET_NAMES: [&str; 26] = [
+    "Randomization",
+    "brightsphere",
+    "dance of the freaky circles",
+    "cominatcha",
+    "cottonstar",
+    "dandelionaid",
+    "drinkdeep",
+    "eletriarnation",
+    "event horizon",
+    "hizodge",
+    "gemstonematrix",
+    "sepiaswirl",
+    "illuminator",
+    "i see the truth",
+    "kaleidovision",
+    "chemicalnova",
+    "lotus",
+    "green is not your enemy",
+    "relatively calm",
+    "sleepyspray",
+    "smoke or water?",
+    "spider's last moment...",
+    "strawberryaid",
+    "the world",
+    "my tornado is resting",
+    "back to the groove",
+];
+
+/// An effect a preset draws before or after its movement.
+enum Effect {
+    DotPlane,
+}
+
+impl Effect {
+    fn from_class(class: &str) -> Option<Self> {
+        match class {
+            "CDotPlane" => Some(Effect::DotPlane),
+            _ => None,
+        }
+    }
+}
+
+pub struct Battery {
+    /// +0xd10: the `SetCurrentPreset` index (0 is Randomization).
+    preset: usize,
+    rng: MsvcRand,
+    e: Engine,
+    /// Preset+0x14: the fade the frame ends with.
+    fade: Fade,
+    /// The engine's shared component instances: effects and movements keep their
+    /// state across presets.
+    dots: DotPlane,
+    movements: Vec<Movement>,
+    /// Preset+0x618: index into `movements`.
+    current: Option<usize>,
+    pre: Vec<Effect>,
+    post: Vec<Effect>,
+    /// +0xf30: frames of fading out left after playback stops.
+    stop_frames: i32,
+    created: bool,
+    out: Surface,
+}
+
+impl Default for Battery {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Battery {
+    pub fn new() -> Self {
+        Self::with_rand_state(1)
+    }
+
+    /// As after `srand(state)` (FinalConstruct seeds with `time()`).
+    pub fn with_rand_state(state: u32) -> Self {
+        let (w, h) = RESOLUTIONS[1];
+        let mut fade = Fade::new();
+        fade.set_table(0, 255, 1);
+        fade.build_ring(true);
+        Self {
+            preset: 0,
+            rng: MsvcRand::with_seed(state),
+            e: Engine::new(w, h),
+            fade,
+            dots: DotPlane::new(),
+            movements: Vec::new(),
+            current: None,
+            pre: Vec::new(),
+            post: Vec::new(),
+            stop_frames: 0,
+            created: false,
+            out: Surface::new(w as usize, h as usize),
+        }
+    }
+
+    /// Whether every component of preset `index` is ported.
+    pub fn supported(index: usize) -> bool {
+        index >= 1
+            && PRESETS.get(index - 1).is_some_and(|p| {
+                Kind::from_class(p.current.class).is_some()
+                    && p.pre.iter().chain(p.post).all(|s| Effect::from_class(s.class).is_some())
+            })
+    }
+
+    /// `SetCurrentPreset` (0x4b8bd35f).
+    pub fn set_preset(&mut self, index: i32) -> bool {
+        let Ok(index) = usize::try_from(index) else { return false };
+        if !Self::supported(index) {
+            return false;
+        }
+        if index != self.preset {
+            self.preset = index;
+            self.activate(&PRESETS[index - 1]);
+        }
+        true
+    }
+
+    /// The registry preset's activate (0x4b8c30eb): reset its fade, then load it
+    /// (0x4b8c43ae).
+    fn activate(&mut self, p: &Preset) {
+        self.fade = Fade::new();
+        self.fade.set_table(0, 255, 1);
+        self.fade.build_ring(true);
+        self.pre.clear();
+        self.post.clear();
+        for (list, shifts) in [(&mut self.pre, p.pre), (&mut self.post, p.post)] {
+            for s in shifts {
+                let fx = Effect::from_class(s.class).expect("supported");
+                match fx {
+                    // Parameters go in as read (OLEAUT's VariantChangeTypeEx); the
+                    // effect's "changed" hook (vtable +8) does nothing.
+                    Effect::DotPlane => self.dots.params = s.params,
+                }
+                list.push(fx);
+            }
+        }
+        let kind = Kind::from_class(p.current.class).expect("supported");
+        let i = match self.movements.iter().position(|m| m.kind == kind) {
+            Some(i) => i,
+            None => {
+                self.movements.push(Movement::new(kind));
+                self.movements.len() - 1
+            }
+        };
+        self.movements[i].params = p.current.params;
+        self.movements[i].params_changed();
+        self.current = Some(i);
+        self.e.locked = p.palette_locked;
+        if p.palette_locked {
+            if let Some(pal) = p.palette {
+                for (t, &c) in self.e.target.iter_mut().zip(pal.iter()) {
+                    *t = c & 0xffffff;
+                }
+            }
+            self.e.dirty = true;
+        }
+    }
+
+    fn draw_effects(&mut self, post: bool, levels: &TimedLevel) {
+        let flags = self.current.map_or(0, |i| self.movements[i].flags);
+        let list = if post { &self.post } else { &self.pre };
+        for fx in list {
+            match fx {
+                Effect::DotPlane => {
+                    // Pre effects sharing a bit with the movement are skipped.
+                    if post || self.dots.flags & flags == 0 {
+                        self.dots.render(levels, &mut self.e);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The preset's frame (0x4b8c482c): pre effects, movement, post effects, fade.
+    fn frame_step(&mut self, levels: &TimedLevel) {
+        self.draw_effects(false, levels);
+        if let Some(i) = self.current {
+            self.movements[i].apply(&mut self.e);
+        }
+        self.draw_effects(true, levels);
+        self.e.blur(&self.fade.ring);
+    }
+
+    /// StretchBlt of the picture through `pal` (no flip).
+    fn present(&mut self, pal: &[u32; 256], fill: bool) {
+        let rgb = |c: u32| (c & 0xff) << 16 | (c & 0xff00) | (c >> 16) & 0xff;
+        let w = self.e.w as usize;
+        let px1 = rgb(pal[1]);
+        for y in 0..self.e.h as usize {
+            let src = &self.e.a[y * w..][..w];
+            for (d, &s) in self.out.row_mut(y).iter_mut().zip(src) {
+                *d = if fill { px1 } else { rgb(pal[s as usize]) };
+            }
+        }
+    }
+}
+
+impl Visualization for Battery {
+    fn title(&self) -> &str {
+        "Battery"
+    }
+
+    /// `Render` (0x4b8be55b).
+    fn render(&mut self, levels: &TimedLevel) {
+        if !self.created {
+            self.created = true;
+            self.e.create_surfaces();
+        }
+        // Render takes both surfaces' DCs (0x4b8c2a4c) before the palette step, and
+        // the DC keeps the colour table it was created with: a palette change shows
+        // a frame late.
+        let pal = self.e.pal;
+        match levels.state {
+            PlayState::Playing => {
+                self.stop_frames = 300;
+                self.e.palette_step(&mut self.rng);
+                if self.preset != 0 {
+                    self.frame_step(levels);
+                }
+                self.present(&pal, false);
+            }
+            PlayState::Stopped => {
+                if self.stop_frames < 1 {
+                    self.present(&pal, true);
+                } else {
+                    // A fresh fade, the same as the presets' (0x4b8bfcf9).
+                    let mut f = Fade::new();
+                    f.set_table(0, 255, 1);
+                    f.build_ring(true);
+                    self.e.blur(&f.ring);
+                    self.stop_frames -= 1;
+                    // Then lines in index 1 (0x4b8c2a8a) along the top, bottom, left
+                    // and right edges.
+                    let (w, h) = (self.e.w as usize, self.e.h as usize);
+                    let a = &mut self.e.a;
+                    a[..w].fill(1);
+                    a[(h - 1) * w..].fill(1);
+                    for y in 0..h {
+                        a[y * w] = 1;
+                        a[y * w + w - 1] = 1;
+                    }
+                    self.present(&pal, false);
+                }
+            }
+            PlayState::Paused => self.present(&pal, false),
+        }
+    }
+
+    fn frame(&self) -> &Surface {
+        &self.out
+    }
+
+    fn preset_names(&self) -> &[&'static str] {
+        &PRESET_NAMES
+    }
+
+    fn current_preset(&self) -> usize {
+        self.preset
+    }
+
+    fn select_preset(&mut self, index: usize) -> bool {
+        i32::try_from(index).is_ok_and(|i| self.set_preset(i))
+    }
+}
 
 /// One component of a preset: a class name as stored in the registry and its eight
 /// parameters (`dbl1`..`dbl8`).
@@ -34,7 +316,8 @@ pub struct Preset {
     pub current: Shift,
     /// `PostShiftN`: effects drawn after the movement.
     pub post: &'static [Shift],
-    /// `Palette`: 256 entries, each the stored 4 bytes as a little-endian `u32`.
+    /// `Palette`: 256 entries, each the stored 4 bytes (a `PALETTEENTRY`: R, G, B, flags) as a
+    /// little-endian `u32`.
     pub palette: Option<&'static [u32; 256]>,
 }
 
@@ -82,12 +365,7 @@ mod tests {
         for p in &PRESETS {
             assert!(MOVEMENTS.contains(&p.current.class), "{}: {}", p.key, p.current.class);
             for s in p.pre.iter().chain(p.post) {
-                assert!(
-                    EFFECTS.contains(&s.class) || MOVEMENTS.contains(&s.class),
-                    "{}: {}",
-                    p.key,
-                    s.class
-                );
+                assert!(EFFECTS.contains(&s.class) || MOVEMENTS.contains(&s.class), "{}: {}", p.key, s.class);
             }
         }
         assert_eq!(PRESETS.iter().filter(|p| p.palette.is_some()).count(), 17);
