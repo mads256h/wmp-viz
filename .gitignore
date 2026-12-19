@@ -7,3 +7,13 @@ result-*
 
 # Ignore NixOS interactive test driver history
 **/.nixos-test-history
+
+# Raw files from Windows XP SP3
+wmp/
+
+# Microsoft PDBs (download with the symbol server, do not commit)
+symbols/
+
+# Local tool state
+.rea/
+.wine/
