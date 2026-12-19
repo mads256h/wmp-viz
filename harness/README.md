@@ -76,6 +76,22 @@ are found by name. Run `harness.exe --help`-style usage (any bad flag) for all o
   the device is created with `D3DCREATE_FPU_PRESERVE`. Whether `CToleranceVis::DoCreateDevice` passes that
   flag decides which precision "real" Alchemy used. This is still to be checked.
 
+## Audio analysis (wmp.dll's Spectrum Analyzer DMO)
+
+`sa_harness.exe` pushes PCM through the player's own analysis and dumps every frame it makes, so
+`wmpvis_core::sa` can be compared byte for byte (`docs/re/wmp-spectrum.md`):
+
+```sh
+target/release/sadiff gen mix /tmp/mix.pcm --seconds 12            # or noise, sweep, tones, music, ...
+harness/run_sa.sh captures/sa-mix /tmp/mix.pcm --rate 44100 --chunk 17640
+target/release/sadiff captures/sa-mix
+```
+
+`--chunk` is the input buffer size in bytes (default 100 ms); a comma-separated list is cycled through.
+Buffer sizes change how the DMO frames the audio, so test a few. The capture holds `meta.txt`, a copy of the
+input as `input.pcm`, and `sa.raw`: per frame an int64 timestamp, then spectrum A, waveform and spectrum B,
+each 2 × 1024 bytes. `SA_DEBUG=1` prints the DMO's state after each buffer.
+
 ## wmp.dll visualizations (not working yet)
 `wmp.dll`'s `DllGetClassObject` returns `CLASS_E_CLASSNOTAVAILABLE` (0x80040111) for every built-in
 visualization CLSID. WMP9's registry script (REGISTRY #223) even deletes their COM registrations.

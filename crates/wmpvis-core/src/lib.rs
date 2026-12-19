@@ -15,6 +15,7 @@ pub mod analysis;
 pub mod audio;
 pub mod debug;
 pub mod rng;
+pub mod sa;
 pub mod surface;
 pub mod x87;
 
