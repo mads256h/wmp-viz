@@ -42,7 +42,19 @@ are found by name. Run `harness.exe --help`-style usage (any bad flag) for all o
 - Real WMP9 normally used Alchemy's **Direct3D** path (`Create` + `RenderWindowed`, if D3D8 + MMX/SSE were
   available and `ForceDDraw` wasn't set). The effects run in software the same way. Whether the D3D path changes
   the surface size is still to be checked (`CToleranceVis::AllocateD3D`).
-- The CPU-dependent MMX paths are what runs here (`CheckForMMXandSSE` uses `cpuid`).
+- **CPU paths:** Alchemy caches `cpuid` in `CToleranceRenderData` (+0x32 MMX, +0x33 SSE), and effects pick
+  their MMX/SSE or plain C code from it. `--cpu sse|mmx|nommx` (default `sse`) overwrites both flags after
+  `CreateInstance`, so captures don't depend on the host CPU and each path can be captured; `--cpu host`
+  keeps what `cpuid` reported. The flags are recorded in `meta.txt` (`cpu_mmx`, `cpu_sse`) and
+  `wmpvis-refdiff` sets the same flags in the port. So far the SSE and MMX paths give byte-identical output.
+- **Testing one effect:** `--effects 0,3` keeps only those registry indices (`docs/re/alchemy-core.md` §5) by
+  giving every other effect an unused type, so no render step selects it. The schedule still draws the same
+  `rand()` values. `--paint N` fills all three surfaces with a test pattern before frames 1, 1+N, 1+2N, …, for
+  effects that only move pixels (Shift, Blur). Both are recorded in `meta.txt` and mirrored by refdiff:
+  ```sh
+  harness/run.sh captures/shift --frames 3000 --effects 0 --paint 150 --cpu nommx
+  target/release/wmpvis-refdiff captures/shift
+  ```
 
 ## Fidelity
 - **x87 precision is the one setting that matters.** Windows starts threads with control word `0x027F`

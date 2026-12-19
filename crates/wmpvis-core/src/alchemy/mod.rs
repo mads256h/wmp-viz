@@ -6,6 +6,8 @@ pub mod effects;
 pub mod random;
 pub mod render_data;
 pub mod schedule;
+pub mod shift;
+pub mod shift_effects;
 
 use crate::{MsvcRand, PlayState, Rand, Surface, TimedLevel, Visualization};
 use effect::Effect;

@@ -19,8 +19,13 @@ pub struct RenderData {
     pub level: f64,
     /// `level` minus its 30-frame average.
     pub level_minus_avg: f64,
-    /// Whether effects take their MMX path. True on any machine WMP9 ran on.
+    /// `+0x30`: makes Shift use its plain (non-MMX) path and disables shift
+    /// transitions. Nothing in the binary ever sets it.
+    pub plain_shift: bool,
+    /// `+0x32`: CPU has MMX (CPUID), selects the effects' MMX code paths.
     pub has_mmx: bool,
+    /// `+0x33`: CPU has SSE. The SSE paths found so far give the same results as
+    /// the MMX ones.
     pub has_sse: bool,
     pub width: usize,
     pub height: usize,
@@ -44,6 +49,7 @@ impl RenderData {
             frames_since_strong: 0,
             level: 0.0,
             level_minus_avg: 0.0,
+            plain_shift: false,
             has_mmx: true,
             has_sse: true,
             width,
@@ -79,6 +85,17 @@ impl RenderData {
         let [a, b, c] = &mut self.surfaces;
         let mut slots = [Some(a), Some(b), Some(c)];
         (slots[self.front].take().unwrap(), slots[self.back].take().unwrap())
+    }
+
+    /// All three surfaces plus the indices of `[front, back, third]` in them.
+    pub fn surfaces_mut(&mut self) -> (&mut [Surface; 3], [usize; 3]) {
+        (&mut self.surfaces, [self.front, self.back, self.third])
+    }
+
+    /// Reassigns the roles of the surfaces (indices into `surfaces_mut`).
+    pub(crate) fn set_slots(&mut self, front: usize, back: usize, third: usize) {
+        debug_assert!(front != back && back != third && front != third);
+        (self.front, self.back, self.third) = (front, back, third);
     }
 
     /// `CToleranceRenderData::Swap` (0x4b0dbae8): exchanges front and back.

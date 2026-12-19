@@ -41,6 +41,38 @@ fn parse_args() -> Result<Args, String> {
     Ok(Args { capture: capture.ok_or("missing CAPTURE_DIR")?, out, frames, quiet })
 }
 
+/// The harness's `--paint` test pattern (`test_pattern` in harness.c).
+fn test_pattern(generation: u32, surface: u32, x: usize, y: usize, w: usize, h: usize) -> u32 {
+    let mut v = (x as u32)
+        .wrapping_mul(0x9E3779B1)
+        .wrapping_add((y as u32).wrapping_mul(0x85EBCA77))
+        .wrapping_add(generation.wrapping_mul(0xC2B2AE3D))
+        .wrapping_add(surface.wrapping_mul(0x27D4EB2F));
+    v ^= v >> 15;
+    v = v.wrapping_mul(0x2C1B3C6D);
+    v ^= v >> 12;
+    v = v.wrapping_mul(0x297A2D39);
+    v ^= v >> 15;
+    let r = (x * 255 / w) as u32 ^ (v & 0x3f);
+    let g = (y * 255 / h) as u32 ^ ((v >> 8) & 0x3f);
+    let b = (v >> 16) & 0xff;
+    r << 16 | g << 8 | b
+}
+
+/// Fills the front, back and third surfaces, like the harness's `alchemy_paint`.
+fn paint(vis: &mut Alchemy, generation: u32) {
+    let (surfaces, order) = vis.render_data.surfaces_mut();
+    for (k, &i) in order.iter().enumerate() {
+        let s = &mut surfaces[i];
+        let (w, h) = (s.width(), s.height());
+        for y in 0..h {
+            for (x, p) in s.row_mut(y).iter_mut().enumerate() {
+                *p = test_pattern(generation, k as u32, x, y, w, h);
+            }
+        }
+    }
+}
+
 fn read_meta(dir: &Path) -> Result<HashMap<String, String>, String> {
     let text = fs::read_to_string(dir.join("meta.txt")).map_err(|e| format!("meta.txt: {e}"))?;
     Ok(text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect())
@@ -83,6 +115,21 @@ fn run(args: Args) -> Result<bool, String> {
             vis.frame().height()
         ));
     }
+    // Mirror the harness's --cpu and --effects overrides.
+    if let Some(cpu) = meta.get("cpu_mmx") {
+        vis.render_data.has_mmx = cpu == "1";
+        vis.render_data.has_sse = meta.get("cpu_sse").is_some_and(|v| v == "1");
+    }
+    if let Some(mask) = meta.get("effects_keep_mask") {
+        let mask =
+            u32::from_str_radix(mask.trim_start_matches("0x"), 16).map_err(|_| "meta.txt: bad effects_keep_mask")?;
+        for (i, e) in vis.effects.iter_mut().enumerate() {
+            if mask & (1 << i) == 0 {
+                e.base_mut().kind = 0x7fff;
+            }
+        }
+    }
+    let paint_every: usize = meta.get("paint").map(|_| meta_num(&meta, "paint")).transpose()?.unwrap_or(0);
     if let Some(out) = &args.out {
         fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     }
@@ -92,6 +139,9 @@ fn run(args: Args) -> Result<bool, String> {
     for f in 0..n {
         let raw = &levels[f * TimedLevel::RAW_LEN..][..TimedLevel::RAW_LEN];
         let tl = TimedLevel::from_raw(raw, PlayState::Playing, (f as f64 * 10_000_000.0 / fps) as i64);
+        if paint_every > 0 && f >= 1 && (f - 1) % paint_every == 0 {
+            paint(&mut vis, ((f - 1) / paint_every) as u32);
+        }
         vis.render(&tl);
         vis.frame().write_bgrx(&mut ours);
         let theirs = &reference[f * frame_bytes..][..frame_bytes];
