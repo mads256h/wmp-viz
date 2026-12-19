@@ -29,3 +29,33 @@ fn cached_maps_render_identically() {
         }
     }
 }
+
+/// Randomization builds its maps itself, a few rows a frame with transitions, and
+/// shares the movement objects with the stock presets: switching between them must
+/// not depend on the cache either (nor index out of a transition map).
+#[test]
+fn randomization_with_switches_renders_identically() {
+    let mut cold = Battery::with_rand_state(2024);
+    let mut warm = Battery::with_rand_state(2024);
+    for _ in 0..30 * 48 {
+        warm.idle();
+    }
+    let mut noise = MsvcRand::with_seed(11);
+    let mut lv = TimedLevel::default();
+    // Randomization first (its own size message), then stock presets that share its
+    // movements (22: CStretchShift, 1: CTileShift) and back.
+    let plan = [(0, 900), (22, 60), (0, 500), (7, 30), (0, 400), (1, 10), (0, 200)];
+    for (p, frames) in plan {
+        assert!(cold.select_preset(p) && warm.select_preset(p));
+        for f in 0..frames {
+            for ch in 0..2 {
+                for v in lv.frequency[ch].iter_mut().chain(lv.waveform[ch].iter_mut()) {
+                    *v = (noise.rand() & 0xff) as u8;
+                }
+            }
+            cold.render(&lv);
+            warm.render(&lv);
+            assert!(cold.frame().pixels() == warm.frame().pixels(), "preset {p}, frame {f}");
+        }
+    }
+}

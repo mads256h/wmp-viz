@@ -186,6 +186,17 @@ fn parse_states(meta: &HashMap<String, String>) -> Result<Vec<(usize, PlayState)
         .collect()
 }
 
+/// `switch=F:P,..` (harness `--switch`): `SetCurrentPreset(P)` before frame F.
+fn parse_switches(meta: &HashMap<String, String>) -> Result<Vec<(usize, usize)>, String> {
+    let Some(v) = meta.get("switch") else { return Ok(Vec::new()) };
+    v.split(',')
+        .map(|e| {
+            let (f, p) = e.split_once(':').ok_or(format!("bad switch {v}"))?;
+            Ok((f.parse().map_err(|_| format!("bad switch {v}"))?, p.parse().map_err(|_| format!("bad switch {v}"))?))
+        })
+        .collect()
+}
+
 fn state_at(states: &[(usize, PlayState)], f: usize) -> PlayState {
     states.iter().rfind(|(from, _)| f >= *from).map_or(PlayState::Playing, |s| s.1)
 }
@@ -319,6 +330,7 @@ fn run(args: Args) -> Result<bool, String> {
     let repeat_every: usize =
         meta.get("repeat_every").map(|_| meta_num(&meta, "repeat_every")).transpose()?.unwrap_or(0);
     let states = parse_states(&meta)?;
+    let switches = parse_switches(&meta)?;
     let paint_every: usize = meta.get("paint").map(|_| meta_num(&meta, "paint")).transpose()?.unwrap_or(0);
     if let Some(out) = &args.out {
         fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -343,6 +355,11 @@ fn run(args: Args) -> Result<bool, String> {
         if let Vis::Plenoptic(p) = &mut vis {
             // The harness's GetTickCount.
             p.set_clock(1_000_000 + (f as f64 * 1000.0 / fps) as u32);
+        }
+        for &(_, p) in switches.iter().filter(|(from, _)| *from == f) {
+            if !vis.get().select_preset(p) {
+                return Err(format!("frame {f}: preset {p} is not ported"));
+            }
         }
         vis.get().render(&tl);
         vis.get().frame().write_bgrx(&mut ours);

@@ -534,3 +534,142 @@ impl JDar {
         }
     }
 }
+
+/// The `1/32767` (f32 3.051851e-05) the randomizers scale `rand()` by.
+const RK: f64 = 3.0518509447574615e-05;
+
+impl JDar {
+    /// 0x4b8c7a48.
+    pub fn randomize(&mut self, rng: &mut MsvcRand) {
+        let p = &mut self.params;
+        p[0] = (rng.rand() % 100 + 5) as f64;
+        p[1] = (rng.rand() % 4) as f64;
+        p[2] = (rng.rand() % 2) as f64;
+        // pow(2.0, n): exact.
+        p[3] = (1 << (rng.rand() % 4 + 2)) as f64;
+        p[4] = rng.rand() as f64 * RK * 1.5f32 as f64 + 0.3f32 as f64;
+        p[5] = (rng.rand() % 2) as f64;
+        p[6] = (rng.rand() % 95 + 5) as f64;
+        self.color = (rng.rand() % 256) as u8;
+        let y = rng.rand() % 200;
+        let x = rng.rand() % 200;
+        self.pivot.place(x, y);
+        self.pivot.vy = (rng.rand() as f64 * RK) as f32;
+        self.pivot.vx = (rng.rand() as f64 * RK) as f32;
+    }
+}
+
+/// `CGalaxy` (ctor 0x4b8c8a4d, vtable 0x4b5b7dc4; Randomization only): `dbl1` pairs
+/// of spiral arms, arcs from the centre (offset by a bouncing point) out to the bass
+/// times (h + `dbl6`), curving through a point turned by the waveform. The whole turns
+/// with the bass (`dbl3`). With `dbl6 < 2` the bouncing point is pulled back to the
+/// centre (`dbl7`), damped (`dbl8`) and pushed sideways by the bass, inside ±(w, h).
+pub(super) struct Galaxy {
+    pub params: [f64; 8],
+    /// +0xb0.
+    rot: f64,
+    /// +0xb8.
+    pivot: Bouncer,
+}
+
+/// 1/1530 (0x4b78bd28): six bins' sum to 0..1.
+const SIX_BINS: f64 = 0.00065359477124183;
+/// 1/255 (0x4b78bd30).
+const INV_255: f64 = 0.00392156862745098;
+
+impl Galaxy {
+    pub const FLAGS: u32 = 2;
+
+    /// Two numbers from `rand()` (before `srand`, after `CJDar`'s).
+    pub fn new(rng: &mut MsvcRand) -> Self {
+        let mut pivot = Bouncer::new();
+        pivot.place(0, 0);
+        pivot.vy = (rng.rand() as f64 * RK * 5.6f32 as f64) as f32;
+        pivot.vx = (rng.rand() as f64 * RK * 5.6f32 as f64) as f32;
+        Self { params: [0.0; 8], rot: 0.0, pivot }
+    }
+
+    /// 0x4b8c7ea9.
+    pub fn randomize(&mut self, rng: &mut MsvcRand) {
+        let rk = |rng: &mut MsvcRand| rng.rand() as f64 * RK;
+        let p = &mut self.params;
+        p[0] = (rng.rand() % 5 + 1) as f64;
+        match rng.rand() % 4 {
+            0 => p[1] = (rng.rand() % 100 + 9) as f64,
+            _ => p[1] = (rng.rand() % 20 + 10) as f64,
+        }
+        p[2] = if p[0] == 0.0 { 0.10000000149011612 } else { (rk(rng) * 0.4f32 as f64 + 0.05f32 as f64) / p[0] };
+        p[3] = (rng.rand() % 56 + 200) as f64;
+        p[4] = (rng.rand() % 10) as f64;
+        p[5] = (rng.rand() % 150) as f64;
+        p[6] = rk(rng) * f32::from_bits(0x35210fb0) as f64; // 6e-7
+        p[7] = rk(rng) * 0.3f32 as f64;
+        if p[5] < 3.0 {
+            let y = rng.rand() % 200;
+            let x = rng.rand() % 200;
+            self.pivot.place(x, y);
+        } else {
+            self.pivot.place(0, 0);
+        }
+        self.pivot.vy = (rk(rng) * 5.6f32 as f64) as f32;
+        self.pivot.vx = (rk(rng) * 5.6f32 as f64) as f32;
+    }
+
+    /// 0x4b8c84a5.
+    pub fn render(&mut self, levels: &TimedLevel, e: &mut Engine) {
+        let p = self.params;
+        let f = &levels.frequency;
+        let six = |i: usize| {
+            (f[0][i] as i32 + f[0][i + 2] as i32 + f[0][i + 4] as i32)
+                + (f[1][i + 1] as i32 + f[1][i + 3] as i32 + f[1][i + 5] as i32)
+        };
+        if p[5] < 2.0 {
+            let b = &mut self.pivot;
+            let (fx, fy, vx, vy) = (b.fx as f64, b.fy as f64, b.vx as f64, b.vy as f64);
+            let r2 = fx * fx + fy * fy;
+            let ax = -fx * r2 * p[6] - vx * p[7];
+            let ay = -fy * r2 * p[6] - vy * p[7];
+            let s = six(0) as f64 * SIX_BINS;
+            let len = (vy * vy + vx * vx).sqrt();
+            let (ux, uy) = if len == 0.0 { (0.0, 0.0) } else { (vy / len, -vx / len) };
+            let dy = (uy * s + ay) as f32;
+            let dx = (ux * s + ax) as f32;
+            b.min = (-e.w, -e.h);
+            b.max = (e.w, e.h);
+            // 0x4b8c797f.
+            b.vx = (dx as f64 + b.vx as f64) as f32;
+            b.vy = (dy as f64 + b.vy as f64) as f32;
+            b.step(0.6);
+        }
+        let rot = six(0) as f64 * SIX_BINS * p[2] + self.rot;
+        self.rot = if rot > TAU_F { rot - TAU_F } else { rot };
+        let n = ftol(p[0]);
+        let step = if n > 0 { PI_F / n as f64 } else { 0.5 };
+        let reach = e.h as f64 + p[5];
+        for i in 0..n.clamp(0, 50) as usize {
+            let r = six(i) as f64 * SIX_BINS * reach;
+            let wl = levels.waveform[0][i] as f64 * INV_255;
+            let rw = levels.waveform[1][i] as f64 * INV_255 * r;
+            self.arm(e, i as f64 * step + self.rot, r, rw, wl);
+        }
+    }
+
+    /// 0x4b8c802d: an arm and its mirror through the centre: an arc from the centre
+    /// to `r` at `angle`, round the point `rw` along the arm, turned by `1 − wl`.
+    fn arm(&self, e: &mut Engine, angle: f64, r: f64, rw: f64, wl: f64) {
+        let p = &self.params;
+        let cx = (e.w >> 1) + self.pivot.x;
+        let cy = (e.h >> 1) + self.pivot.y;
+        let c = fcos(angle);
+        let x1 = ftol(c.fmul(r));
+        let s = fsin(angle);
+        let y1 = ftol(s.fmul(r));
+        let q = 1.0 - wl;
+        let x2 = ftol(y1 as f64 * q) + ftol(c.fmul(rw));
+        let y2 = ftol(s.to_f64() * rw) - ftol(x1 as f64 * q);
+        let n = ftol(p[3]);
+        let lines = p[4] == 0.0;
+        e.arc(cx, cy, cx + x1, cy + y1, cx + x2, cy + y2, n, 0xff, n as u8, lines, 0);
+        e.arc(cx, cy, cx - x1, cy - y1, cx - x2, cy - y2, n, 0xff, n as u8, lines, 0);
+    }
+}

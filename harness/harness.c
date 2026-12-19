@@ -63,6 +63,7 @@ static struct {
     const char *setters;      /* OFF=VAL[,..]: wmp.dll property setters to call after the preset */
     const char *peek;         /* OFF:LEN[,OFF:LEN..]: interface-relative bytes dumped after each frame */
     const char *states;       /* F:S[,F:S..]: from frame F on, TimedLevel.state is S */
+    const char *switches;     /* F:P[,F:P..]: SetCurrentPreset(P) before frame F */
     unsigned fpucw;           /* x87 control word to render with */
     int frames, width, height, preset, bmp_every, trace_rand, alchemy_check, paint, channels, repeat_every;
     double fps;
@@ -360,6 +361,7 @@ static void usage(void) {
         "  --channels N      channel count passed to MediaInfo (default 2)\n"
         "  --repeat-every N  every Nth frame repeats the previous frame's time stamp\n"
         "  --states F:S,..   from frame F on, pass play state S (0 stopped, 1 paused, 2 playing)\n"
+        "  --switch F:P,..   SetCurrentPreset(P) before rendering frame F\n"
         "  --levels FILE     read 4096-byte level frames instead of synthesizing\n"
         "  --crt PATH        bind the DLL's msvcrt.dll imports to this (renamed) native msvcrt\n"
         "  --fpucw CW        x87 control word (default 0x027F, the Windows default)\n"
@@ -398,6 +400,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--channels")) opt.channels = atoi(v);
         else if (!strcmp(a, "--repeat-every")) opt.repeat_every = atoi(v);
         else if (!strcmp(a, "--states")) opt.states = v;
+        else if (!strcmp(a, "--switch")) opt.switches = v;
         else if (!strcmp(a, "--paint")) opt.paint = atoi(v);
         else if (!strcmp(a, "--fpucw")) opt.fpucw = (unsigned)strtoul(v, NULL, 0);
         else if (!strcmp(a, "--frames")) opt.frames = atoi(v);
@@ -544,6 +547,7 @@ int main(int argc, char **argv) {
     fprintf(meta, "channels=%d\n", opt.channels);
     if (opt.repeat_every > 0) fprintf(meta, "repeat_every=%d\n", opt.repeat_every);
     if (opt.states) fprintf(meta, "states=%s\n", opt.states);
+    if (opt.switches) fprintf(meta, "switch=%s\n", opt.switches);
     SysFreeString(title);
     if (opt.preset >= 0) {
         hr = fx->lpVtbl->SetCurrentPreset(fx, opt.preset);
@@ -612,6 +616,16 @@ int main(int argc, char **argv) {
             fprintf(stderr, "frame %d: x87 control word changed to 0x%04x\n", f, cw_before);
         if (is_alchemy && opt.paint > 0 && f >= 1 && (f - 1) % opt.paint == 0)
             alchemy_paint((IWMPEffects2 *)fx, (unsigned)((f - 1) / opt.paint));
+        for (const char *p = opt.switches; p && *p; ) {
+            int from, preset, n = 0;
+            if (sscanf(p, "%d:%d%n", &from, &preset, &n) != 2) { fprintf(stderr, "bad --switch %s\n", opt.switches); return 2; }
+            if (f == from) {
+                HRESULT shr = fx->lpVtbl->SetCurrentPreset(fx, preset);
+                if (FAILED(shr)) fprintf(stderr, "frame %d: SetCurrentPreset(%d) = 0x%08lx\n", f, preset, shr);
+            }
+            p += n;
+            if (*p == ',') p++;
+        }
         hr = fx->lpVtbl->Render(fx, &tl, mem, &rc);
         GdiFlush();
 

@@ -5,7 +5,7 @@
 use super::engine::Engine;
 use crate::wmp::particle::{Camera, IDENTITY, Mat, mul, rotation, transform};
 use crate::x87::ftol;
-use crate::{PlayState, TimedLevel};
+use crate::{MsvcRand, PlayState, Rand, TimedLevel};
 
 /// The point array's row stride (+0x1cc, 50 × 50 points of 0x14 bytes).
 const STRIDE: usize = 50;
@@ -68,6 +68,27 @@ impl DotPlane {
             gravity: f32::from_bits(0x3c23d70a), // 0.01
             speed: 0.0,
         }
+    }
+
+    /// 0x4b8c4eb0: rotations and translation back to identity, the motion stopped.
+    fn reset(&mut self) {
+        self.counter = [0; 3];
+        self.angle = [0.0; 3];
+        self.rot = [IDENTITY; 3];
+        self.shift = IDENTITY;
+        self.gravity = f32::from_bits(0x3c23d70a);
+        self.speed = 0.0;
+        self.dirty = true;
+    }
+
+    /// 0x4b8c4f9a: the reset, a camera set-up on the next frame, an n of 20..=47,
+    /// and each rotation axis on with probability 1/4.
+    pub fn randomize(&mut self, rng: &mut MsvcRand) {
+        self.reset();
+        self.size = (0, 0);
+        self.params[0] = (rng.rand() % 28 + 20) as f64;
+        let bit = |rng: &mut MsvcRand, b: i32| if rng.rand() % 4 == 0 { b } else { 0 };
+        self.params[1] = (bit(rng, 4) | bit(rng, 2) | bit(rng, 1)) as f64;
     }
 
     /// The grid's size (the original reads past the array beyond 50).

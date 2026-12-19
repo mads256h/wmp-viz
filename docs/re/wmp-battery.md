@@ -1,9 +1,10 @@
 # Battery (wmp.dll)
 
-Ported as `wmpvis_core::wmp::Battery` (`crates/wmpvis-core/src/wmp/battery/`): the engine, every movement and
-effect the stock presets use (all but `CGalaxy`, which no stock preset uses). All 25 stock presets are
-pixel-exact against the original under the harness at the default 384×288 (see "Verification"). Randomization
-(preset 0) and its transitions between movements are not ported yet.
+Ported as `wmpvis_core::wmp::Battery` (`crates/wmpvis-core/src/wmp/battery/`): the engine, all 15 movements and
+10 effects, the 25 stock presets and Randomization (preset 0) with its transitions between movements. All are
+pixel-exact against the original under the harness at the default 384×288, including switches between presets
+(see "Verification"). Not ported: the other two resolutions, and the keyboard commands with their help and
+information text.
 
 Offsets are from the **object** unless noted. The engine E sits at obj+4 and its offsets are given from E.
 `IWMPEffects` sits at obj+0xcf8.
@@ -145,6 +146,8 @@ The +4 interface's vtable is 0x4b6054c0. Activate (0x4b8c30eb) does the followin
 - `PaletteLocked` goes to E+0x7c. A locked preset's `Palette` (1024 bytes) goes to the target, and dirty is set.
 - The preset ctor sets its pause flag (+0x655). Its re-randomize timers therefore never run, and a registry preset
   makes no `rand()` calls itself.
+- A stock preset finds its movement by class name (0x4b8c05f9), so it gets the first `CLinearShift`; the second
+  is only ever picked by Randomization.
 
 Render (0x4b8c36c1) runs the timers, calls the object at +0x61c (vt+0x18) if there is one, then frame. After
 that comes the optional help or info text.
@@ -156,6 +159,73 @@ Frame (0x4b8c482c), in this order:
 2. The holder applies the movement (0x4b8c016f).
 3. The post effects.
 4. The fade object blurs the picture (0x4b8bfd46).
+
+## Randomization (preset 0)
+
+The built-in preset (0x4b8bf94b; the base ctor is 0x4b8c49a6, vtable 0x4b605460) re-randomizes itself on two
+timers. Its handlers differ from the stock presets' in four slots:
+
+| slot | address | what |
+|---|---|---|
+| +0xc activate | 0x4b8c2eb4 | timers (+0x64c, +0x650) and the stored size (+0x640, +0x644) to 0; fade `tbl(0, 255, 1)`, `ring(1)` |
+| +0x10 deactivate | 0x4b8c31ca | (timers on) holder to 0, release the current (+0x618) and next (+0x61c) movement |
+| +0x14 size | 0x4b8c2ef3 | +0x640 = w, +0x644 = h; restore the saved palette lock (0x4b8c2fd3); unpause |
+| +0x34 movement timer | 0x4b8c2f36 | `+0x650 = rand() % 390 + max(60, h644 / 3)`, then new movement |
+| +0x38 effects timer | 0x4b8c2f75 | `+0x64c = rand() % 310 + 90`, then new effects |
+
+The size message comes only when the surfaces are created. So the movement timer's minimum is 96 frames
+(288 / 3) when Battery starts in Randomization, but **60 after any later switch to it**, because activate cleared
+the stored height. Activate leaves E+0x7c alone, so a palette lock set by the last stock preset stays on.
+
+Render (0x4b8c36c1), unless paused (+0x655, +0x657):
+
+1. Both timers count down. A timer below 1 runs its handler: the movement timer first.
+2. If there is a next movement, build 3 more rows of it (vt+0x18).
+3. Frame (0x4b8c482c), as for the stock presets.
+
+**New movement (0x4b8c3d69):**
+
+1. If there is a current movement: resize it to 0×0 (which frees its map and transitions) and release it.
+2. The next movement becomes current, and the holder (0x4b8c0136) gets it.
+3. Pick `list[rand() % 15]` again while it is the current one. The outgoing movement may be picked again.
+4. Resize the pick to E's size with E+0x3a (transitions) and call vt+0 (randomize, then "parameters
+   changed").
+5. With no current movement (the first time), go round again. Otherwise the pick's previous movement (+0x128,
+   0x4b8bff85) becomes the current one.
+
+**New effects (0x4b8c3e71):**
+
+1. Clear the pre (+0x620) and post (+0x630) lists.
+2. `n = rand() % 2` pre effects. Each try takes `list[rand() % 10]` and keeps it only if its flags have bit 0
+   (the edge effects). A rejected try still costs its `rand()`.
+3. `n = (rand() % 4 + 1) / 4 + 1` effects with flags bit 1, each put post when `rand() % 2 == 0`, else pre.
+   (When the current movement's +0xac has bit 0, `rand() % 6 != 0` decides instead. Nothing sets +0xac.)
+4. Each effect is randomized (vt+0) as it is taken. The same effect can be taken twice.
+
+**Transitions.** E+0x3a comes from `PlayerTransitions`, which WMP turns on with 500 MB of RAM or more, so on
+under the harness. Resize with it allocates 18 zeroed transition maps and sets step +0x10c = 0. As the next
+movement's rows are built, 0x4b8bf515 fills them from the previous movement's map: with
+`old = prev.map[i]`, `oy = old / w`, `ox = old % w` (unsigned), `dy = sy − oy` and `dx = sx − ox`, map k (1..18)
+gets `ftol(f·dx) + (ftol(f·dy) + oy)·w + ox` with `f = k · 0.05263157894736842`. When the movement becomes
+current, get-map (0x4b8bf4b3) returns `trans[step]` and counts the hold (+0x110) down; when the hold was
+already below 1, the step advances and the hold becomes `rand() % 15 + 1`. At step 18 the transition maps are
+freed and the map itself is used. The hold starts at 15 (ctor) and otherwise carries over from the last
+transition.
+
+The plumbing that decides whether a transition happens (all on the shared movement objects):
+
+- Resize returns at once when the size is unchanged and there is a map. A movement that still has a map (from a
+  stock preset, or from before Randomization was last deactivated) therefore **keeps step 18 and gets no
+  transition**.
+- Build rows (0x4b8bf605) drops the previous movement and the transitions when the previous movement has no
+  map or a different size.
+- Prepare resizes the previous movement to 0×0 every frame. If the outgoing movement was picked again as the
+  next one, the new current movement frees it every frame: it is never built ahead and arrives with no
+  transition.
+- When the timer runs out before the next movement's map is complete (possible only with the 60-frame
+  minimum), Prepare builds the rest at once and drops the transition.
+- A stock preset that takes over a movement frees its transitions in Prepare (its map is not built), and frees
+  the map of the movement Randomization was moving away from.
 
 ## Blur (0x4b8bfd46)
 
@@ -192,20 +262,16 @@ Vtable: [2] parameters changed, [3] randomize, [5] resize (0x4b8bffcb), [6] buil
   maps, then build rows until done (so the first build never transitions). Then the previous movement is resized
   to 0×0.
 - **Build:** for each row y and each x, `(sx, sy) = displace(x, y)`. Each axis is checked separately; an
-  off-surface coordinate is replaced as +0x11c says. Then `map[y·w + x] = sy·w + sx` (0x4b8bf515). While a
-  transition is running, 0x4b8bf515 also fills the 18 transition maps by interpolating from the previous
-  movement's map with `ftol(k · 0.0526…)`. That path is **not ported**.
-- **Transitions happen only in Randomization.** Its "new movement" (0x4b8c3d69) picks a random movement other
-  than the current one, resizes it with E+0x3a (transitions on) as the third argument, randomizes it, and sets
-  its previous movement (+0x128, 0x4b8bff85) to the current one. The preset's render then builds it 3 rows a
-  frame through +0x61c (vt+0x18), and 0x4b8bf515 fills the transition maps as the rows go. A **stock preset
-  switch never transitions**: load (0x4b8c43ae) makes the new movement current at once, and Prepare builds its
-  whole map on the next frame.
+  off-surface coordinate is replaced as +0x11c says. Then `map[y·w + x] = sy·w + sx` (0x4b8bf515), which
+  also fills the transition maps while a transition is pending (see "Randomization").
+- **Transitions happen only in Randomization.** A **stock preset switch never transitions**: load
+  (0x4b8c43ae) makes the new movement current at once, and Prepare builds its whole map on the next frame.
 - **The port's map cache** (not in the original): a full build at 384×288 costs 30–60 ms of x87 emulation, so a
   switch would stall. Every movement's displacement except Swirl's final jitter is deterministic, so the port
   caches each pixel's base source position by class, parameters and size (`MapCache`). A cached build only
   applies the jitter (with the same `rand()` calls) and the bounds check. `idle` builds the base maps of the
-  presets near the current one ahead of time, 6 rows a call.
+  presets near the current one ahead of time, 6 rows a call. Only stock parameters are cached; Randomization
+  builds its maps three rows a frame anyway.
 - **Apply (0x4b8c016f):**
   1. Prepare.
   2. Swap A and B.
@@ -234,19 +300,46 @@ Polar helpers:
 
 ### The other movements
 
-Ctors clear +0x11c (off-surface → 0) for `CRingSpinShift` and `CStretchShift`; the others keep the pixel's own
-coordinate. `CTileShift` has flags 1, so pre effects with flags 1 (the edge effects) are skipped under it. All
-intermediates are doubles; `q` is `r / (w >> 1)`.
+Ctors clear +0x11c (off-surface → 0) for `CZoomShift`, `CRingSpinShift`, `CStretchShift`, `CEdgeFalloffShift`
+and `CTrigStretchShift`; the others keep the pixel's own coordinate. `CTileShift` has flags 1, so pre effects
+with flags 1 (the edge effects) are skipped under it. All intermediates are doubles (53-bit precision control,
+so plain `f64` arithmetic); `q` is `r / (w >> 1)` and `D` is half the diagonal, `sqrt(w² + h²) · 0.5`.
 
 | class | displace | what |
 |---|---|---|
 | `CLinearShift` | 0x4b8c5a6e | `(x + ftol(dbl1), y + ftol(dbl2))` |
+| `CThingusShift` | 0x4b8c5b56 | `d = ((w>>2) − r) / ((w>>1) + (w>>2))`; `r' = w·dbl2·d + r`, `θ' = d·dbl1 + θ` |
+| `CZoomShift` | 0x4b8c5c9c | D (0 → 1e-4); `θ' = θ + dbl1`, `r' = r − r/D · (w·dbl2)` |
+| `CTrigShift` | 0x4b8c6231 | D (0 → 1e-4); `g = fcos θ` (dbl3 = 0), `fsin θ` (1), by x's parity (2: even cos), else 0, times 0.6369426751592356; `θ' = θ + dbl1`, `r' = r − r/D · (w·dbl2) · g` |
+| `CSinShimmerShift` | 0x4b8c63f3 | dbl3 = 0: `y' = ftol(y − (fsin(x·dbl2) + fsin(y·dbl2))·dbl1)` (the sum of two unrounded sines rounded once), 1: the same for x; else unchanged |
+| `CEdgeFalloffShift` | 0x4b8c6502 | `k = dbl1 + 1`; dbl2 = 0: `x' = ftol(k·x)`, 1: `y' = ftol(k·y)`, 2: `t = w − 1 − x`, `x' = x − ftol(k·t − t)`, 3: the same for y with h; else unchanged |
+| `CTrigStretchShift` | 0x4b8c6d74 | `(θ1, r1)` as `CTrigShift` but with no zero guard for D; `(θ2, r2) = polar`, `q = r2/(w>>1)`, `n = ftol(h·dbl4)`, `r3 = r2 − n·q·q·q`; `r' = (r1 + r1 + r3)·⅓`, `θ' = (θ1 + θ1 + (q·dbl1 + θ2))·⅓` (⅓ = 0.3333333333333333) |
 | `CStretchShift` | 0x4b8c5f86 | `n = ftol(h·dbl2)`, `q = w < 2 ? 0 : r/(w>>1)`; `r' = r − n·q·q·q`, `θ' = q·dbl1 + θ` |
 | `CTileShift` | 0x4b8c60b1 | `t = h·dbl1` (0 → 1e-4), `inv = 1/t`; per axis (y first) `f = c − ftol(inv·c)·t`, `v = inv·f`, `c' = c − ftol(v·v·v·f)` |
 | `CStarburstShift` | 0x4b8c667d | `n = ftol(h·dbl2)`. dbl4 == 0: `q = fsin(ftol(dbl3)·θ)·q`, `r' = n·q³ + r`. Else (dbl3 == 0 is stored as 1): `ftol(θ / (6.28/dbl3))` odd → `r' = n·q³ + r`, even → `r − n·q³`. `θ' = q·dbl1 + θ` |
 | `CSwirlShift` | 0x4b8c683d | `x += ftol(fsin(dbl3·6.28/h·y)·dbl2)`, `y += ftol(fcos(dbl3·6.28/w·x)·dbl2)` (the original x, y); polar of that; `θ' = θ + dbl1`, `r' = r − fsin(θ'·dbl3)·dbl2`; cartesian; then `d = rand() % 4 − 2` is added to y and x, negated for the original y < cy and x < cx respectively. **`rand()` once per pixel.** |
 | `CTwirlocity` | 0x4b8c69f0 | `s = h·0.5f`; `v = dbl3 == 0 ? (s ≠ 0 ? r/s : 0) : (r ≠ 0 ? s/r : 0)`; `θ' = fcos(v·π·dbl1)·dbl2 + θ` |
 | `CShiitake` | 0x4b8c6bf9 | `r' = r + dbl1`; `u = cy ≠ 0 ? 2π·r'/cy : r'` (2π as f32); `θ' = fcos(u·dbl4)·dbl2 + θ + u·dbl3` |
+
+Randomize (vt+0xc), in `rand()` order. `k` is a fresh `rand() · 3.051851e-05f`; constants written `0.1f` are f32
+widened to double, the others doubles; everything is computed in doubles and stored as a double.
+
+| class | randomize | parameters |
+|---|---|---|
+| `CLinearShift` | 0x4b8c5a2d | `dbl1 = rand % 6 − 3`, `dbl2 = rand % 6 − 3` |
+| `CThingusShift` | 0x4b8c5b09 | `k·0.8f − 0.4f`, `k·0.2f` |
+| `CZoomShift` | 0x4b8c5c49 | `k·0.1f − 0.05f`, `k·0.2 − 0.1f` |
+| `CRingSpinShift` | 0x4b8c5dc1 | `k·0.1f − 0.05f`, `k·0.8` |
+| `CStretchShift` | 0x4b8c5f39 | `k·0.1f − 0.05f`, `k·0.3` |
+| `CTileShift` | 0x4b8c6085 | `k·0.2` |
+| `CTrigShift` | 0x4b8c61cd | `k·0.1f − 0.05f`, `k·0.1 − 0.05f`, `rand % 3` |
+| `CSinShimmerShift` | 0x4b8c6399 | `k·10 − 5`, `k + k` (one k), `rand % 2` |
+| `CEdgeFalloffShift` | 0x4b8c64c1 | `k·0.1f`, `rand % 4` |
+| `CStarburstShift` | 0x4b8c6601 | `k·0.1f − 0.05f`, `k·0.3`, `m + m % 2` with `m = rand % 40`, `rand % 2` |
+| `CSwirlShift` | 0x4b8c67d1 | `k·0.1f − 0.05f`, `rand % 20 − 10`, `rand % 24 − 12` |
+| `CTrigStretchShift` | 0x4b8c6cf9 | `k·0.1f − 0.05f`, `k·0.1 − 0.05f`, `rand % 3`, `k·0.3` |
+| `CTwirlocity` | 0x4b8c699d | `rand % 50 + 1`, `k·0.6f`, `rand % 10` |
+| `CShiitake` | 0x4b8c6afd | `k·11 − 1`; `rand % 100 == 0 ? k·50.265484f : k·0.15707964f`; `rand % 100 == 0 ? k·8 : k·0.05f`; `t = rand % 10`: 0 → `rand % 100 + 1`, < 4 → `rand % 5 + 1`, else `rand % 2 + 1` |
 
 ## Effects
 
@@ -265,6 +358,22 @@ coordinates into the surface first. The edge effects draw the border as four lin
 | `CDotPlane` | 2 | 0x4b8c560b | below |
 | `CJiggyScribble` | 2 | 0x4b8c8211 | below |
 | `CJDar` | 2 | 0x4b8c7b5d | below |
+| `CGalaxy` | 2 | 0x4b8c84a5 | below |
+
+Randomize (vt+0xc; vt+8 does nothing for effects), in `rand()` order, `k` as for the movements:
+
+| class | randomize | parameters |
+|---|---|---|
+| `CEdgeTrace` | 0x4b8c6ecd | `rand % 30 + 35` |
+| `CEdgeGradiant` | 0x4b5b8eb9 | nothing |
+| `CCosEdgeGradiant` | 0x4b8c7240 | `k·0.09f` |
+| `CWaveEdge` | 0x4b8c7325 | `rand % 2` |
+| `CSpectrumEdge` | 0x4b8c7411 | `rand % 10`, `rand % 10 · 2 + 2`, `rand % 11 + 4` |
+| `CCircleWaveform` | 0x4b8c75fd | `a = rand % 5`, `b = rand % 5`; `dbl1 = rand % 4`, `dbl2 = (a == 0 ? 2 : 1) + (b == 0)`, `dbl3 = k·0.6f + 0.05f` |
+| `CDotPlane` | 0x4b8c4f9a | see `CDotPlane` |
+| `CJDar` | 0x4b8c7a48 | `rand % 100 + 5`, `rand % 4`, `rand % 2`, `pow(2, rand % 4 + 2)`, `k·1.5f + 0.3f`, `rand % 2`, `rand % 95 + 5`; colour `rand % 256`; bouncer y = `rand % 200`, x = `rand % 200`, vy = `f32(k)`, vx = `f32(k)` |
+| `CGalaxy` | 0x4b8c7ea9 | see `CGalaxy` |
+| `CJiggyScribble` | 0x4b8c8164 | `rand % 100 + 4`, `rand % 200 + 40`, `rand % 1000 + 300`, `rand % 20 + 1`, `k·0.6f + 0.05f`, `rand % 10`, `rand % 10` |
 
 ### CCircleWaveform (ctor 0x4b8c88f9)
 
@@ -303,7 +412,7 @@ Fields: +0xb0 colour (byte), +0xb8 angle (double), +0xc0 a bouncer, +0xf8 ray co
 
 The ctor runs inside the engine's ctor, **before FinalConstruct's `srand`**, so it draws from a fresh thread's
 generator (state 1) in the harness, and the effects are constructed in the order of the engine list (`CJDar`
-is the only stock one that calls `rand`):
+and then `CGalaxy` are the only ones that call `rand`):
 
 1. colour = rand % 256;
 2. angle = `rand · 3.051851e-05f · π_f` (stored as a double);
@@ -351,6 +460,36 @@ A pivot far off-screen makes the first point land exactly on an integer, so whet
 lower depends on the 64-bit `fpatan`/`fcos` results. The port's x87 emulation rounds them to 64 bits for
 this reason.
 
+### CGalaxy (ctor 0x4b8c8a4d, vtable 0x4b5b7dc4)
+
+Used only by Randomization. Fields: +0xb0 rotation (double, 0) and +0xb8 a bouncer (as `CJDar`'s). The ctor
+places the bouncer at (0, 0) and draws vy, then vx = `f32(k · 5.6f)` from the unseeded generator (after
+`CJDar`'s seven numbers).
+
+Randomize (0x4b8c7ea9): `dbl1 = rand % 5 + 1`; `t = rand % 4`: 0 → `dbl2 = rand % 100 + 9`, 1..3 →
+`rand % 20 + 10`; `dbl3 = (k·0.4f + 0.05f) / dbl1` (0.10000000149011612 if dbl1 were 0); `dbl4 = rand % 56 +
+200`; `dbl5 = rand % 10`; `dbl6 = rand % 150`; `dbl7 = k · 6e-7f`; `dbl8 = k · 0.3f`; the bouncer at
+(`rand % 200`, `rand % 200`, y drawn first) if dbl6 < 3, else at (0, 0); then vy, vx = `f32(k · 5.6f)`. dbl2 is
+never read.
+
+Render (0x4b8c84a5), with `s(i) = f0[i] + f0[i+2] + f0[i+4] + f1[i+1] + f1[i+3] + f1[i+5]` and 1/1530 =
+0.00065359477124183:
+
+1. If dbl6 < 2, the bouncer is steered:
+   - `r² = fx² + fy²`; `ax = −fx·r²·dbl7 − vx·dbl8`, `ay = −fy·r²·dbl7 − vy·dbl8` (spring and damping);
+   - `len = sqrt(vy² + vx²)`; the unit normal `(vy/len, −vx/len)` (0 when len is 0) times `s(0)/1530` is added;
+   - the box becomes −w..w × −h..h; `vx = f32(f32(ux·s + ax) + vx)`, the same for vy (0x4b8c797f);
+   - step the bouncer with k = 0.6f.
+2. `rot += s(0)/1530 · dbl3`, minus 2π_f when above it.
+3. `n = ftol(dbl1)`, `step = π_f / n` (0.5 if n ≤ 0). For i < min(n, 50): `r = s(i)/1530 · (h + dbl6)`, an arm
+   (0x4b8c802d) at angle `i·step + rot` with `rw = wave1[i]/255 · r` and `wl = wave0[i]/255`.
+
+An arm: the centre is `(w/2 + bx, h/2 + by)`. `x1 = ftol(fcos a · r)` and `y1 = ftol(fsin a · r)` (unrounded
+sine and cosine), `q = 1 − wl`, `x2 = ftol(y1·q) + ftol(fcos a · rw)` (the unrounded cosine),
+`y2 = ftol(f64(fsin a) · rw) − ftol(x1·q)`. Two arcs (see the arc below), mode 0, `n = ftol(dbl4)` steps,
+colours 0xff to `ftol(dbl4)`, lines when dbl5 = 0: from the centre to centre + (x1, y1) around centre + (x2,
+y2), and the same mirrored through the centre.
+
 ## CDotPlane (0xc690 bytes, ctor 0x4b8c585d, vtable 0x4b5b8b84)
 
 This is Particle's grid (see `wmp-particle.md`) as an effect. The camera at +0xd4 is the same object (0x4b8c8c98
@@ -362,8 +501,9 @@ Parameters:
 - dbl2's bits 0, 1 and 2 turn on rotation about x, y and z.
 - dbl4 is overwritten on a size change.
 
-The flags are 2. Randomize (0x4b8c4f9a): `dbl1 = rand() % 28 + 20`, and dbl2 gets bit 2 if `rand % 4`, bit 1 if
-`rand % 4`, and bit 0 if not `rand % 4`.
+The flags are 2. Randomize (0x4b8c4f9a): the reset 0x4b8c4eb0 (rotation counters and angles to 0, the three
+rotations and the translation to identity, gravity 0.01, speed 0, dirty), the stored size to 0 (so the camera is
+set up again), `dbl1 = rand() % 28 + 20`, and dbl2 gets bits 2, 1 and 0 in turn, each when `rand() % 4 == 0`.
 
 Render (0x4b8c560b):
 
@@ -402,10 +542,22 @@ Every other stock preset (2–25, `bat-pN`: sa-mix, 360 frames each) is identica
 - 1500 synthetic frames of presets 3, 5, 7, 9, 13, 15, 18, 22 and 25 (`bat-long-pN`);
 - random spectra with seed 4242 for presets 6, 10, 20 and 21 (`bat-rand-pN`).
 
+Randomization (`--preset 0`; with `--switch F:P,..` the harness also calls `SetCurrentPreset(P)` before frame
+F). All identical:
+
+- `bat-p0`: sa-mix, 360 frames.
+- `bat-p0-syn` (3000 synthetic frames, seed 777), `bat-p0-mix` (sa-mix repeated, 3600 frames, seed 4321) and
+  `bat-p0-rnd` (random spectra, 3000 frames, seed 4242): together every movement but `CTrigStretchShift`, every
+  effect, and dozens of transitions.
+- `bat-p0-s1003`, `bat-p0-s1004`: synthetic, seeds 1003 and 1004; 1003 starts with `CTrigStretchShift`.
+- `bat-switch1`: Randomization ↔ presets 22, 13 and 1 (2400 frames). Preset 22 shares `CStretchShift` with the
+  movement Randomization had queued, and its palette lock carries over.
+- `bat-switch-s3000`, `bat-switch-s3038`: switches to presets 7 and 3 and back, with movement timers below 96
+  after reactivation (down to 60), so the next movement arrives unfinished.
+
 Not covered yet:
 
-- Randomization;
 - other resolutions;
 - the help and info text.
 
-`PlayerTransitions` depends on the machine's RAM, so a switch may or may not animate.
+`PlayerTransitions` depends on the machine's RAM; the harness (and the port) run with transitions on.
