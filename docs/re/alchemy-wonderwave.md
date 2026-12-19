@@ -124,4 +124,13 @@ Mutation checks all fail as they should: the mode 0/1/2 blends, the blur divisor
 line end point, the second waveform's angle step, rotation mode 0, the line-length flag, the ping-pong direction,
 the colour easing, the segment colour and the amplitude bug. Three mutants of the offset rounding in RenderWaveform
 (`to_f32` against double rounding, register against float rounding of the offsets) do **not** fail. They can't:
-with amplitude 0 the offsets are always 0. Effects with a real amplitude will test them.
+with amplitude 0 the offsets are always 0. SuperStar's real amplitude now tests them
+(`docs/re/alchemy-superstar.md`).
+
+> **Note:** a harness bug (fixed with SuperStar) shifted the option defaults: runs that didn't pass `--fps` and
+> `--seed` used fps 12345, so the synthetic audio hardly changed, and seed 0. Those without `--paint` also got the
+> test pattern every 30 frames. The diffs were valid (refdiff reads the settings back from `meta.txt`), but the
+> runs exercised little level- and beat-driven behaviour. The runs below were redone with the real defaults.
+
+Redone at 30 fps, 3000 frames each: `--effects 0,3` seeds 1 and 2, `--effects 3` seed 3, `--effects 0,3 --cpu nommx`
+seed 4 are identical, and the level-driven mutants (rotation mode 0, line-length flag, second angle) still fail.
