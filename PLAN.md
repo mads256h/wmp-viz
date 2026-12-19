@@ -161,3 +161,12 @@ Key design points:
    (higher resolution, smoothing, …) come later as opt-in options, and never change the default output.
 3. PDBs: downloaded from Microsoft's symbol server (mpvis yes, wmp not available).
 4. Wine is a dev dependency for the reference harness.
+
+## 7. Open questions for dynamic analysis (real WMP9)
+The user has a Windows XP VirtualBox VM. Use it only when static analysis and the Wine harness can't settle a
+question (ask the user first, and say what to set up).
+1. **Spectrum analyser latency**: does the player core call `IWMPSpectrumAnalyzer::SetLatency` (wmp.dll
+   0x4b7e1b4e), and with what value? The DMO's default is 0 and the visualization host never sets it. It shifts
+   which frame a render sees by up to 1 s. Breakpoint on 0x4b7e1b4e while playing with a visualization open;
+   also note what the clock at DMO +0x1138 reports (`GetTime`/`GetState`). See `docs/re/wmp-spectrum.md`.
+2. Whether `CToleranceVis::DoCreateDevice` keeps the FPU at 53 bits under Direct3D 8 (`harness/README.md`).
