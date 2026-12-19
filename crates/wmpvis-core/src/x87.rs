@@ -171,6 +171,12 @@ impl Ext {
         s + (e + self.lo)
     }
 
+    /// `fadd` of two register values, rounded to `f64`.
+    #[inline]
+    pub fn fadd_ext(self, o: Ext) -> f64 {
+        self.add(o).to_f64()
+    }
+
     /// `fsub` of two register values, rounded to `f64`: `self - o`.
     #[inline]
     pub fn fsub(self, o: Ext) -> f64 {

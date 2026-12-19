@@ -3,9 +3,10 @@
 //! locked palette. Preset 0, Randomization, is built in; the stock presets follow
 //! it in [`presets::PRESETS`].
 //!
-//! Ported so far: the engine (surfaces, palette, blur, movement maps) and every
-//! component the 25 stock presets use. Randomization and movement transitions are
-//! not. See `docs/re/wmp-battery.md`.
+//! Ported: the engine (surfaces, palette, blur, movement maps and transitions),
+//! every movement and effect, the 25 stock presets and Randomization. Not ported:
+//! the keyboard commands and their help and information text. See
+//! `docs/re/wmp-battery.md`.
 
 mod dotplane;
 mod effects;
@@ -16,12 +17,14 @@ pub mod presets;
 pub use presets::PRESETS;
 
 use dotplane::DotPlane;
-use effects::{CircleWaveform, CosEdgeGradient, EdgeGradient, EdgeTrace, JDar, JiggyScribble, SpectrumEdge, WaveEdge};
+use effects::{
+    CircleWaveform, CosEdgeGradient, EdgeGradient, EdgeTrace, Galaxy, JDar, JiggyScribble, SpectrumEdge, WaveEdge,
+};
 use engine::{Engine, Fade};
-use movement::{Kind, MapCache, MapKey, Movement};
+use movement::{Kind, MapCache, MapKey, Movement, Movements};
 
 use crate::surface::Surface;
-use crate::{MsvcRand, PlayState, TimedLevel, Visualization};
+use crate::{MsvcRand, PlayState, Rand, TimedLevel, Visualization};
 
 /// The resolution table at 0x4b9c8b60, indexed by `obj+0xd24` (default 1).
 pub const RESOLUTIONS: [(i32, i32); 3] = [(256, 192), (384, 288), (512, 384)];
@@ -67,10 +70,32 @@ enum Effect {
     CircleWaveform,
     DotPlane,
     JDar,
+    Galaxy,
     JiggyScribble,
 }
 
+/// E+0x3a: movement transitions. WMP turns them on with 500 MB of memory or more
+/// (`PlayerTransitions`), so always here.
+const TRANSITIONS: bool = true;
+
+/// The `1/32767` (f32 3.051851e-05) the randomizers scale `rand()` by.
+const RK: f64 = 3.0518509447574615e-05;
+
 impl Effect {
+    /// The engine's effect list (E+0x18) in creation order.
+    const ENGINE: [Effect; 10] = [
+        Effect::EdgeTrace,
+        Effect::EdgeGradient,
+        Effect::CosEdgeGradient,
+        Effect::WaveEdge,
+        Effect::SpectrumEdge,
+        Effect::CircleWaveform,
+        Effect::DotPlane,
+        Effect::JDar,
+        Effect::Galaxy,
+        Effect::JiggyScribble,
+    ];
+
     fn from_class(class: &str) -> Option<Self> {
         match class {
             "CEdgeTrace" => Some(Effect::EdgeTrace),
@@ -81,6 +106,7 @@ impl Effect {
             "CCircleWaveform" => Some(Effect::CircleWaveform),
             "CDotPlane" => Some(Effect::DotPlane),
             "CJDar" => Some(Effect::JDar),
+            "CGalaxy" => Some(Effect::Galaxy),
             "CJiggyScribble" => Some(Effect::JiggyScribble),
             _ => None,
         }
@@ -97,6 +123,7 @@ impl Effect {
             Effect::CircleWaveform => CircleWaveform::FLAGS,
             Effect::DotPlane => DotPlane::FLAGS,
             Effect::JDar => JDar::FLAGS,
+            Effect::Galaxy => Galaxy::FLAGS,
             Effect::JiggyScribble => JiggyScribble::FLAGS,
         }
     }
@@ -112,12 +139,13 @@ struct Effects {
     circle: CircleWaveform,
     dots: DotPlane,
     jdar: JDar,
+    galaxy: Galaxy,
     jiggy: JiggyScribble,
 }
 
 impl Effects {
-    /// The engine ctor (0x4b8c194e) creates them in this order; `CJDar`'s ctor
-    /// draws from `rand()`, which FinalConstruct has not seeded yet.
+    /// The engine ctor (0x4b8c194e) creates them in this order; `CJDar`'s and
+    /// `CGalaxy`'s ctors draw from `rand()`, which FinalConstruct has not seeded yet.
     fn new(ctor_rng: &mut MsvcRand) -> Self {
         Self {
             edge_trace: EdgeTrace::new(),
@@ -128,6 +156,7 @@ impl Effects {
             circle: CircleWaveform::new(),
             dots: DotPlane::new(),
             jdar: JDar::new(ctor_rng),
+            galaxy: Galaxy::new(ctor_rng),
             jiggy: JiggyScribble::new(),
         }
     }
@@ -142,6 +171,7 @@ impl Effects {
             Effect::CircleWaveform => &mut self.circle.params,
             Effect::DotPlane => &mut self.dots.params,
             Effect::JDar => &mut self.jdar.params,
+            Effect::Galaxy => &mut self.galaxy.params,
             Effect::JiggyScribble => &mut self.jiggy.params,
         }
     }
@@ -156,9 +186,67 @@ impl Effects {
             Effect::CircleWaveform => self.circle.render(levels, e),
             Effect::DotPlane => self.dots.render(levels, e),
             Effect::JDar => self.jdar.render(levels, e, rng),
+            Effect::Galaxy => self.galaxy.render(levels, e),
             Effect::JiggyScribble => self.jiggy.render(levels, e),
         }
     }
+
+    /// Vtable +0 (0x4b8bf321): randomize (+0xc), then the effects' empty +8.
+    fn randomize(&mut self, fx: Effect, rng: &mut MsvcRand) {
+        let rk = |rng: &mut MsvcRand| rng.rand() as f64 * RK;
+        let f = |v: f32| v as f64;
+        match fx {
+            // 0x4b8c6ecd.
+            Effect::EdgeTrace => self.edge_trace.params[0] = (rng.rand() % 30 + 35) as f64,
+            // 0x4b5b8eb9: nothing.
+            Effect::EdgeGradient => {}
+            // 0x4b8c7240.
+            Effect::CosEdgeGradient => self.cos_edge.params[0] = rk(rng) * f(0.09),
+            // 0x4b8c7325.
+            Effect::WaveEdge => self.wave_edge.params[0] = (rng.rand() % 2) as f64,
+            // 0x4b8c7411.
+            Effect::SpectrumEdge => {
+                let p = &mut self.spectrum_edge.params;
+                p[0] = (rng.rand() % 10) as f64;
+                p[1] = (rng.rand() % 10 * 2 + 2) as f64;
+                p[2] = (rng.rand() % 11 + 4) as f64;
+            }
+            // 0x4b8c75fd: 1 circle, 2 with probability 1/5, plus 1 with 1/5.
+            Effect::CircleWaveform => {
+                let a = rng.rand() % 5;
+                let b = rng.rand() % 5;
+                let p = &mut self.circle.params;
+                p[0] = (rng.rand() % 4) as f64;
+                p[1] = ((if a == 0 { 2 } else { 1 }) + (b == 0) as i32) as f64;
+                p[2] = rk(rng) * f(0.6) + f(0.05);
+            }
+            Effect::DotPlane => self.dots.randomize(rng),
+            Effect::JDar => self.jdar.randomize(rng),
+            Effect::Galaxy => self.galaxy.randomize(rng),
+            // 0x4b8c8164.
+            Effect::JiggyScribble => {
+                let p = &mut self.jiggy.params;
+                p[0] = (rng.rand() % 100 + 4) as f64;
+                p[1] = (rng.rand() % 200 + 40) as f64;
+                p[2] = (rng.rand() % 1000 + 300) as f64;
+                p[3] = (rng.rand() % 20 + 1) as f64;
+                p[4] = rk(rng) * f(0.6) + f(0.05);
+                p[5] = (rng.rand() % 10) as f64;
+                p[6] = (rng.rand() % 10) as f64;
+            }
+        }
+    }
+}
+
+/// Randomization's own state (the built-in preset object, vtable 0x4b605460).
+#[derive(Default)]
+struct Randomizer {
+    /// +0x650: frames until a new movement.
+    move_timer: i32,
+    /// +0x64c: frames until new effects.
+    fx_timer: i32,
+    /// +0x644: the height the size message gave (0 after activation).
+    height: i32,
 }
 
 pub struct Battery {
@@ -171,13 +259,16 @@ pub struct Battery {
     /// The engine's shared component instances: effects and movements keep their
     /// state across presets.
     fx: Effects,
-    movements: Vec<Movement>,
+    movements: Movements,
     /// Movement base maps built so far, and the one being built ahead in
     /// [`Visualization::idle`].
     maps: MapCache,
     warming: Option<(MapKey, Movement)>,
     /// Preset+0x618: index into `movements`.
     current: Option<usize>,
+    /// Preset+0x61c: Randomization's next movement, built a few rows a frame.
+    next: Option<usize>,
+    rz: Randomizer,
     pre: Vec<Effect>,
     post: Vec<Effect>,
     /// +0xf30: frames of fading out left after playback stops.
@@ -217,10 +308,12 @@ impl Battery {
             e: Engine::new(w, h),
             fade,
             fx: Effects::new(&mut ctor_rng),
-            movements: Vec::new(),
+            movements: Movements::new(),
             maps: MapCache::default(),
             warming: None,
             current: None,
+            next: None,
+            rz: Randomizer::default(),
             pre: Vec::new(),
             post: Vec::new(),
             stop_frames: 0,
@@ -231,8 +324,8 @@ impl Battery {
 
     /// Whether every component of preset `index` is ported.
     pub fn supported(index: usize) -> bool {
-        index >= 1
-            && PRESETS.get(index - 1).is_some_and(|p| {
+        index == 0
+            || PRESETS.get(index - 1).is_some_and(|p| {
                 Kind::from_class(p.current.class).is_some()
                     && p.pre.iter().chain(p.post).all(|s| Effect::from_class(s.class).is_some())
             })
@@ -271,10 +364,119 @@ impl Battery {
             return false;
         }
         if index != self.preset {
+            // The old preset's deactivate (0x4b8c31ca) lets go of Randomization's
+            // movements (its timers are on; the stock presets' are not).
+            if self.preset == 0 {
+                self.current = None;
+                self.next = None;
+            }
             self.preset = index;
-            self.activate(&PRESETS[index - 1]);
+            if index == 0 {
+                self.activate_randomizer();
+            } else {
+                self.activate(&PRESETS[index - 1]);
+            }
         }
         true
+    }
+
+    /// Randomization's activate (0x4b8c2eb4): the timers and size to 0 (so the
+    /// next frame picks everything anew), and a fresh fade. The palette lock stays
+    /// as the last preset left it.
+    fn activate_randomizer(&mut self) {
+        // Its own movements were let go when it was last deactivated.
+        self.current = None;
+        self.next = None;
+        self.rz = Randomizer::default();
+        self.fade = Fade::new();
+        self.fade.set_table(0, 255, 1);
+        self.fade.build_ring(true);
+        self.pre.clear();
+        self.post.clear();
+    }
+
+    /// Randomization's render (0x4b8c36c1) up to its text: count the timers down,
+    /// pick a new movement and new effects when they run out, build three more rows
+    /// of the next movement, then the frame.
+    fn randomizer_frame(&mut self, levels: &TimedLevel) {
+        self.rz.move_timer -= 1;
+        self.rz.fx_timer -= 1;
+        if self.rz.move_timer < 1 {
+            // 0x4b8c2f36.
+            let min = (self.rz.height / 3).max(60);
+            self.rz.move_timer = self.rng.rand() % 390 + min;
+            self.new_movement();
+        }
+        if self.rz.fx_timer < 1 {
+            // 0x4b8c2f75.
+            self.rz.fx_timer = self.rng.rand() % 310 + 90;
+            self.new_effects();
+        }
+        if let Some(n) = self.next {
+            self.movements.build_rows(n, &mut self.rng, false);
+        }
+        self.frame_step(levels);
+    }
+
+    /// 0x4b8c3d69: the current movement is freed, the next becomes current, and a
+    /// random other one (the same object as before is allowed) becomes the next,
+    /// sized with transition maps and randomized. With no current movement (the
+    /// first time) it goes round again.
+    fn new_movement(&mut self) {
+        if let Some(c) = self.current.take() {
+            self.movements.resize(c, 0, 0, false);
+        }
+        self.current = self.next.take();
+        let n = self.movements.list.len() as i32;
+        let next = loop {
+            let i = (self.rng.rand() % n) as usize;
+            if Some(i) != self.current || n <= 1 {
+                break i;
+            }
+        };
+        self.next = Some(next);
+        self.movements.resize(next, self.e.w, self.e.h, TRANSITIONS);
+        let m = &mut self.movements.list[next];
+        m.randomize(&mut self.rng);
+        m.params_changed();
+        match self.current {
+            None => self.new_movement(),
+            Some(c) => self.movements.set_prev(next, Some(c)),
+        }
+    }
+
+    /// 0x4b8c3e71: 0 or 1 pre effects of flags 1, then 1 or (one time in four) 2
+    /// effects of flags 2, each pre or post by a coin. Each is randomized as picked;
+    /// a pick of the wrong kind still costs its `rand()`, and one effect can be
+    /// picked twice.
+    fn new_effects(&mut self) {
+        self.pre.clear();
+        self.post.clear();
+        let n = Effect::ENGINE.len() as i32;
+        let mut k = self.rng.rand() % 2;
+        while k > 0 {
+            let fx = Effect::ENGINE[(self.rng.rand() % n) as usize];
+            if fx.flags() & 1 != 0 {
+                self.fx.randomize(fx, &mut self.rng);
+                self.pre.push(fx);
+                k -= 1;
+            }
+        }
+        let mut k = (self.rng.rand() % 4 + 1) / 4 + 1;
+        while k > 0 {
+            let fx = Effect::ENGINE[(self.rng.rand() % n) as usize];
+            if fx.flags() & 2 != 0 {
+                self.fx.randomize(fx, &mut self.rng);
+                // Then `rand() % 6 != 0` decides instead when the current movement's
+                // +0xac has bit 0, which nothing sets.
+                if self.rng.rand() % 2 == 0 {
+                    self.post.push(fx);
+                } else {
+                    self.pre.push(fx);
+                }
+                k -= 1;
+            }
+        }
     }
 
     /// The registry preset's activate (0x4b8c30eb): reset its fade, then load it
@@ -295,16 +497,10 @@ impl Battery {
             }
         }
         let kind = Kind::from_class(p.current.class).expect("supported");
-        let i = match self.movements.iter().position(|m| m.kind == kind) {
-            Some(i) => i,
-            None => {
-                self.movements.push(Movement::new(kind));
-                self.movements.len() - 1
-            }
-        };
-        self.movements[i].params = p.current.params;
-        self.movements[i].params_changed();
+        let i = self.movements.find(kind);
+        self.movements.list[i].load(p.current.params);
         self.current = Some(i);
+        self.next = None;
         self.e.locked = p.palette_locked;
         if p.palette_locked {
             if let Some(pal) = p.palette {
@@ -317,7 +513,7 @@ impl Battery {
     }
 
     fn draw_effects(&mut self, post: bool, levels: &TimedLevel) {
-        let flags = self.current.map_or(0, |i| self.movements[i].flags);
+        let flags = self.current.map_or(0, |i| self.movements.list[i].flags);
         let list = if post { &self.post } else { &self.pre };
         for &fx in list {
             // Pre effects sharing a bit with the movement are skipped.
@@ -331,7 +527,7 @@ impl Battery {
     fn frame_step(&mut self, levels: &TimedLevel) {
         self.draw_effects(false, levels);
         if let Some(i) = self.current {
-            self.movements[i].apply(&mut self.e, &mut self.rng, &mut self.maps);
+            self.movements.apply(i, &mut self.e, &mut self.rng, &mut self.maps);
         }
         self.draw_effects(true, levels);
         self.e.blur(&self.fade.ring);
@@ -367,6 +563,7 @@ impl Visualization for Battery {
             // first frame loses its lock. (The stock presets' handler, 0x4b8c310d,
             // keeps the lock as it found it.)
             self.e.locked = false;
+            self.rz.height = self.e.h;
         }
         // Render takes both surfaces' DCs (0x4b8c2a4c) before the palette step, and
         // the DC keeps the colour table it was created with: a palette change shows
@@ -376,7 +573,9 @@ impl Visualization for Battery {
             PlayState::Playing => {
                 self.stop_frames = 300;
                 self.e.palette_step(&mut self.rng);
-                if self.preset != 0 {
+                if self.preset == 0 {
+                    self.randomizer_frame(levels);
+                } else {
                     self.frame_step(levels);
                 }
                 self.present(&pal, false);

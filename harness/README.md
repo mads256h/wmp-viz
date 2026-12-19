@@ -126,6 +126,11 @@ These options help with them (`--set` only where the object layout is known; the
 - `--channels N` is what `MediaInfo` reports (default 2; `--channels 1` exercises mono paths).
 - `--states F:S[,F:S..]` passes play state S (0 stopped, 1 paused, 2 playing) from frame F on, to test the
   paused and stopped paths; refdiff reads it from `meta.txt`.
+- `--switch F:P[,F:P..]` calls `SetCurrentPreset(P)` before rendering frame F (Battery's switches between
+  Randomization and the stock presets); refdiff replays it from `meta.txt`.
+- Battery's stock presets come from the registry: run `harness/import-battery-presets.sh` once in the prefix you
+  capture with (`nix develop` sets `WINEPREFIX` to the repo's `.wine`; a plain shell uses `~/.wine`). Without
+  them `meta.txt` shows `preset_count=1` and `SetCurrentPreset` fails for every stock preset.
 - `--repeat-every N` repeats the previous frame's time stamp every Nth frame, which the wmp.dll effects treat as
   "nothing new" (Bars skips drawing, Spikes redraws from stored levels).
 - `--peek OFF:LEN[,..]` appends those bytes of the effect object (offsets from the `IWMPEffects` pointer) to
