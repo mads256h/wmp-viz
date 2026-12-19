@@ -247,3 +247,50 @@ impl Fade {
         }
     }
 }
+
+impl Engine {
+    /// 0x4b8c2a8a: a Bresenham line in `c` on the picture, unclipped.
+    pub fn line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, c: u8) {
+        let w = self.w as isize;
+        let mut p = w * y0 as isize + x0 as isize;
+        let (mut dy, mut ystep) = (y1 - y0, w);
+        if dy < 0 {
+            dy = -dy;
+            ystep = -w;
+        }
+        let (mut dx, mut xstep) = (x1 - x0, 1isize);
+        if dx < 0 {
+            dx = -dx;
+            xstep = -1;
+        }
+        let mut err = 0;
+        if dx > dy {
+            for _ in 0..=dx {
+                self.a[p as usize] = c;
+                err += dy;
+                p += xstep;
+                if err > dx {
+                    err -= dx;
+                    p += ystep;
+                }
+            }
+        } else {
+            for _ in 0..=dy {
+                self.a[p as usize] = c;
+                err += dx;
+                p += ystep;
+                if err > dy {
+                    err -= dy;
+                    p += xstep;
+                }
+            }
+        }
+    }
+
+    /// 0x4b8c2bc1: the line with both ends clamped into the surface.
+    pub fn cline(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, c: u8) {
+        let cx = |x: i32| x.clamp(0, self.w - 1);
+        let cy = |y: i32| y.clamp(0, self.h - 1);
+        self.line(cx(x0), cy(y0), cx(x1), cy(y1), c);
+    }
+}

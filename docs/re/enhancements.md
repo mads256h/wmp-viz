@@ -146,3 +146,9 @@ See `docs/re/wmp-battery.md`.
 | **Movement transitions depend on RAM** (`PlayerTransitions` defaults to on only with ≥ 500 MB and enough free memory) | the same preset switch animates on one machine and cuts on another | make it a setting |
 | **Parameters are parsed by OLEAUT** (`VariantChangeTypeEx`, locale 0x409) | possibly an ulp away from a correctly rounded parse; no difference seen | parse exactly |
 | **Fixed 384×288**, stretched with COLORONCOLOR | blocky picture | expose the resolution; filtered scaling |
+| **`CSwirlShift` calls `rand()` for every pixel** of its map (a ±2 jitter) | ~110 000 calls into the shared generator whenever the map is built | own generator, or no jitter |
+| **`CCircleWaveform`'s channels use different cosines** (channel 0 the unrounded one, channel 1 the stored double) and its radius follows spectrum bin 0 (DC) only | the two halves are not exact mirrors (±1 px); the circle hardly reacts to music | one precision; a band average |
+| **`CEdgeGradiant` turns round only after leaving 0..=255** | the border flashes 255→0 (value 256) and 0→255 (value −1) at the turns | turn at the ends |
+| **`CCosEdgeGradiant` resets its phase to 0 above 2π** instead of wrapping | a small jump in the colour each cycle | subtract 2π |
+| **`CSpectrumEdge` pairs `freq0[i]` with `freq1[i + 1]`** for every other `i`, and with `dbl3` ≥ 15 its sum reads the history index as a 16th entry | an odd mix of bins; a junk term in the average | average both channels' bins properly |
+| **`CStarburstShift` stores 1 into `dbl3`** when it is 0 in sector mode | the parameter changes under the user | use a local |
