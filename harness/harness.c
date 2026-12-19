@@ -58,6 +58,8 @@ static struct {
     const char *crt;          /* native msvcrt.dll to bind the DLL to */
     const char *cpu;          /* Alchemy CPU path: sse|mmx|nommx|host */
     const char *effects;      /* Alchemy: comma-separated registry indices to keep */
+    const char *setters;      /* OFF=VAL[,..]: wmp.dll property setters to call after the preset */
+    const char *peek;         /* OFF:LEN[,OFF:LEN..]: interface-relative bytes dumped after each frame */
     unsigned fpucw;           /* x87 control word to render with */
     int frames, width, height, preset, bmp_every, trace_rand, alchemy_check, paint;
     double fps;
@@ -356,6 +358,10 @@ static void usage(void) {
         "  --fpucw CW        x87 control word (default 0x027F, the Windows default)\n"
         "  --cpu PATH        Alchemy only: sse|mmx|nommx|host. Overrides the CPUID results Alchemy\n"
         "                    caches, selecting its SSE, MMX or plain C code paths (default sse)\n"
+        "  --set OFF=VAL,..  wmp.dll only: call the property interface's (object + 0) method at\n"
+        "                    vtable offset OFF with the 32-bit VAL (float bits for float setters)\n"
+        "  --peek OFF:LEN,.. append these byte ranges of the effect object (offsets from the\n"
+        "                    IWMPEffects pointer) to peek.raw after every frame\n"
         "  --effects LIST    Alchemy only: keep only these effects (registry indices, e.g. 0 or 0,3)\n"
         "                    by giving the others an unused type, so no render step selects them\n"
         "  --paint N         Alchemy only: before frames 1, 1+N, 1+2N, ... fill the front, back and\n"
@@ -380,6 +386,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--crt")) opt.crt = v;
         else if (!strcmp(a, "--cpu")) opt.cpu = v;
         else if (!strcmp(a, "--effects")) opt.effects = v;
+        else if (!strcmp(a, "--peek")) opt.peek = v;
+        else if (!strcmp(a, "--set")) opt.setters = v;
         else if (!strcmp(a, "--paint")) opt.paint = atoi(v);
         else if (!strcmp(a, "--fpucw")) opt.fpucw = (unsigned)strtoul(v, NULL, 0);
         else if (!strcmp(a, "--frames")) opt.frames = atoi(v);
@@ -528,6 +536,16 @@ int main(int argc, char **argv) {
         hr = fx->lpVtbl->SetCurrentPreset(fx, opt.preset);
         fprintf(meta, "SetCurrentPreset=0x%08lx\n", hr);
     }
+    for (const char *p = opt.setters; p && *p; ) {
+        char *end;
+        unsigned long off = strtoul(p, &end, 0), val = *end == '=' ? strtoul(end + 1, &end, 0) : 0;
+        if (!kv->creator || off < 0x1c || off % 4) { fprintf(stderr, "bad --set %s\n", opt.setters); return 2; }
+        void **obj = (void **)((BYTE *)fx - 0x10);
+        HRESULT (WINAPI *set)(void *, unsigned long) = ((void ***)obj)[0][off / 4];
+        hr = set(obj, val);
+        fprintf(meta, "set[0x%lx]=0x%lx -> 0x%08lx\n", off, val, hr);
+        p = *end == ',' ? end + 1 : end;
+    }
     fclose(meta);
 
     /* Render target: top-down 32-bit DIB section. */
@@ -549,6 +567,7 @@ int main(int argc, char **argv) {
     FILE *flevels = open_out("levels.raw", "wb");
     FILE *ftrace = open_out("trace.txt", "w");
     FILE *fzoom = is_alchemy ? open_out("zoom.raw", "wb") : NULL;
+    FILE *fpeek = opt.peek ? open_out("peek.raw", "wb") : NULL;
     fprintf(ftrace, "# frame vt_ms hresult rand_calls%s\n", opt.alchemy_check ? " surface_diff" : "");
 
     static TimedLevel tl;
@@ -575,6 +594,13 @@ int main(int argc, char **argv) {
 
         fwrite(bits, frame_bytes, 1, fframes);
         if (fzoom) fwrite((BYTE *)fx + 0x5c + 0x48, 16, 1, fzoom);
+        for (const char *p = opt.peek; fpeek && *p; ) {
+            char *end;
+            unsigned long off = strtoul(p, &end, 0), len = *end == ':' ? strtoul(end + 1, &end, 0) : 0;
+            if (!len) { fprintf(stderr, "bad --peek %s\n", opt.peek); return 2; }
+            fwrite((BYTE *)fx + off, len, 1, fpeek);
+            p = *end == ',' ? end + 1 : end;
+        }
         fprintf(ftrace, "%d %lu 0x%08lx %lu", f, g_vt_ms, hr, g_rand_calls - r0);
         if (opt.alchemy_check) fprintf(ftrace, " %d", alchemy_surface_diff(fx, bits));
         fputc('\n', ftrace);
@@ -583,6 +609,7 @@ int main(int argc, char **argv) {
 
     fclose(fframes); fclose(flevels); fclose(ftrace);
     if (fzoom) fclose(fzoom);
+    if (fpeek) fclose(fpeek);
     if (lin) fclose(lin);
     if (g_randlog) fclose(g_randlog);
     fx->lpVtbl->Release(fx);

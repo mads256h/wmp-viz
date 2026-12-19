@@ -17,6 +17,7 @@ pub mod debug;
 pub mod rng;
 pub mod sa;
 pub mod surface;
+pub mod wmp;
 pub mod x87;
 
 pub use audio::{PlayState, TimedLevel};

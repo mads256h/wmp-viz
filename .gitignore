@@ -9,7 +9,7 @@ result-*
 **/.nixos-test-history
 
 # Raw files from Windows XP SP3
-wmp/
+/wmp/
 
 # Microsoft PDBs (download with the symbol server, do not commit)
 symbols/

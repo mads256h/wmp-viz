@@ -51,3 +51,19 @@ every visualization sees, so a fixed analyser is one switch shared by all of the
 | Coarse dB: 255/80 units per dB, an 11-bit mantissa table, 80 dB range, power normalised so that full scale sits near the top | fine detail and quiet signals clip to 0 | — (part of the look; maybe a "high dynamic range" option) |
 
 Fill this in for the other effects and visualizations as they are reverse engineered.
+
+## Bars and Waves (wmp.dll, `wmpvis_core::wmp::Bars`)
+
+See `docs/re/wmp-bars.md`.
+
+| quirk / bug / dormant feature | effect | fix or enhancement idea |
+|---|---|---|
+| **Modes 0 (20 bars) and 4 (dots)**, and **fade types 2 and 3** (same as 1) | dormant: reachable only through the property interface; no preset uses them, and `DisplayPropertyPage` is `E_NOTIMPL` | offer them as extra presets |
+| **Bar-mode argument ignored**: Render passes 1.3 (20 bars), 1.09 (50) or 0 (1024) to the bar routine, which never reads it | all bar modes have the same height curve; the factor looks like a planned log-scale tilt | apply it, e.g. as a per-band gain |
+| **Bin 0 counted as 20 Hz**: the bands integrate bins 0…1023 as covering 20…22050 Hz (bin `k` = 20 + k·22030/1024 Hz) | every bar sits about one bin too low; with spectrum B starting at bin 3 the leftmost bars show ~65 Hz content as 20 Hz; the mapping also assumes 44.1 kHz | integrate from the bin that holds each band's start frequency, using the real bin spacing |
+| **Random jitter**: every bar that isn't zero gets `rand()·20/0x7fff − 10` pixels (stereo: per channel) | bars twitch by up to ±10 px even on a steady tone; shares the process `rand()` | an option to switch the jitter off |
+| **Presets are cumulative**: each preset sets only some properties (e.g. only "Bars" sets peak hold = 4 and bar width = 5, which "Ocean Mist" and "Fire Storm" don't reset) | a preset looks different depending on which presets came before it | let each preset set every property |
+| **Band edges rebuilt every frame** when fewer bars fit than requested (compares the requested count, stores the fitted one) | wasted work only | compare like with like |
+| **Scope and dots read only the left channel**; dots start at column 1 and stop at column 1023 | the right channel is ignored; wide windows get a partial dot plot | draw both channels; scale to the width |
+| **First frame skipped when its time stamp is 0** (the "last time" starts at 0) | one frame late at the start of the stream | start "last time" at an impossible value |
+| **Dirty-rectangle presentation** into a window DC repaints outside the drawn area only every 250 ms | old content can linger up to 250 ms outside the drawn area when drawing into a window (not in the port, which models a memory DC) | — |
