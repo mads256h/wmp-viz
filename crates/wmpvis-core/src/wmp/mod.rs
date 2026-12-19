@@ -3,6 +3,7 @@
 
 pub mod ambience;
 pub mod bars;
+pub mod battery;
 pub mod dib;
 pub mod particle;
 pub mod plenoptic;
