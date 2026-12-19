@@ -1,8 +1,9 @@
 //! The 2D effects (vtable +0x10: render(levels, engine)).
 
-use super::engine::Engine;
+use super::engine::{Engine, PI_F, TAU_F};
 use crate::TimedLevel;
-use crate::x87::{fcos, fsin, ftol};
+use crate::x87::{fcos, fpatan, fsin, ftol};
+use crate::{MsvcRand, Rand};
 
 /// `CEdgeTrace` (ctor 0x4b8c8b5f, vtable 0x4b5b7d1c): dashes (0xf5 0xff 0xff 0xf5,
 /// two pixels deep) every `dbl1` pixels around the border, clockwise from the top
@@ -323,5 +324,213 @@ impl SpectrumEdge {
             c = ftol(c as f64 * f32::from_bits(0x3f666666) as f64) as u8; // 0.9
         }
         border(e, c);
+    }
+}
+
+/// `CJiggyScribble` (ctor 0x4b8c8af9, vtable 0x4b5b7ddc): an epicycle,
+/// `dbl1·e^(i·dbl4·t) + amp·e^(i·t)`, rotated, in `dbl3` points round the centre, where
+/// `amp = (dbl2 − dbl1)·(6 low bins)/1530`. Dots in 0xff, or clamped lines when
+/// `dbl7 == 9`. `dbl5` turns it each frame.
+pub(super) struct JiggyScribble {
+    pub params: [f64; 8],
+    /// +0xb8.
+    rot: f64,
+}
+
+impl JiggyScribble {
+    pub const FLAGS: u32 = 2;
+
+    pub fn new() -> Self {
+        Self { params: [0.0; 8], rot: 0.0 }
+    }
+
+    /// 0x4b8c8211.
+    pub fn render(&mut self, levels: &TimedLevel, e: &mut Engine) {
+        let p = self.params;
+        let lines = p[6] == 9.0;
+        let step = if p[2] != 0.0 { TAU_F / p[2] } else { 0.0 };
+        let f = &levels.frequency;
+        let s = [f[1][3], f[1][5], f[1][1], f[0][4], f[0][2], f[0][0]].iter().map(|&b| b as i32).sum::<i32>();
+        let amp = s as f64 * 0.00065359477124183 * (p[1] - p[0]);
+        let v = p[4] + self.rot;
+        self.rot = if v > TAU_F { v - TAU_F } else { v };
+        let (cx, cy) = ((e.w >> 1) as f64, (e.h >> 1) as f64);
+        let rot = self.rot;
+        let point = |t: f64| {
+            let u = t * p[3];
+            let a = fcos(u).fmul(p[0]) + fcos(t).fmul(amp);
+            let b = fsin(u).fmul(p[0]) + fsin(t).fmul(amp);
+            let r = (b * b + a * a).sqrt();
+            // fpatan(st1 = a, st0 = b): the angle of (b, a), x and y swapped.
+            let th = fpatan(a, b).fadd(rot);
+            (fcos(th).fmul(r) + cx, fsin(th).fmul(r) + cy)
+        };
+        let mut prev = if lines { point(0.0) } else { (0.0, 0.0) };
+        let mut t = 0.0f64;
+        let mut i = 0;
+        while i < ftol(p[2]) {
+            let (x, y) = point(t);
+            if lines {
+                e.cline(ftol(prev.0), ftol(prev.1), ftol(x), ftol(y), 0xff);
+                prev = (x, y);
+            } else if x >= 0.0 && y >= 0.0 && (e.w as f64) > x && (e.h as f64) > y {
+                e.a[(ftol(y) * e.w + ftol(x)) as usize] = 0xff;
+            }
+            t += step;
+            i += 1;
+        }
+    }
+}
+
+/// The bouncing point (+0xc0 in `CJDar` and `CGalaxy`; 0x4b8c792d, 0x4b8c795a,
+/// 0x4b8c799f). It bounces inside a fixed 512×352 box whatever the surface size.
+#[derive(Clone, Debug)]
+pub(super) struct Bouncer {
+    x: i32,
+    y: i32,
+    min: (i32, i32),
+    max: (i32, i32),
+    size: (i32, i32),
+    vx: f32,
+    vy: f32,
+    fx: f32,
+    fy: f32,
+}
+
+impl Bouncer {
+    fn new() -> Self {
+        Self { x: 0, y: 0, min: (0, 0), max: (0x200, 0x160), size: (40, 40), vx: 0.0, vy: 0.0, fx: 0.0, fy: 0.0 }
+    }
+
+    fn place(&mut self, x: i32, y: i32) {
+        self.x = x;
+        self.fx = x as f32;
+        self.y = y;
+        self.fy = y as f32;
+    }
+
+    /// 0x4b8c799f.
+    fn step(&mut self, k: f32) {
+        let ax = k as f64 * self.vx as f64 + self.fx as f64;
+        self.fx = ax as f32;
+        self.fy = (k as f64 * self.vy as f64 + self.fy as f64) as f32;
+        // x from the unrounded sum, y from the stored float.
+        self.x = ftol(ax);
+        self.y = ftol(self.fy as f64);
+        if (self.x + self.size.0 >= self.max.0 && 0.0 < self.vx) || (self.x <= self.min.0 && self.vx < 0.0) {
+            self.vx = -self.vx;
+        }
+        if (self.y <= self.min.1 && self.vy < 0.0) || (self.y + self.size.1 >= self.max.1 && 0.0 < self.vy) {
+            self.vy = -self.vy;
+        }
+    }
+}
+
+/// `CJDar` (ctor 0x4b8c8969, vtable 0x4b5b7dac): `ftol(dbl4)` rays from the centre,
+/// each as long as its share of the spectrum, joined in turn by arcs around the
+/// bouncing point (mirrored through the centre too when `dbl3 == 0`). `dbl2` picks
+/// which way each arc turns (0 alternate, 1 toggle across frames, else random),
+/// `dbl5` how far, `dbl6 == 0` lines instead of dots. The colour drifts with the bass.
+pub(super) struct JDar {
+    pub params: [f64; 8],
+    /// +0xb0.
+    color: u8,
+    /// +0xb8.
+    angle: f64,
+    /// +0xc0.
+    pivot: Bouncer,
+    /// +0xfc.
+    toggle: i32,
+}
+
+impl JDar {
+    pub const FLAGS: u32 = 2;
+
+    /// The ctor draws 7 numbers from `rand()` (before `srand`, at engine creation).
+    pub fn new(rng: &mut MsvcRand) -> Self {
+        let mut params = [0.0; 8];
+        params[1] = 1.0;
+        params[6] = 100.0;
+        let k = f32::from_bits(0x38000100) as f64; // 3.051851e-05
+        let color = (rng.rand() % 256) as u8;
+        let angle = rng.rand() as f64 * k * PI_F;
+        let y = rng.rand() % 200;
+        let x = rng.rand() % 200;
+        let mut pivot = Bouncer::new();
+        pivot.place(x, y);
+        pivot.vy = (rng.rand() as f64 * k) as f32;
+        pivot.vx = (rng.rand() as f64 * k) as f32;
+        Self { params, color, angle, pivot, toggle: 0 }
+    }
+
+    /// 0x4b8c7b5d.
+    pub fn render(&mut self, levels: &TimedLevel, e: &mut Engine, rng: &mut MsvcRand) {
+        let p = self.params;
+        if p[3] == 0.0 {
+            return;
+        }
+        let rays = ftol(p[3]);
+        self.pivot.step(6.0);
+        let f = &levels.frequency;
+        let bass = (f[1][0] as i32 + f[0][1] as i32 + f[0][0] as i32) as f64 * f32::from_bits(0x38e90453) as f64; // 1/9000
+        let n = ftol(-6.0 * bass);
+        let a = bass + self.angle;
+        self.color = (self.color as i32 - n).rem_euclid(256) as u8;
+        self.angle = if a > TAU_F { a - TAU_F } else { a };
+        let (cx, cy) = (e.w >> 1, e.h >> 1);
+        let (mut px, mut py) = (cx, cy);
+        let len = rng.rand() % (e.w >> 1);
+        let mut sum = 0i32;
+        for k in 0..512 {
+            sum += f[1][2 * k + 1] as i32 + f[0][2 * k] as i32;
+        }
+        let per = if rays == 0 { 0 } else { 1024 / rays };
+        if sum == 0 || per == 0 || rays <= 0 {
+            return;
+        }
+        // The spectrum as WMP lays it out: channel 0's 1024 bins, then channel 1's.
+        let bin = |i: usize| if i < 1024 { f[0][i] } else { f[1][i - 1024] } as f64;
+        let (lenf, sumf) = (len as f64, sum as f64);
+        let inv = 1.0 / (per as f64 * 255.0);
+        let lines = p[5] == 0.0;
+        let mut acc = 0i32;
+        let mut base = 0x7ffusize;
+        for i in 0..rays {
+            // Pairs walking down from base - 0x3ff and base: an odd mix of bins.
+            let mut part = 0.0f64;
+            if per > 1 {
+                let mut q = base;
+                for _ in 0..((per - 2) >> 1) + 1 {
+                    part = part + bin(q - 0x3ff) + bin(q);
+                    q -= 2;
+                }
+            }
+            acc += ftol(part);
+            let radius = acc as f64 * lenf / sumf;
+            let mut off = inv * part * p[4];
+            let flip = match ftol(p[1]) {
+                0 => i % 2 == 0,
+                1 => {
+                    self.toggle = (self.toggle + 1) % 2;
+                    self.toggle == 0
+                }
+                _ => rng.rand() % 2 == 1,
+            };
+            if flip {
+                off *= -1.0;
+            }
+            let th = off + self.angle;
+            let x = ftol(fcos(th).fmul(radius)) + cx;
+            let y = ftol(fsin(th).fmul(radius)) + cy;
+            let (bx, by) = (self.pivot.x, self.pivot.y);
+            e.arc(px, py, x, y, bx, by, 100, self.color, 0xff, lines, 3);
+            if p[2] == 0.0 {
+                let (w, h) = (e.w, e.h);
+                e.arc(w - px, h - py, w - x, h - y, w - bx, h - by, 100, self.color, 0xff, lines, 3);
+            }
+            px = x;
+            py = y;
+            base -= per as usize;
+        }
     }
 }

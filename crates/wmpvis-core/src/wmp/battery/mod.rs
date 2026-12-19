@@ -3,8 +3,9 @@
 //! locked palette. Preset 0, Randomization, is built in; the stock presets follow
 //! it in [`presets::PRESETS`].
 //!
-//! Ported so far: the engine (surfaces, palette, blur, movement maps) with the
-//! components brightsphere uses. See `docs/re/wmp-battery.md`.
+//! Ported so far: the engine (surfaces, palette, blur, movement maps) and every
+//! component the 25 stock presets use. Randomization and movement transitions are
+//! not. See `docs/re/wmp-battery.md`.
 
 mod dotplane;
 mod effects;
@@ -15,7 +16,7 @@ pub mod presets;
 pub use presets::PRESETS;
 
 use dotplane::DotPlane;
-use effects::{CircleWaveform, CosEdgeGradient, EdgeGradient, EdgeTrace, SpectrumEdge, WaveEdge};
+use effects::{CircleWaveform, CosEdgeGradient, EdgeGradient, EdgeTrace, JDar, JiggyScribble, SpectrumEdge, WaveEdge};
 use engine::{Engine, Fade};
 use movement::{Kind, Movement};
 
@@ -65,6 +66,8 @@ enum Effect {
     SpectrumEdge,
     CircleWaveform,
     DotPlane,
+    JDar,
+    JiggyScribble,
 }
 
 impl Effect {
@@ -77,6 +80,8 @@ impl Effect {
             "CSpectrumEdge" => Some(Effect::SpectrumEdge),
             "CCircleWaveform" => Some(Effect::CircleWaveform),
             "CDotPlane" => Some(Effect::DotPlane),
+            "CJDar" => Some(Effect::JDar),
+            "CJiggyScribble" => Some(Effect::JiggyScribble),
             _ => None,
         }
     }
@@ -91,6 +96,8 @@ impl Effect {
             Effect::SpectrumEdge => SpectrumEdge::FLAGS,
             Effect::CircleWaveform => CircleWaveform::FLAGS,
             Effect::DotPlane => DotPlane::FLAGS,
+            Effect::JDar => JDar::FLAGS,
+            Effect::JiggyScribble => JiggyScribble::FLAGS,
         }
     }
 }
@@ -104,10 +111,14 @@ struct Effects {
     spectrum_edge: SpectrumEdge,
     circle: CircleWaveform,
     dots: DotPlane,
+    jdar: JDar,
+    jiggy: JiggyScribble,
 }
 
 impl Effects {
-    fn new() -> Self {
+    /// The engine ctor (0x4b8c194e) creates them in this order; `CJDar`'s ctor
+    /// draws from `rand()`, which FinalConstruct has not seeded yet.
+    fn new(ctor_rng: &mut MsvcRand) -> Self {
         Self {
             edge_trace: EdgeTrace::new(),
             edge_gradient: EdgeGradient::new(),
@@ -116,6 +127,8 @@ impl Effects {
             spectrum_edge: SpectrumEdge::new(),
             circle: CircleWaveform::new(),
             dots: DotPlane::new(),
+            jdar: JDar::new(ctor_rng),
+            jiggy: JiggyScribble::new(),
         }
     }
 
@@ -128,10 +141,12 @@ impl Effects {
             Effect::SpectrumEdge => &mut self.spectrum_edge.params,
             Effect::CircleWaveform => &mut self.circle.params,
             Effect::DotPlane => &mut self.dots.params,
+            Effect::JDar => &mut self.jdar.params,
+            Effect::JiggyScribble => &mut self.jiggy.params,
         }
     }
 
-    fn render(&mut self, fx: Effect, levels: &TimedLevel, e: &mut Engine) {
+    fn render(&mut self, fx: Effect, levels: &TimedLevel, e: &mut Engine, rng: &mut MsvcRand) {
         match fx {
             Effect::EdgeTrace => self.edge_trace.render(e),
             Effect::EdgeGradient => self.edge_gradient.render(e),
@@ -140,6 +155,8 @@ impl Effects {
             Effect::SpectrumEdge => self.spectrum_edge.render(levels, e),
             Effect::CircleWaveform => self.circle.render(levels, e),
             Effect::DotPlane => self.dots.render(levels, e),
+            Effect::JDar => self.jdar.render(levels, e, rng),
+            Effect::JiggyScribble => self.jiggy.render(levels, e),
         }
     }
 }
@@ -176,8 +193,16 @@ impl Battery {
         Self::with_rand_state(1)
     }
 
-    /// As after `srand(state)` (FinalConstruct seeds with `time()`).
+    /// As after `srand(state)` (FinalConstruct seeds with `time()`). The components
+    /// are constructed before that, from `rand()`'s state then: a fresh thread's
+    /// (1) here, see [`Battery::with_states`].
     pub fn with_rand_state(state: u32) -> Self {
+        Self::with_states(1, state)
+    }
+
+    /// `ctor_state`: `rand()`'s state when the object is created; `state`: the seed.
+    pub fn with_states(ctor_state: u32, state: u32) -> Self {
+        let mut ctor_rng = MsvcRand::with_seed(ctor_state);
         let (w, h) = RESOLUTIONS[1];
         let mut fade = Fade::new();
         fade.set_table(0, 255, 1);
@@ -187,7 +212,7 @@ impl Battery {
             rng: MsvcRand::with_seed(state),
             e: Engine::new(w, h),
             fade,
-            fx: Effects::new(),
+            fx: Effects::new(&mut ctor_rng),
             movements: Vec::new(),
             current: None,
             pre: Vec::new(),
@@ -265,7 +290,7 @@ impl Battery {
         for &fx in list {
             // Pre effects sharing a bit with the movement are skipped.
             if post || fx.flags() & flags == 0 {
-                self.fx.render(fx, levels, &mut self.e);
+                self.fx.render(fx, levels, &mut self.e, &mut self.rng);
             }
         }
     }
@@ -304,6 +329,12 @@ impl Visualization for Battery {
         if !self.created {
             self.created = true;
             self.e.create_surfaces();
+            // Then 0x4b8be06e tells every preset the size (vt+0x14). The Randomizer's
+            // handler (0x4b8c2ef3) ends a message it never began (0x4b8c2fd3) and puts
+            // back the palette lock it saved then, false: a preset chosen before the
+            // first frame loses its lock. (The stock presets' handler, 0x4b8c310d,
+            // keeps the lock as it found it.)
+            self.e.locked = false;
         }
         // Render takes both surfaces' DCs (0x4b8c2a4c) before the palette step, and
         // the DC keeps the colour table it was created with: a palette change shows

@@ -6,8 +6,9 @@
 //! instructions (`fsin`, `fcos`, `fpatan`) ignore precision control and leave a
 //! 64-bit-mantissa result on the stack; it is only rounded to 53 bits by the next
 //! arithmetic instruction that consumes it. [`Ext`] models such a stack value as a
-//! double-double, which is more precise than the x87 register: the two agree
-//! except for results that lie within ~2^-64 of a rounding boundary.
+//! double-double: the functions compute to ~106 bits, then round to the
+//! register's 64-bit mantissa ([`Ext::round64`]). (The hardware's own results can
+//! be off by an ulp of that mantissa; the originals' arguments have not hit that.)
 //!
 //! Everything here is implemented without the platform's libm so that native and
 //! WebAssembly builds produce identical results.
@@ -93,6 +94,25 @@ impl Ext {
         Ext { hi, lo }.add(Ext::from_f64(q3))
     }
 
+    /// Rounded to a 64-bit mantissa (to nearest, ties to even), as an x87 register
+    /// holds a transcendental's result.
+    pub fn round64(self) -> Ext {
+        if self.lo == 0.0 || !self.hi.is_finite() {
+            return self;
+        }
+        // The spacing of 64-bit mantissas in hi's binade, halved below a power of
+        // two when lo takes the value under it.
+        let bits = self.hi.abs().to_bits();
+        let e = ((bits >> 52) & 0x7ff) as i32 - 1023;
+        let mut q = 2f64.powi(e - 63);
+        if bits & ((1 << 52) - 1) == 0 && (self.lo < 0.0) == (self.hi > 0.0) {
+            q *= 0.5;
+        }
+        let lo = (self.lo / q).round_ties_even() * q;
+        let (hi, lo) = quick_two_sum(self.hi, lo);
+        Ext { hi, lo }
+    }
+
     /// The value rounded to `f64`, as `fst qword` would store it.
     #[inline]
     pub fn to_f64(self) -> f64 {
@@ -129,6 +149,12 @@ impl Ext {
     pub fn fadd(self, b: f64) -> f64 {
         let (s, e) = two_sum(self.hi, b);
         s + (e + self.lo)
+    }
+
+    /// `fsub` of two register values, rounded to `f64`: `self - o`.
+    #[inline]
+    pub fn fsub(self, o: Ext) -> f64 {
+        self.add(o.neg()).to_f64()
     }
 }
 
@@ -185,12 +211,12 @@ fn sin_cos(x: Ext) -> (Ext, Ext) {
 
 /// `fsin` of a register value.
 pub fn fsin_ext(x: Ext) -> Ext {
-    sin_cos(x).0
+    sin_cos(x).0.round64()
 }
 
 /// `fcos` of a register value.
 pub fn fcos_ext(x: Ext) -> Ext {
-    sin_cos(x).1
+    sin_cos(x).1.round64()
 }
 
 /// `fsin` of a 53-bit value.
@@ -206,7 +232,7 @@ pub fn fcos(x: f64) -> Ext {
 /// `fptan` of a 53-bit value: the tangent (the 1.0 it also pushes is left out).
 pub fn fptan(x: f64) -> Ext {
     let (s, c) = sin_cos(Ext::from_f64(x));
-    s.div(c)
+    s.div(c).round64()
 }
 
 /// `fpatan` with `ST1 = y`, `ST0 = x`: `atan2(y, x)` in (-pi, pi].
@@ -222,7 +248,7 @@ pub fn fpatan(y: f64, x: f64) -> Ext {
         let den = c.mul_f(x).add(s.mul_f(y));
         t = t.add(num.div(den));
     }
-    t
+    t.round64()
 }
 
 /// msvcrt `_ftol`: truncates toward zero via a 64-bit `fistp` and returns the low
@@ -289,6 +315,17 @@ mod tests {
         assert_eq!(ftol(-2.9), -2);
         assert_eq!(ftol(4294967296.0 + 5.0), 5); // low 32 bits of the 64-bit result
         assert_eq!(ftol(f64::NAN), 0);
+    }
+
+    #[test]
+    fn round64_keeps_64_bits() {
+        let one = Ext { hi: 1.0, lo: 2f64.powi(-63) * 0.75 };
+        assert_eq!(one.round64(), Ext { hi: 1.0, lo: 2f64.powi(-63) });
+        let tie = Ext { hi: 1.0, lo: 2f64.powi(-64) };
+        assert_eq!(tie.round64(), Ext { hi: 1.0, lo: 0.0 }); // ties to even
+        // Below a power of two the spacing halves.
+        let under = Ext { hi: 1.0, lo: -2f64.powi(-64) * 1.25 };
+        assert_eq!(under.round64(), Ext { hi: 1.0, lo: -2f64.powi(-64) });
         assert_eq!(round_float(2.5), 3);
         assert_eq!(round_float(-2.5), -3);
         assert_eq!(round_float(0.0), 0);
