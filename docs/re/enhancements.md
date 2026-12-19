@@ -79,3 +79,17 @@ See `docs/re/wmp-spikes.md`.
 | **Colour wraps**: each colour channel is `c − 180 + 4v`, capped at 255 but not floored | "Spike" (`#010000`) cycles its red through 77…255, 0…255 as levels rise instead of fading in | clamp at 0 |
 | **Repeated frames skip the 64 floor** (they draw `ftol(stored)`) | paused or repeated frames show different (shorter) rays than live ones | apply the same floor |
 | **Rays cover [0, π)**: 256 steps of π/256 starting at 0 | mono: the rightward ray is drawn twice, the leftward one never; stereo leaves a gap on the left | 257 rays, or offset by half a step |
+
+## Particle (wmp.dll, `wmpvis_core::wmp::Particle`)
+
+See `docs/re/wmp-particle.md`.
+
+| quirk / bug | effect | fix idea |
+|---|---|---|
+| **Present rectangle**: bounds tracked with `if < min … else if > max`, right/bottom edge `min + max + 1` | points drawn in decreasing x (or y) order never update the maximum, so the copied area is too small and points right of or below it are painted over with the background; visible on tall or zoomed-in views, mostly in the first frames | track min and max independently, edge `max + 1` (or blit the whole surface, which is cleared every frame anyway) |
+| **Centred horizontally only**: wide surfaces shift by `(W − H)/2`, tall ones not at all | on a tall window the picture sits at the top | also shift y by `(H − W)/2` |
+| **One shift for x and y** in the projection (the x shift is stored in both) | harmless for the square screen box it builds | use the y shift for y |
+| **Repeated time stamps advance the animation** (the "same frame" flag +0xcc98 is set but never read) | a repeated or stalled `TimedLevel` keeps adding rows and making them fall | skip the update when nothing new arrived |
+| **Rotations ignore pause** | paused, the grid freezes but keeps spinning | probably intended; keep |
+| **"Rotating Particle" seeds `rand` and starts a 250 ms timer** that does nothing | dead code | drop |
+| **Only 50 of 1024 bins** (`1.096` spacing from bin 1), only the top 6 bits (`>> 2`) of each | coarse and treble-blind | more bins / full resolution |

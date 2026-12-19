@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use wmpvis_core::alchemy::Alchemy;
-use wmpvis_core::wmp::{Bars, Spikes};
+use wmpvis_core::wmp::{Bars, Particle, Spikes};
 use wmpvis_core::{PlayState, TimedLevel, Visualization};
 
 struct Args {
@@ -140,6 +140,22 @@ fn setter_calls(meta_text: &HashMap<String, String>) -> Result<Vec<(u32, u32)>, 
     Ok(calls)
 }
 
+/// `--set` calls for Particle (see `bars_setters`).
+fn particle_setters(p: &mut Particle, meta: &HashMap<String, String>) -> Result<(), String> {
+    for (off, val) in setter_calls(meta)? {
+        match off {
+            0x20 => _ = p.set_distance(f32::from_bits(val)),
+            0x28 => p.settings.gravity = f32::from_bits(val),
+            0x30 => p.settings.initial_speed = f32::from_bits(val),
+            0x38 => p.set_rotation(2, val as u16 != 0),
+            0x40 => p.set_rotation(0, val as u16 != 0),
+            0x48 => p.set_rotation(1, val as u16 != 0),
+            _ => return Err(format!("unsupported setter 0x{off:x}")),
+        }
+    }
+    Ok(())
+}
+
 /// `--set` calls for Spikes (see `bars_setters`).
 fn spikes_setters(s: &mut Spikes, meta: &HashMap<String, String>) -> Result<(), String> {
     for (off, val) in setter_calls(meta)? {
@@ -174,6 +190,7 @@ enum Vis {
     Alchemy(Box<Alchemy>),
     Bars(Box<Bars>),
     Spikes(Box<Spikes>),
+    Particle(Box<Particle>),
 }
 
 impl Vis {
@@ -182,6 +199,7 @@ impl Vis {
             Vis::Alchemy(v) => v.as_mut(),
             Vis::Bars(v) => v.as_mut(),
             Vis::Spikes(v) => v.as_mut(),
+            Vis::Particle(v) => v.as_mut(),
         }
     }
 }
@@ -220,6 +238,15 @@ fn run(args: Args) -> Result<bool, String> {
             }
             spikes_setters(&mut s, &meta)?;
             Vis::Spikes(Box::new(s))
+        }
+        "particle" => {
+            let mut p = Particle::new(w, h);
+            p.media_info(meta_num(&meta, "channels").unwrap_or(2));
+            if preset >= 0 && !p.set_preset(preset) {
+                return Err(format!("bad preset {preset}"));
+            }
+            particle_setters(&mut p, &meta)?;
+            Vis::Particle(Box::new(p))
         }
         _ => return Err(format!("unsupported visualization {name:?}")),
     };
