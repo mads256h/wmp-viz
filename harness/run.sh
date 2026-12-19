@@ -25,6 +25,12 @@ if [ -f "$root/wmp/msvcrt.dll" ] && [ -z "${WMPVIZ_WINE_CRT:-}" ]; then
     fi
 fi
 
+# Battery draws into 8-bit palettized DirectDraw surfaces; Wine's GL renderer cannot back
+# those with a texture (SetSurfaceDesc fails), its GDI renderer can. Scoped to harness.exe.
+if ! wine reg query 'HKCU\Software\Wine\AppDefaults\harness.exe\Direct3D' /v renderer >/dev/null 2>&1; then
+    wine reg add 'HKCU\Software\Wine\AppDefaults\harness.exe\Direct3D' /v renderer /d gdi /f >/dev/null 2>&1
+fi
+
 # The DLLs are loaded by name from the working directory.
 cd "$root/wmp"
 # Mesa prints EGL noise when Wine's ddraw probes for GL; it is harmless.
