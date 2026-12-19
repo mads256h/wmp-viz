@@ -11,6 +11,7 @@ pub mod spikes;
 
 pub use ambience::Ambience;
 pub use bars::Bars;
+pub use battery::Battery;
 pub use particle::Particle;
 pub use plenoptic::Plenoptic;
 pub use spikes::Spikes;

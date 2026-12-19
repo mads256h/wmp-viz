@@ -11,7 +11,7 @@
 
 mod draw;
 
-use draw::{Geom, INV256, INV255_F, PI_F, Surf, blur, warp};
+use draw::{Geom, INV255_F, INV256, PI_F, Surf, blur, warp};
 
 use crate::surface::Surface;
 use crate::x87::{fcos, fpatan, fsin, ftol};
@@ -153,7 +153,7 @@ impl Default for Ambience {
 }
 
 /// `a + trunc((b - a) * t)` per byte (0x4b723888).
-fn blend(a: u32, b: u32, t: f32) -> u32 {
+pub(crate) fn blend(a: u32, b: u32, t: f32) -> u32 {
     let mut r = 0;
     for sh in [0, 8, 16] {
         let (x, y) = ((a >> sh) & 0xff, (b >> sh) & 0xff);
