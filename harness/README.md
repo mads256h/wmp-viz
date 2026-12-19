@@ -102,9 +102,18 @@ target/release/sadiff captures/sa-ev
 
 The script format is documented at the top of `sa_harness.c`; scripts can also be written by hand.
 
-## wmp.dll visualizations (not working yet)
+## wmp.dll visualizations
 `wmp.dll`'s `DllGetClassObject` returns `CLASS_E_CLASSNOTAVAILABLE` (0x80040111) for every built-in
-visualization CLSID. WMP9's registry script (REGISTRY #223) even deletes their COM registrations.
-The player creates them through an internal factory, so supporting them in the harness means first finding
-that factory in `wmp.dll` (start from xrefs to the CLSID constants), then calling it directly.
-The table in `harness.c` already has their CLSIDs.
+visualization CLSID (WMP9's registry script even deletes their COM registrations). The player uses its ATL
+object map instead: a table at 0x4b9b1b98 of `{CLSID *, CreateInstance, UpdateRegistry}` entries. The harness
+calls the `CreateInstance` entry directly (`creator` in its `KnownVis` table), and loads `wmp.dll` by full path,
+because by bare name Wine hands out its builtin `wmp.dll`.
+
+| vis | creator | status under Wine |
+|---|---|---|
+| bars | 0x4b8cb3ea | renders |
+| spikes | 0x4b8d45a7 | renders |
+| particle | 0x4b8cd670 | renders |
+| ambience | 0x4b63aa69 | renders |
+| plenoptic | 0x4b8ced34 | renders, output not checked yet |
+| battery | 0x4b8bf269 | black: Wine's ddraw fails to create a texture (`SetSurfaceDesc`) |
