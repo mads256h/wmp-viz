@@ -22,7 +22,8 @@ regression captures are re-run after each change.
 | visualization | reference | status |
 |---|---|---|
 | Bars and Waves | 384×288 | ✅ bar and gap widths, fall speeds, jitter, trail step, peak and line thickness scaled; layout from the reference-scale window; first frame not skipped |
-| Spikes, Particle, Plenoptic, Ambience, Battery, Alchemy | — | not yet (original shown) |
+| Spikes | 384×288 | ✅ rays and dots `k` pixels wide; rays offset half a step; colour floored at 0; decay stops at the floor; repeated frames floored |
+| Particle, Plenoptic, Ambience, Battery, Alchemy | — | not yet (original shown) |
 
 ## Alchemy (mpvis.dll)
 
