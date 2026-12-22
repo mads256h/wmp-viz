@@ -308,6 +308,10 @@ pub struct Particle {
     /// +0x668.. and +0x664: the surface's size and depth when the camera was set up.
     built: Option<(usize, usize)>,
     out: Surface,
+    /// Enhanced mode (see [`Visualization::set_enhanced`]), and the last frame's
+    /// time stamp, which only enhanced mode reads.
+    enhanced: bool,
+    last_time: i64,
 }
 
 impl Particle {
@@ -333,6 +337,8 @@ impl Particle {
             table: [0; COLORS],
             built: None,
             out: Surface::new(width, height),
+            enhanced: false,
+            last_time: i64::MIN,
             settings,
         };
         p.build_table();
@@ -416,7 +422,11 @@ impl Particle {
     /// 0x4b8cb49d: a new row from the spectrum, the rest move and fall; then the
     /// rotations advance.
     fn update(&mut self, levels: &TimedLevel) {
-        if levels.state != PlayState::Paused {
+        // Enhanced: a repeated time stamp (the "same frame" flag the original sets
+        // but never reads) adds no row, as when paused.
+        let repeated = self.enhanced && levels.time_stamp == self.last_time;
+        self.last_time = levels.time_stamp;
+        if levels.state != PlayState::Paused && !repeated {
             let mut bin = 1usize;
             let base = self.row * GRID;
             for i in 0..GRID {
@@ -491,6 +501,37 @@ impl Particle {
     }
 }
 
+impl Particle {
+    /// Enhanced mode: points `k` pixels square (`k = min(w/384, h/288)`), centred in
+    /// both directions, and everything drawn shown (no present rectangle).
+    fn draw_enhanced(&mut self) {
+        let out = &mut self.out;
+        let (wi, hi) = (out.width() as i32, out.height() as i32);
+        out.pixels_mut().fill(pixel_of(self.settings.background) & 0xffffff);
+        let k = (wi as f64 / 384.0).min(hi as f64 / 288.0);
+        let t = (k.round() as i32).max(1);
+        let (dx, dy) = ((wi - wi.min(hi)) >> 1, (hi - wi.min(hi)) >> 1);
+        for p in &self.points {
+            let [x, y, _, q] = transform(&p.pos, &self.world);
+            if q >= 0.0 || q.is_nan() {
+                continue;
+            }
+            let r = 1.0 / q as f64;
+            let sx = (x as f64 * r).round() as i32 + dx;
+            let sy = (y as f64 * r).round() as i32 + dy;
+            let i = ftol(p.pos[1] as f64).clamp(0, COLORS as i32 - 1) as usize;
+            let c = pixel_of(self.table[i]) & 0xffffff;
+            let o = t / 2;
+            for yy in (sy - o).max(0)..(sy - o + t).min(hi) {
+                let row = out.row_mut(yy as usize);
+                for xx in (sx - o).max(0)..(sx - o + t).min(wi) {
+                    row[xx as usize] = c;
+                }
+            }
+        }
+    }
+}
+
 impl Visualization for Particle {
     fn title(&self) -> &str {
         "Particle"
@@ -513,6 +554,10 @@ impl Visualization for Particle {
             self.built = Some((w, h));
         }
         self.update(levels);
+        if self.enhanced {
+            self.draw_enhanced();
+            return;
+        }
 
         let out = &mut self.out;
         out.pixels_mut().fill(bg);
@@ -567,6 +612,16 @@ impl Visualization for Particle {
 
     fn resize(&mut self, width: usize, height: usize) {
         self.set_size(width, height);
+    }
+
+    /// Enhanced Particle: see `draw_enhanced`; repeated time stamps add no row.
+    fn set_enhanced(&mut self, on: bool) -> bool {
+        self.enhanced = on;
+        true
+    }
+
+    fn enhanced(&self) -> bool {
+        self.enhanced
     }
 
     fn preset_names(&self) -> &[&'static str] {
