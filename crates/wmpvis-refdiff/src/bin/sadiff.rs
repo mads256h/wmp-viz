@@ -3,12 +3,20 @@
 //! ```text
 //! sadiff gen SIGNAL OUT.pcm [--rate 44100] [--channels 2] [--bits 16] [--seconds 10] [--seed 1]
 //! sadiff gen-events CAPTURE_DIR [--rate 44100] [--channels 2] [--bits 16] [--chunk BYTES[,..]] [--seconds 10] [--seed 1]
+//! sadiff gen-live CAPTURE_DIR [--rate 44100] [--channels 2] [--seconds 10] [--seed 1]
 //! sadiff CAPTURE_DIR [--quiet]
 //! ```
 //! `gen-events` writes CAPTURE_DIR/events.txt, a playback script (buffers, clock readings,
 //! pauses, seeks, latency changes, `GetTimedLevel` calls) for `run_sa.sh` to play against
 //! the DLL; the comparison then also replays it through the port and compares every
 //! `GetTimedLevel` result (`gtl.raw`).
+//! `gen-live` writes the script of a live capture host (`wmpvis_core::live`): one-hop
+//! buffers as audio arrives in real time, pauses with no audio, stops, both spectrum
+//! flags, renders at about 30 fps. The comparison replays the audio through
+//! `LiveAnalyzer` itself (as floats, in uneven pieces like a sound server's) instead of
+//! following the script, and compares the levels the visualization gets: the DLL's
+//! `GetTimedLevel` results through the host's silence fallback against
+//! `LiveAnalyzer::levels`. Run it with `run_sa.sh ... --chunk HOP_BYTES` (16-bit).
 //! `gen` writes deterministic test PCM. SIGNAL is one of: noise, sweep, tones, music,
 //! clip, silence, impulses, quiet, mix (all of them in turn).
 //!
@@ -23,6 +31,8 @@ use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
+use wmpvis_core::PlayState;
+use wmpvis_core::live::LiveAnalyzer;
 use wmpvis_core::sa::{BINS, Clock, Frame, RawLevels, SpectrumAnalyzer};
 
 const RECORD: usize = 8 + 6 * BINS;
@@ -32,6 +42,7 @@ fn main() -> ExitCode {
     let r = match args.first().map(String::as_str) {
         Some("gen") => generate(&args[1..]),
         Some("gen-events") => generate_events(&args[1..]),
+        Some("gen-live") => generate_live(&args[1..]),
         Some(dir) if !dir.starts_with('-') => compare(Path::new(dir), args.iter().any(|a| a == "--quiet")),
         _ => Err("usage: sadiff gen SIGNAL OUT.pcm [options] | sadiff CAPTURE_DIR [--quiet]".into()),
     };
@@ -79,7 +90,10 @@ fn compare(dir: &Path, quiet: bool) -> Result<bool, String> {
         pos += n;
     }
 
-    let events_ok = if dir.join("events.txt").exists() {
+    let live = fs::read_to_string(dir.join("events.txt")).is_ok_and(|e| e.starts_with("M live"));
+    let events_ok = if live {
+        compare_live(dir, &pcm[..len], rate, channels, bits, &chunks, quiet)?
+    } else if dir.join("events.txt").exists() {
         compare_events(dir, &pcm[..len], rate, channels, bits, &chunks, quiet)?
     } else {
         true
@@ -102,7 +116,7 @@ fn compare(dir: &Path, quiet: bool) -> Result<bool, String> {
         let (a, b) = (&reference[i * RECORD..][..RECORD], &ours[i * RECORD..][..RECORD]);
         describe(i, a, b);
     }
-    let ok = bad == 0 && nr == no;
+    let ok = bad == 0 && nr == no && nr > 0;
     if !quiet || !ok {
         println!(
             "{}: {} frames (port {}), {} differ{}",
@@ -191,7 +205,7 @@ fn compare_events(
             bad += 1;
         }
     }
-    let ok = bad == 0 && nr == no;
+    let ok = bad == 0 && nr == no && nr > 0;
     if !quiet || !ok {
         println!(
             "{}: {} GetTimedLevel calls (port {}), {} differ{}",
@@ -203,6 +217,189 @@ fn compare_events(
         );
     }
     Ok(ok)
+}
+
+/// What a visualization gets from one `gtl.raw` record: WMP's host passes silence
+/// (stopped) when `GetTimedLevel` fails or reports state 0. Laid out as state (i32),
+/// time (i64), spectra, waveforms.
+fn host_view(r: &[u8]) -> Vec<u8> {
+    let hr = i32::from_le_bytes(r[0..4].try_into().unwrap());
+    let state = i32::from_le_bytes(r[4..8].try_into().unwrap());
+    let mut v = Vec::with_capacity(12 + 4 * BINS);
+    if hr < 0 || !(1..=2).contains(&state) {
+        v.extend_from_slice(&0i32.to_le_bytes());
+        v.extend_from_slice(&0i64.to_le_bytes());
+        v.extend(std::iter::repeat_n(0u8, 2 * BINS));
+        v.extend(std::iter::repeat_n(0x80u8, 2 * BINS));
+    } else {
+        v.extend_from_slice(&state.to_le_bytes());
+        v.extend_from_slice(&r[8..]);
+    }
+    v
+}
+
+fn compare_live(
+    dir: &Path,
+    pcm: &[u8],
+    rate: u32,
+    channels: u16,
+    bits: u16,
+    chunks: &[usize],
+    quiet: bool,
+) -> Result<bool, String> {
+    if bits != 16 {
+        return Err("live captures are 16-bit".into());
+    }
+    let script = fs::read_to_string(dir.join("events.txt")).map_err(|e| format!("events.txt: {e}"))?;
+    let reference = fs::read(dir.join("gtl.raw")).map_err(|e| format!("gtl.raw: {e}"))?;
+    let mut live = LiveAnalyzer::new(rate, channels).map_err(|e| format!("format: {e:?}"))?;
+    let ch = channels as usize;
+    let hop = rate as usize / 30;
+    if chunks != [hop * ch * 2] {
+        return Err(format!("run_sa.sh needs --chunk {} (one hop) for a live script", hop * ch * 2));
+    }
+    // The capture as the sound server would deliver it.
+    let samples: Vec<f32> = pcm.as_chunks::<2>().0.iter().map(|&b| i16::from_le_bytes(b) as f32 / 32768.0).collect();
+    let frames = samples.len() / ch;
+    let mut rng = Lcg(0x5eed);
+    let (mut hops, mut pushed) = (0usize, 0usize); // sample frames
+    let mut state = PlayState::Stopped;
+    let mut ours = Vec::new();
+    let mut theirs = Vec::new();
+    let mut gets = 0usize;
+    for line in script.lines() {
+        let mut f = line.split_whitespace();
+        let op = f.next().unwrap_or("");
+        if op == "M" {
+            continue;
+        }
+        let a: Vec<i64> = f.map(str::parse).collect::<Result<_, _>>().map_err(|e| format!("{line}: {e}"))?;
+        match op {
+            // The clock the host would set; LiveAnalyzer keeps its own, so only the state counts.
+            "C" => {
+                state = match a.get(1) {
+                    Some(2) => PlayState::Playing,
+                    Some(1) => PlayState::Paused,
+                    _ => PlayState::Stopped,
+                }
+            }
+            "P" => {
+                hops = (hops + hop).min(frames);
+                // Uneven pieces, possibly running into the next hop (which stays buffered).
+                while pushed < hops {
+                    let max = (hops + hop - 1).min(frames) - pushed;
+                    let n = (((rng.next() + 1.0) * 400.0) as usize + 1).min(max);
+                    live.push(&samples[pushed * ch..(pushed + n) * ch]);
+                    pushed += n;
+                }
+            }
+            "G" => {
+                live.variable_freq_step = a.first().is_some_and(|&v| v != 0);
+                let l = live.levels(state);
+                let st: i32 = match l.state {
+                    PlayState::Stopped => 0,
+                    PlayState::Paused => 1,
+                    PlayState::Playing => 2,
+                };
+                ours.extend_from_slice(&st.to_le_bytes());
+                ours.extend_from_slice(&l.time_stamp.to_le_bytes());
+                for block in [&l.frequency, &l.waveform] {
+                    for c in block {
+                        ours.extend_from_slice(c);
+                    }
+                }
+                let r = reference.get(gets * GTL_RECORD..(gets + 1) * GTL_RECORD).ok_or("gtl.raw is short")?;
+                theirs.extend(host_view(r));
+                gets += 1;
+            }
+            _ => {}
+        }
+    }
+    let rec = 12 + 4 * BINS;
+    let mut bad = 0;
+    let mut playing = 0;
+    for i in 0..gets {
+        let (a, b) = (&theirs[i * rec..][..rec], &ours[i * rec..][..rec]);
+        if a[0] == 2 {
+            playing += 1;
+        }
+        if a != b {
+            if bad == 0 {
+                let hdr = |r: &[u8]| {
+                    (i32::from_le_bytes(r[0..4].try_into().unwrap()), i64::from_le_bytes(r[4..12].try_into().unwrap()))
+                };
+                let diffs = (12..rec).filter(|&k| a[k] != b[k]).count();
+                println!("render {i}: (state, time) {:?} vs live {:?}; {diffs} level bytes differ", hdr(a), hdr(b));
+            }
+            bad += 1;
+        }
+    }
+    let ok = bad == 0 && gets == reference.len() / GTL_RECORD && playing > 0;
+    if !quiet || !ok {
+        println!(
+            "{}: {gets} renders through LiveAnalyzer ({playing} playing), {bad} differ{}",
+            dir.display(),
+            if ok { ", identical" } else { "" }
+        );
+    }
+    Ok(ok)
+}
+
+/// The script of a live host: audio arrives in real time while playing and not at all
+/// while paused; each completed hop is one buffer, with the clock at the newest
+/// window's start; renders at about 30 fps fetch with the current state and flag.
+fn generate_live(args: &[String]) -> Result<bool, String> {
+    let (mut rate, mut channels, mut seconds, mut seed) = (44100i64, 2i64, 10.0f64, 1u32);
+    let mut pos = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut v = || it.next().ok_or(format!("{a} needs a value"));
+        match a.as_str() {
+            "--rate" => rate = v()?.parse().map_err(|e| format!("--rate: {e}"))?,
+            "--channels" => channels = v()?.parse().map_err(|e| format!("--channels: {e}"))?,
+            "--seconds" => seconds = v()?.parse().map_err(|e| format!("--seconds: {e}"))?,
+            "--seed" => seed = v()?.parse().map_err(|e| format!("--seed: {e}"))?,
+            _ => pos.push(a.clone()),
+        }
+    }
+    let [dir] = &pos[..] else { return Err("gen-live needs CAPTURE_DIR".into()) };
+    let hop = rate / 30;
+    let time = |frames: i64| frames * 10_000_000 / rate;
+    let clock = |fed: i64| time((fed - wmpvis_core::sa::WINDOW as i64).max(0));
+    let mut rng = Lcg(seed);
+    // A render before any audio: no frame yet (silence).
+    let mut ev = String::from("M live\nC 0 2\nG 0\n");
+    let (mut audio, mut fed) = (0f64, 0i64); // sample frames arrived, fed
+    let mut state = 2;
+    let mut flag = 0;
+    // Audio for `seconds`, though pauses stretch the run.
+    while fed + hop <= (seconds * rate as f64) as i64 {
+        let r = rng.next();
+        // About every 25 renders something changes; a pause or stop lasts ~50.
+        if r > 0.92 {
+            match ((rng.next() + 1.0) * 1.5) as i32 {
+                0 => state = 1, // paused: no audio arrives
+                1 => state = 0, // stopped
+                _ => flag ^= 1, // --fixed-bins
+            }
+        } else if r < -0.96 {
+            state = 2;
+        }
+        // Render ticks at ~30 fps with jitter; audio arrives meanwhile while playing.
+        let dt = (1.0 / 30.0) * (1.0 + 0.3 * rng.next());
+        if state == 2 {
+            audio += dt * rate as f64;
+        }
+        while fed + hop <= audio as i64 {
+            fed += hop;
+            ev += &format!("C {} {state}\nP\n", clock(fed));
+        }
+        ev += &format!("C {} {state}\nG {flag}\n", clock(fed));
+    }
+    fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
+    fs::write(Path::new(dir).join("events.txt"), ev).map_err(|e| format!("events.txt: {e}"))?;
+    println!("run_sa.sh {dir} PCM --rate {rate} --channels {channels} --chunk {}", hop * channels * 2);
+    Ok(true)
 }
 
 /// A playback script: buffers are processed ahead of the clock, renders come at about

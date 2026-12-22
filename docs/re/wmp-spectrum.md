@@ -194,7 +194,17 @@ ahead of a fake clock, renders at ~30 fps with jitter, pauses, stops, backward a
 including rejected ones, stretches without a clock, both flag values, and a fetch before any audio). `run_sa.sh`
 then plays it against the DLL with a fake clock object in the +0x1138 slot and records every `GetTimedLevel`
 result (HRESULT, state, timestamp, levels; the output buffer is pre-filled with 0xCD so untouched fields show).
-`sadiff OUTDIR` replays the script through the port and compares. Identical for 13 random scripts (44.1/48/22.05 kHz,
+`sadiff OUTDIR` replays the script through the port and compares.
+
+**Live mode** (`sadiff gen-live`) does the same for the app's host: the script is `LiveAnalyzer`'s own calls,
+and the comparison runs the audio through `LiveAnalyzer` (not the script) and compares the levels a
+visualization gets. Identical at 44.1 kHz, 48 kHz, 22.05 kHz and mono (`sa-live*`, 1200–1800 renders each, in
+every play state and with both flags). Mutation testing catches a 16-bit scaling change, an ignored flag, paused
+reported as playing and a clock a hop early. The survivors don't change any output: a clock shifted within a
+hop still selects the newest frame, and without a clock on `ProcessOutput` the DMO stops trimming its list,
+which `GetTimedLevel` then does instead.
+
+`harness/sa_suite.sh` rebuilds a standard suite of all three modes (30 cases) and compares it in one go. Identical for 13 random scripts (44.1/48/22.05 kHz,
 mono, 8-bit, mixed buffer sizes) and two hand-written ones (`sa-evA`: a rejected latency; `sa-evB`: a backward seek
 between `ProcessOutput` and the next fetch). Mutation testing catches every change to the selection, the trimming,
 the mono copy, the state handling, the latency check and the empty-list result.
