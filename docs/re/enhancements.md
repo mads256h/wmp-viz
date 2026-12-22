@@ -28,7 +28,8 @@ regression captures are re-run after each change.
 | Particle | 384×288 | ✅ round points `k` wide at their exact projected positions; centred vertically too; no present-rectangle cropping; repeated time stamps add no row |
 | Battery | the `Resolution` setting's size (384×288 by default) | ✅ see below |
 | Ambience | `Assault_Resolution`'s size (256×192 by default) | ✅ see below |
-| Plenoptic, Alchemy | — | not yet (original shown) |
+| Plenoptic | 256×192 (the default `Plenoptic_Resolution`) | ✅ see below |
+| Alchemy | — | not yet (original shown) |
 
 ### Battery
 
@@ -81,6 +82,30 @@ The same scheme as Battery (`ambience/hi.rs`), with one difference in the maps:
 - **Same choices:** the original's `rand()` calls (sparks counted on the reference area, Niagara's random edge
   pixels drawn on the reference size and spread over the surface), so Random picks the original's presets
   (test `enhanced_keeps_the_rand_stream`). About 18 ms a frame at 1920×1080.
+
+### Plenoptic
+
+A 32-bit canvas instead of palette indices (`plenoptic/hi.rs`), kept in floating point at native size, rows
+bottom-up like the original's DIB:
+
+- **Blur:** the 4-neighbour average scaled by `k`, a Gaussian with the same variance per axis: 0.5 per pass
+  when it copies into a Smokey layer's canvas, 1.0 in place (each pixel reads its already blurred neighbours
+  below and to the left, which doubles the spread; it adds no drift). The loss per pass is the fade plus what
+  rounding the sum down loses on average: `fade + 0.375` copying, `2·fade + 0.75` in place (the in-place
+  fade compounds the same way; both measured on the original's integer code). Narrow blurs use a sampled kernel,
+  wide ones three box passes of nearly the same variance.
+- **Smokey:** the zoom samples between pixels about the same centre; the waveforms are anti-aliased lines `k`
+  wide, each pixel taken once by its largest coverage and combined as the original's repeated plots do (Average
+  90% of the way to the colour; Add twice the colour, saturating).
+- **Vox:** a bar per native column, bins spread over the surface's width; the original's every-second-row
+  plotting as half strength.
+- **Flame, Fountain, Spyro:** the simulation is unchanged; each sprite is a cone drawn at its exact position
+  at native resolution.
+- **Two sizes:** the rings, waveform amplitudes, bar heights, sprites and the particles' projection from the
+  reference size, placed at the centre; the waveform lines, the spectrum and the black frame span the surface.
+  The random choices do not depend on the size.
+- About 4–9 ms a frame at 1920×1080: the blur, zoom, drawing and conversion run in bands of rows on up to 12
+  threads (one on wasm).
 
 ## Alchemy (mpvis.dll)
 
