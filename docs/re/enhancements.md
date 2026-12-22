@@ -27,14 +27,16 @@ regression captures are re-run after each change.
 | Spikes | 384×288 | ✅ smooth rays and round dots `k` wide at full precision; rays offset half a step; colour floored at 0; decay stops at the floor; repeated frames floored |
 | Particle | 384×288 | ✅ round points `k` wide at their exact projected positions; centred vertically too; no present-rectangle cropping; repeated time stamps add no row |
 | Battery | the `Resolution` setting's size (384×288 by default) | ✅ see below |
-| Plenoptic, Ambience, Alchemy | — | not yet (original shown) |
+| Ambience | `Assault_Resolution`'s size (256×192 by default) | ✅ see below |
+| Plenoptic, Alchemy | — | not yet (original shown) |
 
 ### Battery
 
 Battery is a feedback picture: each frame the previous one is moved through the movement's map, effects are
 drawn on it, and a blur fades it. Enhanced, the picture is at the window's native size and everything else stays
-in *logical* pixels (`battery/hi.rs`): a surface of the window's shape that is as large as the chosen resolution
-at that shape, `k` native pixels to a logical one.
+in *logical* pixels (`wmp/hires.rs`, shared with Ambience; `battery/hi.rs`): a surface of the window's shape that
+is as large as the chosen resolution at that shape (both sides even, as every original size is: the formulas
+centre on `w − cx`), `k` native pixels to a logical one.
 
 - **Movements:** each native pixel's source comes from the class's formula at that pixel's logical position, at
   full precision, and is sampled between pixels. The original truncates every source position towards zero,
@@ -58,6 +60,27 @@ at that shape, `k` native pixels to a logical one.
   `CJDar`'s and `CGalaxy`'s arcs give a vertical offset its real angle.
 - The surfaces are made again (cleared) when the window's size changes. About 17 ms a frame at 1920×1080; a stock
   preset's map is built when it is chosen (~50–80 ms once).
+
+### Ambience
+
+The same scheme as Battery (`ambience/hi.rs`), with one difference in the maps:
+
+- **Maps:** the original's integer map is built on the logical surface, and each native pixel moves by the
+  displacement of the logical pixels round it, interpolated between their centres (`hires::upsample`), except
+  across seams (neighbours more than 1.5 pixels apart: a lens's edge, the identity's border). Ambience's look
+  depends on its truncations' coherent part (whole sectors moving a pixel more): it is what draws Warp's spiral
+  arms, Bubble's spokes and Water's streaks, which full-precision maps lose. Their pixel-to-pixel noise averages
+  out. (Battery keeps full-precision maps: CSwirlShift's per-pixel jitter would read as seams everywhere.)
+- **Two sizes:** amplitudes, radii, scope offsets from the centre, the map builders' scales (pulls, the lens, the
+  twist, Thingus's rings), Niagara's drip size and Drain's fans from the reference size (`Geom::sw`, `sh`); the
+  centre, the edges, the scopes' span and the fans of Windmill, X Marks the Spot and Thingus (a window wide) from
+  the logical surface.
+- **Shapes:** scopes, circles, curves and drips as smooth lines `k` wide through the samples at full precision;
+  dots round; sparks, edge pixels and Drain's grid whole logical pixels. The blur repeats the edges (the original
+  leaves its border unblurred).
+- **Same choices:** the original's `rand()` calls (sparks counted on the reference area, Niagara's random edge
+  pixels drawn on the reference size and spread over the surface), so Random picks the original's presets
+  (test `enhanced_keeps_the_rand_stream`). About 18 ms a frame at 1920×1080.
 
 ## Alchemy (mpvis.dll)
 

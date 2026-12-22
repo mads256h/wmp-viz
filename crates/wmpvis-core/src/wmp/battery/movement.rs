@@ -6,6 +6,7 @@
 
 use super::engine::Engine;
 use super::hi::Hi;
+use crate::wmp::hires::trunc_mean;
 use crate::x87::{fcos, fpatan, fsin, fsin_fcos, ftol};
 use crate::{MsvcRand, Rand};
 
@@ -1020,10 +1021,4 @@ impl Movement {
             }
         }
     }
-}
-
-/// What truncating `v` towards zero gives on average over its fraction: `v` moved
-/// half a pixel towards zero, and nothing within half a pixel of it.
-fn trunc_mean(v: f64) -> f64 {
-    v.signum() * (v.abs() - 0.5).max(0.0)
 }

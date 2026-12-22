@@ -10,8 +10,12 @@
 //! Arithmetic follows the x87 code at 53-bit precision (`f64`).
 
 mod draw;
+mod hi;
 
 use draw::{Geom, INV255_F, INV256, PI_F, Surf, blur, warp};
+use hi::Map;
+
+use crate::wmp::hires::{Blur, Hi};
 
 use crate::surface::Surface;
 use crate::x87::{fcos, fpatan, fsin, ftol};
@@ -144,6 +148,15 @@ pub struct Ambience {
     /// The surfaces are created, and the preset initialised again, on the first
     /// `Render` (0x4b8bc658).
     created: bool,
+    /// Enhanced mode (see `hi`): the switch, the window's size, the geometry of the
+    /// resolution setting (scales are measured against it), the mode when the
+    /// surfaces are native, the native maps and the blur.
+    enhanced: bool,
+    window: (usize, usize),
+    reference: Geom,
+    hi: Option<Hi>,
+    fmaps: [Vec<[f32; 2]>; 2],
+    blur: Blur,
 }
 
 impl Default for Ambience {
@@ -177,7 +190,7 @@ impl Ambience {
             channels: 0,
             rng: MsvcRand::new(),
             time: 0,
-            g: Geom { w, h, cx: w / 2, cy: h / 2 },
+            g: Geom::new(w, h),
             a: Surf::new(w, h),
             b: Surf::new(w, h),
             ring: [0; 0x500],
@@ -209,6 +222,12 @@ impl Ambience {
             out: Surface::new(w as usize, h as usize),
             uninit: UNINIT_TABLE_BYTE,
             created: false,
+            enhanced: false,
+            window: (0, 0),
+            reference: Geom::new(w, h),
+            hi: None,
+            fmaps: [Vec::new(), Vec::new()],
+            blur: Blur::default(),
         };
         s.set_uninit_table_byte(UNINIT_TABLE_BYTE);
         // Constructor: palette from entry 0, a gentle fade table.
@@ -386,6 +405,9 @@ impl Ambience {
 
     /// 0x4b7237d2: a waveform from `x0` to `x1` around row `y`.
     fn scope(&mut self, y: i32, x0: i32, x1: i32, amp: i32, c: u8, wave: &[u8; 1024]) {
+        if self.hi.is_some() {
+            return self.scope_hi(y, x0, x1, amp, c, wave);
+        }
         let ampf = (amp as f64 * INV256) as f32 as f64;
         let base = y - (amp >> 1);
         let mut prev_y = ftol(wave[0] as f64 * ampf) + base;
@@ -416,6 +438,9 @@ impl Ambience {
     /// `cbase..=ctop` by level; alternate samples are dots and spokes unless
     /// `spokes` makes them all spokes.
     fn polar(&mut self, a: &Audio, amp: i32, base: i32, cbase: u8, ctop: u8, spokes: bool) {
+        if self.hi.is_some() {
+            return self.polar_hi(a, amp, base, cbase, ctop, spokes);
+        }
         let (cx, cy) = (self.g.cx, self.g.cy);
         let ar = (amp - base) as f32 as f64;
         let cr = (ctop as i32 - cbase as i32 + 1) as f32 as f64;
@@ -453,6 +478,9 @@ impl Ambience {
     /// 0x4b722fda: both channels as a closed curve of radius `off + R·level`,
     /// coloured `c0..c1` by level.
     fn curve(&mut self, a: &Audio, big_r: i32, off: i32, c0: u8, c1: u8) {
+        if self.hi.is_some() {
+            return self.curve_hi(a, big_r, off, c0, c1);
+        }
         let (cx, cy) = (self.g.cx, self.g.cy);
         let rf = big_r as f32 as f64;
         let span = c1.wrapping_sub(c0) as f64;
@@ -487,6 +515,10 @@ impl Ambience {
     /// 0x4b8b9f5d: a waveform along the segment, displaced across it.
     #[allow(clippy::too_many_arguments)]
     fn drip(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, amp: i32, col: u8, wave: &[u8; 1024]) {
+        if self.hi.is_some() {
+            let p = |v: i32| v as f64 + 0.5;
+            return self.drip_hi((p(x0), p(y0)), (p(x1), p(y1)), amp, col, wave);
+        }
         let (dxi, dyi) = (x1 - x0, y1 - y0);
         let (dx, dy) = (dxi as f64, dyi as f64);
         let th = fpatan(dy, dx).fadd(1.5707950592041016);
@@ -514,6 +546,9 @@ impl Ambience {
     /// 0x4b8ba8e5: `drip` across a diameter of length `len` at angle `ang`.
     #[allow(clippy::too_many_arguments)]
     fn fan(&mut self, ang: f32, len: i32, cx: i32, cy: i32, amp: i32, col: u8, wave: &[u8; 1024]) {
+        if self.hi.is_some() {
+            return self.fan_hi(ang as f64, len as f64, cx as f64 + 0.5, cy as f64 + 0.5, amp, col, wave);
+        }
         let opp = ang as f64 + PI_F as f64;
         let half = (len >> 1) as f64;
         let y1 = ftol(fsin(opp).fmul(half)) + cy;
@@ -525,7 +560,10 @@ impl Ambience {
 
     /// Windmill, X Marks the Spot, Thingus: `w·h·q` random plus-shaped sparks.
     fn sparks(&mut self, q: f64) {
-        let Geom { w, h, cx, cy } = self.g;
+        if self.hi.is_some() {
+            return self.sparks_hi(q);
+        }
+        let Geom { w, h, cx, cy, .. } = self.g;
         let n = || ftol((w * h) as f64 * q);
         let mut k = 0;
         while k < n() {
@@ -552,26 +590,33 @@ impl Ambience {
 
     /// Warp A into B with map `m`, then swap.
     fn warp_swap(&mut self, m: usize) {
+        if let Some(hi) = self.hi {
+            return self.warp_hi(m, hi);
+        }
         warp(&self.a, &mut self.b, &self.maps[m]);
         self.swap();
     }
 
     /// Blur A into B, then swap.
     fn blur_swap(&mut self) {
+        if let Some(hi) = self.hi {
+            return self.blur_hi(hi);
+        }
         blur(&self.a, &mut self.b, &self.ring);
         self.swap();
     }
 
     fn border(&mut self) {
         let t = self.tbl;
-        self.a.border_lut(&t);
+        self.border_lut(&t);
     }
 
     // --- presets --------------------------------------------------------------
 
     /// 0x4b639736: what `SetCurrentPreset` and Random's switch run.
     fn init(&mut self, preset: i32) {
-        let g = self.g;
+        // Map parameters are scales: from the reference geometry when enhanced.
+        let g = self.sg();
         let w = g.w as f64;
         let h = g.h as f64;
         match preset {
@@ -583,36 +628,36 @@ impl Ambience {
                 self.set_table(1, 0x7f, 4);
                 self.set_table(0x80, 0xfe, 2);
                 self.build_ring(true);
-                self.maps[0] = g.m1(0.07, 1.0);
+                self.set_map(0, Map::M1(0.07, 1.0));
             }
             2 => {
                 self.set_table(1, 0xfe, 1);
                 self.build_ring(false);
-                self.maps[0] = g.m2(-0.07, (w * 0.05f32 as f64) as f32);
+                self.set_map(0, Map::M2(-0.07, (w * 0.05f32 as f64) as f32));
             }
             3 => {
                 self.set_table(1, 0xfe, 2);
                 self.build_ring(true);
                 let b = (w * 0.05f32 as f64) as f32;
-                self.maps[0] = g.m2(0.04, b);
-                self.maps[1] = g.m2(-0.04, b);
+                self.set_map(0, Map::M2(0.04, b));
+                self.set_map(1, Map::M2(-0.04, b));
                 self.flag = true;
             }
             4 => {
                 self.set_table(1, 0xfe, 2);
                 self.build_ring(true);
-                self.maps[0] = g.m3(-0.05, (-(w * 0.01f32 as f64)) as f32);
+                self.set_map(0, Map::M3(-0.05, (-(w * 0.01f32 as f64)) as f32));
             }
             5 => {
                 self.set_table(1, 0xfe, 1);
                 self.build_ring(true);
-                self.maps[0] = g.m4(-0.005, (h * 0.1f32 as f64) as f32);
+                self.set_map(0, Map::M4(-0.005, (h * 0.1f32 as f64) as f32));
                 self.flag = true;
             }
             6 => {
                 self.set_table(1, 0xfe, 2);
                 self.build_ring(true);
-                self.maps[0] = g.m5(0.0);
+                self.set_map(0, Map::M5(0.0));
                 self.flag = true;
             }
             7 => {
@@ -620,20 +665,20 @@ impl Ambience {
                 self.tbl2 = self.tbl;
                 self.set_table(1, 0xfe, 1);
                 self.build_ring(true);
-                self.maps[0] = g.m6(-0.05);
-                self.maps[1] = g.m6(0.05);
+                self.set_map(0, Map::M6(-0.05));
+                self.set_map(1, Map::M6(0.05));
                 self.flag = true;
             }
             8 => {
                 self.set_table(1, 0xfe, 3);
                 self.build_ring(true);
-                self.maps[0] = g.m2(-0.03, (w * 0.04f32 as f64) as f32);
+                self.set_map(0, Map::M2(-0.03, (w * 0.04f32 as f64) as f32));
                 self.angle = 0.0;
             }
             9 => {
                 self.set_table(1, 0xfe, 5);
                 self.build_ring(false);
-                self.maps[0] = g.m7(ftol(h * 0.025), ftol(0.06 * h));
+                self.set_map(0, Map::M7(ftol(h * 0.025), ftol(0.06 * h)));
                 self.fall_stage = 0;
                 self.fall_pos = 0;
                 self.flag = true;
@@ -642,16 +687,16 @@ impl Ambience {
                 self.set_table(1, 0xfe, 2);
                 self.build_ring(true);
                 let n = ftol(h * 0.1f32 as f64);
-                self.maps[0] = g.m8(-0.08, 1.0, n);
-                self.maps[1] = g.m8(0.08, 1.0, n);
+                self.set_map(0, Map::M8(-0.08, 1.0, n));
+                self.set_map(1, Map::M8(0.08, 1.0, n));
                 self.flag = true;
             }
             11 => {
                 self.set_table(1, 0xfe, 2);
                 self.build_ring(true);
                 let b = (w * 0.01f32 as f64) as f32;
-                self.maps[0] = g.m2(0.03, b);
-                self.maps[1] = g.m2(-0.03, b);
+                self.set_map(0, Map::M2(0.03, b));
+                self.set_map(1, Map::M2(-0.03, b));
                 self.flag = true;
                 self.angle = f32::from_bits(0x3f490fd0);
             }
@@ -659,7 +704,7 @@ impl Ambience {
                 self.set_table(1, 0xfe, 0xff);
                 self.build_ring(false);
                 let k = if g.w > 500 { 0.005f32 } else { 0.01f32 };
-                self.maps[0] = g.m2(0.02, (-(w * k as f64)) as f32);
+                self.set_map(0, Map::M2(0.02, (-(w * k as f64)) as f32));
                 self.drain_grid = 0;
                 self.angle = 0.0;
                 self.drain_scale = 0.75;
@@ -669,7 +714,7 @@ impl Ambience {
                 self.set_table(1, 0xfe, 1);
                 self.build_ring(true);
                 self.angle = f32::from_bits(0x3f490fd0);
-                self.maps[0] = g.m9(0.2, (g.w >> 3) as f32);
+                self.set_map(0, Map::M9(0.2, (g.w >> 3) as f32));
             }
             _ => {}
         }
@@ -691,7 +736,11 @@ impl Ambience {
     }
 
     fn run(&mut self, preset: i32, a: &Audio) {
-        let Geom { w, h, cx, cy } = self.g;
+        let Geom { w, h, cx, cy, .. } = self.g;
+        // Sizes that set a scale (amplitudes, radii, offsets) come from `s`, positions
+        // from the surface (they are the same unless enhanced). `cy - (scy >> 1)` is
+        // the original's `cy >> 1`: cy is even at every resolution.
+        let Geom { cy: scy, cx: scx, .. } = self.sg();
         match preset {
             0 => self.random(a),
             // Swirl (0x4b8ba965).
@@ -699,19 +748,19 @@ impl Ambience {
                 self.pal_choose(13, 0);
                 if self.beat(a) {
                     self.a.fill(0xfe);
-                    self.a.frame(0x7f);
+                    self.frame(0x7f);
                 }
                 self.warp_swap(0);
-                self.polar(a, cx - (cx >> 2), cx >> 2, 1, 0x7f, false);
+                self.polar(a, scx - (scx >> 2), scx >> 2, 1, 0x7f, false);
                 self.blur_swap();
                 self.border();
-                self.scope(cy >> 1, 3, w - 4, cy >> 2, 0x7f, &a.wave[0]);
-                self.scope((cy >> 1) + cy, 3, w - 4, cy >> 2, 0x7f, &a.wave[1]);
+                self.scope(cy - (scy >> 1), 3, w - 4, scy >> 2, 0x7f, &a.wave[0]);
+                self.scope(cy + (scy >> 1), 3, w - 4, scy >> 2, 0x7f, &a.wave[1]);
             }
             // Warp (0x4b8bab15).
             2 => {
                 self.pal_choose(13, 13);
-                let r = cy >> 3;
+                let r = scy >> 3;
                 if self.beat(a) {
                     for off in [2, 4, 6] {
                         self.curve(a, r, r - off, 0xc8, 0xfe);
@@ -721,19 +770,19 @@ impl Ambience {
                 self.warp_swap(0);
                 self.blur_swap();
                 for (x, y) in [(cx, cy), (cx - 1, cy), (cx - 1, cy - 1), (cx, cy - 1)] {
-                    self.a.put(x, y, 1);
+                    self.put(x, y, 1);
                 }
                 self.border();
             }
             // Anon (0x4b8bacbc).
             3 => {
                 self.pal_choose(13, 13);
-                self.polar(a, cy >> 1, 0, 1, 0xfe, false);
+                self.polar(a, scy >> 1, 0, 1, 0xfe, false);
                 self.warp_swap(if self.flag { 1 } else { 0 });
-                self.scope(cy, 3, w - 4, cy >> 1, 0xfe, &a.wave[0]);
+                self.scope(cy, 3, w - 4, scy >> 1, 0xfe, &a.wave[0]);
                 if self.beat(a) {
-                    self.scope(cy + 2, 3, w - 4, cy >> 1, 0xfe, &a.wave[0]);
-                    self.scope(cy - 2, 3, w - 4, cy >> 1, 0xfe, &a.wave[0]);
+                    self.scope(cy + 2, 3, w - 4, scy >> 1, 0xfe, &a.wave[0]);
+                    self.scope(cy - 2, 3, w - 4, scy >> 1, 0xfe, &a.wave[0]);
                     self.flag = !self.flag;
                 }
                 self.blur_swap();
@@ -744,17 +793,17 @@ impl Ambience {
                 self.pal_choose(13, 13);
                 self.warp_swap(0);
                 if self.loud(a) {
-                    self.scope(cy, 3, w - 4, cy, 0xfe, &a.wave[0]);
+                    self.scope(cy, 3, w - 4, scy, 0xfe, &a.wave[0]);
                 }
                 if self.beat(a) {
-                    self.scope(cy + 2, 3, w - 4, cy, 0xfe, &a.wave[0]);
-                    self.scope(cy - 2, 3, w - 4, cy, 0xfe, &a.wave[0]);
+                    self.scope(cy + 2, 3, w - 4, scy, 0xfe, &a.wave[0]);
+                    self.scope(cy - 2, 3, w - 4, scy, 0xfe, &a.wave[0]);
                 }
                 self.blur_swap();
-                self.a.line(0, 0, w - 1, 0, 0xfe);
-                self.a.line(0, h - 1, w - 1, h - 1, 0xfe);
+                self.line(0, 0, w - 1, 0, 0xfe);
+                self.line(0, h - 1, w - 1, h - 1, 0xfe);
                 for x in [0, 1, 2, w - 1, w - 2, w - 3] {
-                    self.a.line(x, 0, x, h - 1, 0xfe);
+                    self.line(x, 0, x, h - 1, 0xfe);
                 }
             }
             // Water (0x4b7231fa).
@@ -768,8 +817,8 @@ impl Ambience {
                     }
                 }
                 let c = if self.flag { 0xfe } else { 0x7f };
-                self.scope(cy, 3, w - 4, cy >> 2, c, &a.wave[0]);
-                self.curve(a, cy - 1, 0, 0x7f, 0x7f);
+                self.scope(cy, 3, w - 4, scy >> 2, c, &a.wave[0]);
+                self.curve(a, scy - 1, 0, 0x7f, 0x7f);
                 self.warp_swap(0);
                 self.blur_swap();
                 self.border();
@@ -783,25 +832,25 @@ impl Ambience {
                         self.flag = !was;
                     }
                 }
-                self.curve(a, (cy >> 1) - (cy >> 3), 0, 0xfe, 0xfe);
-                self.curve(a, cy >> 3, 0, 1, 1);
+                self.curve(a, (scy >> 1) - (scy >> 3), 0, 0xfe, 0xfe);
+                self.curve(a, scy >> 3, 0, 1, 1);
                 self.warp_swap(0);
                 self.blur_swap();
-                self.a.frame(1);
+                self.frame(1);
             }
             // Dizzy (0x4b8bb1e5).
             7 => {
                 self.pal_choose(13, 13);
                 if self.beat(a) {
                     self.flag = !self.flag;
-                    self.a.line(0, 0, w - 1, 0, 0xfe);
-                    self.a.line(0, h - 1, w - 1, h - 1, 0xfe);
+                    self.line(0, 0, w - 1, 0, 0xfe);
+                    self.line(0, h - 1, w - 1, h - 1, 0xfe);
                 }
                 let t2 = self.tbl2;
-                self.a.border_lut(&t2);
-                self.scope(cy - (cy >> 1), 3, w - 4, cy - 2, 0xfe, &a.wave[0]);
-                self.scope(cy + (cy >> 1), 3, w - 4, cy - 2, 0xfe, &a.wave[1]);
-                self.polar(a, cy >> 2, 0, 1, 0xfe, false);
+                self.border_lut(&t2);
+                self.scope(cy - (scy >> 1), 3, w - 4, scy - 2, 0xfe, &a.wave[0]);
+                self.scope(cy + (scy >> 1), 3, w - 4, scy - 2, 0xfe, &a.wave[1]);
+                self.polar(a, scy >> 2, 0, 1, 0xfe, false);
                 self.warp_swap(if self.flag { 0 } else { 1 });
                 self.blur_swap();
             }
@@ -815,12 +864,12 @@ impl Ambience {
                     self.sparks(0.001);
                 }
                 let ang = self.angle;
-                self.fan(ang, w, cx, cy - (cy >> 2), cy >> 1, 0xfe, &a.wave[0]);
-                self.fan(ang, w, cx, cy + (cy >> 2), cy >> 1, 0xfe, &a.wave[1]);
+                self.fan(ang, w, cx, cy - (scy >> 2), scy >> 1, 0xfe, &a.wave[0]);
+                self.fan(ang, w, cx, cy + (scy >> 2), scy >> 1, 0xfe, &a.wave[1]);
                 self.angle = (self.angle as f64 + 0.005f32 as f64) as f32;
                 self.warp_swap(0);
                 self.blur_swap();
-                self.a.frame(1);
+                self.frame(1);
             }
             9 => self.niagara(a),
             // Blender (0x4b8bbace).
@@ -832,7 +881,7 @@ impl Ambience {
                 self.blur_swap();
                 self.warp_swap(if self.flag { 0 } else { 1 });
                 for y in [cy - 1, cy, cy + 1] {
-                    self.scope(y, 3, w - 4, cy >> 1, 0xfe, &a.wave[0]);
+                    self.scope(y, 3, w - 4, scy >> 1, 0xfe, &a.wave[0]);
                 }
             }
             // X Marks the Spot (0x4b8bbc0c).
@@ -860,11 +909,11 @@ impl Ambience {
                 }
                 if self.loud(a) {
                     let ang = self.angle;
-                    self.fan(ang, w, cx, cy, cy >> 1, 0xfe, &a.wave[0]);
+                    self.fan(ang, w, cx, cy, scy >> 1, 0xfe, &a.wave[0]);
                     let ang2 = (ang as f64 + 1.5707950592041016) as f32;
-                    self.fan(ang2, w, cx, cy, cy >> 1, 0xfe, &a.wave[1]);
+                    self.fan(ang2, w, cx, cy, scy >> 1, 0xfe, &a.wave[1]);
                 }
-                self.a.frame(1);
+                self.frame(1);
             }
             12 => self.drain(a),
             // Thingus (0x4b8bc324).
@@ -881,11 +930,11 @@ impl Ambience {
                 self.angle = (self.angle as f64 - 0.03f32 as f64) as f32;
                 if self.loud(a) {
                     let ang = self.angle;
-                    self.fan(ang, w, cx, cy, cy >> 1, 0xfe, &a.wave[0]);
+                    self.fan(ang, w, cx, cy, scy >> 1, 0xfe, &a.wave[0]);
                     let ang2 = (ang as f64 + 1.5707950592041016) as f32;
-                    self.fan(ang2, w, cx, cy, cy >> 1, 0xfe, &a.wave[1]);
+                    self.fan(ang2, w, cx, cy, scy >> 1, 0xfe, &a.wave[1]);
                 }
-                self.a.frame(1);
+                self.frame(1);
             }
             _ => {}
         }
@@ -894,9 +943,12 @@ impl Ambience {
     /// Niagara (0x4b8bb6af).
     fn niagara(&mut self, a: &Audio) {
         let Geom { w, h, .. } = self.g;
+        let s = self.sg();
         self.pal_choose(13, if self.flag { 13 } else { 0 });
         let bottom = h - 1;
-        let amp = (w >> 3) + 1;
+        let amp = (s.w >> 3) + 1;
+        // Random positions from the original's draws, spread over the surface.
+        let (fx, fy) = (w as f64 / s.w as f64, h as f64 / s.h as f64);
         let (d, e) = match self.fall_stage {
             0 => {
                 let e = self.fall_pos - h;
@@ -925,14 +977,14 @@ impl Ambience {
             }
             let n = self.rng.rand() % 10 + 1;
             for _ in 0..n {
-                let y = self.rng.rand() % h;
-                self.a.put(0, y, 0xfe);
-                let x = self.rng.rand() % w;
-                self.a.put(x, h - 1, 0xfe);
-                let x = self.rng.rand() % w;
-                self.a.put(x, h - 1, 0xfe);
-                let y = self.rng.rand() % h;
-                self.a.put(w - 1, y, 0xfe);
+                let y = (((self.rng.rand() % s.h) as f64) * fy) as i32;
+                self.put(0, y, 0xfe);
+                let x = (((self.rng.rand() % s.w) as f64) * fx) as i32;
+                self.put(x, h - 1, 0xfe);
+                let x = (((self.rng.rand() % s.w) as f64) * fx) as i32;
+                self.put(x, h - 1, 0xfe);
+                let y = (((self.rng.rand() % s.h) as f64) * fy) as i32;
+                self.put(w - 1, y, 0xfe);
             }
             if self.fall_stage == 2 {
                 if self.rng.rand() % 16 == 0 {
@@ -940,8 +992,8 @@ impl Ambience {
                     self.a.fill(c);
                 }
                 if self.rng.rand() % 4 == 0 {
-                    self.a.line(0, e, 0, bottom, 0xfe);
-                    self.a.line(w - 1, e, w - 1, bottom, 0xfe);
+                    self.line(0, e, 0, bottom, 0xfe);
+                    self.line(w - 1, e, w - 1, bottom, 0xfe);
                 }
                 if self.rng.rand() % 4 == 0 {
                     self.flag = !self.flag;
@@ -961,7 +1013,7 @@ impl Ambience {
 
     /// Down the Drain (0x4b8bbfa3).
     fn drain(&mut self, a: &Audio) {
-        let Geom { w, h, cx, cy } = self.g;
+        let Geom { w, h, cx, cy, .. } = self.g;
         self.pal_choose(13, 13);
         let (lo, hi, d) = (-0.75f32, 0.75f32, 0.01f32 as f64);
         if self.beat(a) {
@@ -985,22 +1037,23 @@ impl Ambience {
         self.warp_swap(0);
         let ang = self.angle;
         let ang2 = (ang as f64 + 1.5707950592041016) as f32;
-        let k = cy as f64 * self.drain_scale as f64;
+        let s = self.sg();
+        let k = s.cy as f64 * self.drain_scale as f64;
         let t1 = ftol(fsin(ang as f64).fmul(k));
         let t2 = ftol(fcos(ang as f64).fmul(k));
-        self.fan(ang2, h, w - t2 - cx, h - t1 - cy, cy >> 2, 0xfe, &a.wave[0]);
-        self.fan(ang2, h, t2 - cx + w, t1 - cy + h, cy >> 2, 0xfe, &a.wave[1]);
+        self.fan(ang2, s.h, w - t2 - cx, h - t1 - cy, s.cy >> 2, 0xfe, &a.wave[0]);
+        self.fan(ang2, s.h, t2 - cx + w, t1 - cy + h, s.cy >> 2, 0xfe, &a.wave[1]);
         self.border();
         if self.drain_grid != 0 {
             let mut x = 25;
             while x < w - 2 {
                 let mut y = 25;
                 while y < h - 2 {
-                    self.a.put(x - 1, y, 0xfe);
-                    self.a.put(x + 1, y, 0xfe);
-                    self.a.put(x, y, 0xfe);
-                    self.a.put(x, y - 1, 0xfe);
-                    self.a.put(x, y + 1, 0xfe);
+                    self.put(x - 1, y, 0xfe);
+                    self.put(x + 1, y, 0xfe);
+                    self.put(x, y, 0xfe);
+                    self.put(x, y - 1, 0xfe);
+                    self.put(x, y + 1, 0xfe);
                     y += 25;
                 }
                 x += 25;
@@ -1010,7 +1063,34 @@ impl Ambience {
         self.angle = (self.angle as f64 + d) as f32;
     }
 
+    /// The enhanced mode the window asks for, if enhanced.
+    fn wanted_hi(&self) -> Option<Hi> {
+        let (ww, wh) = self.window;
+        let r = self.reference;
+        (self.enhanced && ww > 0 && wh > 0).then(|| Hi::fit(ww as i32, wh as i32, (r.w, r.h)).2)
+    }
+
+    /// The surfaces at the reference size, or enhanced at the window's.
+    fn make_surfaces(&mut self, hi: Option<Hi>) {
+        let r = self.reference;
+        let (w, h, (nw, nh)) = match hi {
+            Some(hi) => {
+                let (w, h, _) = Hi::fit(hi.nw, hi.nh, (r.w, r.h));
+                (w, h, (hi.nw, hi.nh))
+            }
+            None => (r.w, r.h, (r.w, r.h)),
+        };
+        self.hi = hi;
+        self.g = Geom { sw: r.w, sh: r.h, ..Geom::new(w, h) };
+        self.a = Surf::new(nw, nh);
+        self.b = Surf::new(nw, nh);
+        self.out = Surface::new(nw as usize, nh as usize);
+    }
+
     fn present(&mut self, fill: bool) {
+        if let Some(hi) = self.hi {
+            return self.present_hi(fill, hi);
+        }
         let (w, h) = (self.g.w as usize, self.g.h as usize);
         let rgb = |e: [u8; 3]| (e[0] as u32) << 16 | (e[1] as u32) << 8 | e[2] as u32;
         let px1 = rgb(self.pal[1]);
@@ -1030,10 +1110,14 @@ impl Visualization for Ambience {
 
     /// `Render` (0x4b724a07).
     fn render(&mut self, levels: &TimedLevel) {
-        if !self.created {
+        let want = self.wanted_hi();
+        if !self.created || want != self.hi {
             // Creating the surfaces (0x4b63b198) fills both with index 1, then
             // initialises the preset again.
             self.created = true;
+            if want != self.hi || want.is_some() {
+                self.make_surfaces(want);
+            }
             self.a.fill(1);
             self.b.fill(1);
             self.init(self.preset);
@@ -1056,7 +1140,7 @@ impl Visualization for Ambience {
                 self.stop_frames -= 1;
                 if self.stop_frames > 0 {
                     self.blur_swap();
-                    self.a.frame(1);
+                    self.frame(1);
                     self.present(false);
                 } else {
                     self.present(true);
@@ -1074,11 +1158,67 @@ impl Visualization for Ambience {
         &PRESETS
     }
 
+    fn resize(&mut self, width: usize, height: usize) {
+        self.window = (width, height);
+    }
+
+    /// Enhanced Ambience: see `hi`. The surfaces are made again (filled with 1, the
+    /// preset initialised) when the mode or, enhanced, the window's size changes.
+    fn set_enhanced(&mut self, on: bool) -> bool {
+        self.enhanced = on;
+        true
+    }
+
+    fn enhanced(&self) -> bool {
+        self.enhanced
+    }
+
     fn current_preset(&self) -> usize {
         self.preset as usize
     }
 
     fn select_preset(&mut self, index: usize) -> bool {
         i32::try_from(index).is_ok_and(|i| self.set_preset(i))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Enhanced mode makes the original's `rand()` calls, frame by frame, so Random
+    /// picks the same presets at the same moments whatever the window's shape.
+    #[test]
+    fn enhanced_keeps_the_rand_stream() {
+        let mk = || {
+            let mut a = Ambience::with_rand_state(99);
+            a.set_time(1234);
+            a.media_info(2);
+            a.set_preset(0);
+            a
+        };
+        let mut orig = mk();
+        let mut enh = [(480, 270), (300, 540)].map(|(w, h)| {
+            let mut a = mk();
+            a.resize(w, h);
+            a.set_enhanced(true);
+            a
+        });
+        let mut lv = TimedLevel { state: PlayState::Playing, ..Default::default() };
+        let mut r = MsvcRand::with_seed(7);
+        for f in 0..3000 {
+            for c in 0..2 {
+                for i in 0..1024 {
+                    lv.frequency[c][i] = (r.rand() % 256) as u8 >> (i / 128);
+                    lv.waveform[c][i] = (128 + r.rand() % 120 - 60) as u8;
+                }
+            }
+            orig.render(&lv);
+            for a in &mut enh {
+                a.render(&lv);
+                assert_eq!(orig.rng.state(), a.rng.state(), "{:?}, frame {f}", a.window);
+                assert_eq!(orig.rnd_preset, a.rnd_preset);
+            }
+        }
     }
 }

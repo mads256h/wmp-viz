@@ -5,6 +5,7 @@ pub mod ambience;
 pub mod bars;
 pub mod battery;
 pub mod dib;
+pub(crate) mod hires;
 pub mod particle;
 pub mod plenoptic;
 pub mod spikes;
