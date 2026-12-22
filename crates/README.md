@@ -34,10 +34,11 @@ playing (`crates/wmpvis-app/src/capture.rs`):
 | macOS | CoreAudio loopback on the default output device (macOS 14.6+) | untested |
 
 It renders at a fixed 30 fps (`--fps`), like the web page, and turns PCM into
-`TimedLevel`s with `wmpvis_core::analysis` (the Web Audio `AnalyserNode`
-algorithm, so both hosts feed the same data; WMP's own analysis is still to be
-reverse engineered). Visualizations only render while audio arrives, like WMP
-when paused. Keys: V next visualization, F / F11 / double click fullscreen,
+`TimedLevel`s with WMP9's own analysis (`wmpvis_core::live` over the bit-exact
+port in `wmpvis_core::sa`): captured at 44.1 kHz when the device allows, as
+16-bit PCM in one-hop buffers, newest frame first. Without new audio the state
+is paused, and the frame holds, as in WMP. Keys: V next visualization, P next
+preset, R next render size (Battery), F / F11 / double click fullscreen,
 Esc leave fullscreen, Q quit. `--verbose` prints what the visualization is fed;
 `--effects 0,4` limits Alchemy to some effects (here Shift + SuperStar), like the harness option.
 

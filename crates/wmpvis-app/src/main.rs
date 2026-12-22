@@ -18,8 +18,8 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
 use wmpvis_core::alchemy::Alchemy;
-use wmpvis_core::analysis::Analyser;
 use wmpvis_core::debug::Scope;
+use wmpvis_core::live::LiveAnalyzer;
 use wmpvis_core::wmp::{Ambience, Bars, Battery, Particle, Plenoptic, Spikes};
 use wmpvis_core::{PlayState, TimedLevel, Visualization};
 
@@ -40,6 +40,8 @@ usage: wmpvis [options]
                     0 Shift, 3 WonderWave, 4 SuperStar, 5 BassBounce, 6 AtomBalls). A debugging aid
   --bass-bounce     enhancement: zoom in on the bass as Alchemy's BassBounce intended (WMP9 never
                     showed it; see docs/re/alchemy-bassbounce.md)
+  --fixed-bins      enhancement: spectrum bins 21.5 Hz apart whatever the sample rate (WMP gave
+                    every visualization bins of rate/2048 Hz; see docs/re/enhancements.md)
   --fps F           render rate (default 30)
   --mic             capture the default input device instead of what is playing
   --device TEXT     capture the first input device whose name or id contains TEXT
@@ -143,6 +145,9 @@ struct Options {
     resolution: Option<usize>,
     /// Enhancement: apply BassBounce's zoom, which the original never showed.
     bass_bounce: bool,
+    /// Enhancement: the spectrum at fixed 44.1 kHz bin spacing (the DMO's spectrum
+    /// A) instead of the rate-dependent one WMP gave every visualization.
+    fixed_bins: bool,
     fps: f64,
     source: Source,
     verbose: bool,
@@ -155,6 +160,7 @@ fn parse_args() -> Result<Option<Options>, String> {
         effects: None,
         preset: 0,
         resolution: None,
+        fixed_bins: false,
         bass_bounce: false,
         fps: 30.0,
         source: Source::Playback,
@@ -179,6 +185,7 @@ fn parse_args() -> Result<Option<Options>, String> {
             }
             "--seed" => o.seed = Some(value()?.parse().map_err(|_| "bad --seed")?),
             "--bass-bounce" => o.bass_bounce = true,
+            "--fixed-bins" => o.fixed_bins = true,
             "--preset" => o.preset = value()?.parse().map_err(|_| "bad --preset")?,
             "--resolution" => o.resolution = Some(value()?.parse().ok().filter(|&r| r <= 2).ok_or("bad --resolution")?),
             "--effects" => {
@@ -223,9 +230,10 @@ struct App {
     capture: Result<Capture, String>,
     vis: Box<dyn Visualization>,
     kind: VisKind,
-    analyser: Analyser,
+    /// WMP's analysis, fed with the captured audio.
+    live: Option<LiveAnalyzer>,
     levels: TimedLevel,
-    samples: [Vec<f32>; 2],
+    samples: Vec<f32>,
     frames_seen: u64,
     /// When audio last arrived.
     last_audio: Option<Instant>,
@@ -241,10 +249,25 @@ struct App {
 impl App {
     fn new(options: Options) -> Self {
         let capture = Capture::open(&options.source);
-        match &capture {
-            Ok(c) => eprintln!("capturing {} at {} Hz", c.description, c.sample_rate),
-            Err(e) => eprintln!("audio capture failed: {e}"),
-        }
+        let live = match &capture {
+            Ok(c) => {
+                eprintln!("capturing {} at {} Hz, {} channel(s)", c.description, c.sample_rate, c.channels);
+                match LiveAnalyzer::new(c.sample_rate, c.channels) {
+                    Ok(mut l) => {
+                        l.variable_freq_step = options.fixed_bins;
+                        Some(l)
+                    }
+                    Err(e) => {
+                        eprintln!("WMP's analysis cannot take this format: {e:?}");
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("audio capture failed: {e}");
+                None
+            }
+        };
         let kind = options.vis;
         let mut vis = kind.create(options.seed.unwrap_or_else(time_seed), options.effects, options.preset);
         if let Some(r) = options.resolution {
@@ -254,9 +277,9 @@ impl App {
             vis,
             kind,
             capture,
-            analyser: Analyser::new(),
+            live,
             levels: TimedLevel::default(),
-            samples: [Vec::new(), Vec::new()],
+            samples: Vec::new(),
             frames_seen: 0,
             last_audio: None,
             fresh_ticks: 0,
@@ -289,19 +312,24 @@ impl App {
         // delivering (nothing plays and the sink suspends) the picture holds.
         // Audio arrives in chunks, so "playing" means "arrived recently".
         if let Ok(c) = &self.capture {
-            let seen = c.latest(&mut self.samples);
+            let seen = c.take(&mut self.samples);
             if seen != self.frames_seen {
                 self.frames_seen = seen;
                 self.last_audio = Some(Instant::now());
                 self.fresh_ticks += 1;
             }
+            if let Some(live) = &mut self.live {
+                live.push(&self.samples);
+            }
         }
         let playing = self.last_audio.is_some_and(|t| t.elapsed() < Duration::from_millis(500));
-        if playing {
-            self.analyser.analyse([&self.samples[0], &self.samples[1]], &mut self.levels);
-        }
-        self.levels.state = if playing { PlayState::Playing } else { PlayState::Paused };
-        self.levels.time_stamp = (self.frame as f64 * 10_000_000.0 / self.options.fps) as i64;
+        let state = if playing { PlayState::Playing } else { PlayState::Paused };
+        // Like WMP's host: the analyser's frame at the clock, or silence (stopped)
+        // while it has none yet.
+        self.levels = match &mut self.live {
+            Some(live) => live.levels(state),
+            None => TimedLevel { state, ..TimedLevel::default() },
+        };
         if let Some(g) = &self.gfx {
             let size = g.window.inner_size();
             self.vis.resize(size.width as usize, size.height as usize);
@@ -317,12 +345,11 @@ impl App {
         let wave_peak = l.waveform.iter().flatten().map(|&v| (v as i32 - 128).abs()).max().unwrap_or(0);
         let (bin, peak) =
             l.frequency[0].iter().enumerate().rev().max_by_key(|&(_, v)| *v).map(|(i, &v)| (i, v)).unwrap();
-        let rate = self.capture.as_ref().map(|c| c.sample_rate).unwrap_or(0);
         eprintln!(
             "frame {} {:?}: waveform peak {wave_peak}/128, spectrum peak {peak} at bin {bin} (~{} Hz), audio frames {}, {} of the last {} ticks had new audio",
             self.frame,
             l.state,
-            bin as u64 * rate as u64 / wmpvis_core::analysis::FFT_SIZE as u64,
+            self.live.as_ref().map_or(0, |l| l.bin_hz(bin) as u64),
             self.frames_seen,
             std::mem::take(&mut self.fresh_ticks),
             (self.options.fps as u64).max(1),

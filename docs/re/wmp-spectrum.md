@@ -1,7 +1,8 @@
 # WMP9 audio analysis: the Spectrum Analyzer DMO (wmp.dll)
 
 Ported bit for bit as `wmpvis_core::sa` (16- and 8-bit PCM, 1–2 channels), verified against the DLL with
-`harness/run_sa.sh` + `sadiff` (see "Harness"). `wmp.dll` 9.00.00.4503, image base 0x4b5b0000, no PDB, BBT-optimized: functions are split into
+`harness/run_sa.sh` + `sadiff` (see "Harness"). `wmpvis_core::live` feeds it captured audio for the native app
+(see "Live hosts"). `wmp.dll` 9.00.00.4503, image base 0x4b5b0000, no PDB, BBT-optimized: functions are split into
 hot and cold blocks scattered over `.text`, so follow jumps rather than reading linearly. Addresses are VAs.
 
 ## How the player gets its `TimedLevel`
@@ -161,6 +162,21 @@ The latency the player sets is not known: the DMO starts at 0 and nothing in the
 setter. It may come from the player core (the method is only reached through the vtable). A breakpoint on
 0x4b7e1b4e in a real WMP9 would settle it.
 
+## Live hosts (`wmpvis_core::live`)
+
+A capturing host hears the audio only as it plays, while the DMO saw it ahead of the speakers. `LiveAnalyzer`:
+- converts the samples to 16-bit PCM (what decoders handed WMP), 1 or 2 channels as captured;
+- passes them in buffers of exactly one hop, a whole number of hops, so a frame comes every hop with a
+  contiguous window (as with 100 ms buffers, with less delay);
+- sets the clock to the start of the newest complete window, so `GetTimedLevel` returns the newest frame and
+  the frame (and its timestamp) holds while no audio arrives;
+- passes flag 0 (spectrum B), as WMP's host did for every WMP9 visualization: their capabilities are 0
+  (Alchemy, Bars, Spikes, Particle) or 3 (Ambience, Battery, Plenoptic), never `EFFECT_VARIABLEFREQSTEP` (4).
+
+The native app asks the sound server for 44.1 kHz, the rate most music (and so the DMO) ran at, and falls back
+to the device's rate. The levels are the DMO's for that audio; they show about a window (46 ms) plus up to a hop
+later than in WMP, whose window began at the sound being heard.
+
 ## Harness
 
 `harness/sa_harness.c`, run by `harness/run_sa.sh OUTDIR PCM [--rate --channels --bits --chunk A[,B...]]`:
@@ -184,7 +200,8 @@ between `ProcessOutput` and the next fetch). Mutation testing catches every chan
 the mono copy, the state handling, the latency check and the empty-list result.
 
 Verified identical: 44.1/48/22.05/11.025/8/32/96 kHz, mono, 8-bit, 8-bit mono 48 kHz, buffer sizes 1000, 2048,
-3996, 4410, 16000, 12346 bytes, 1 MB, and two cycling patterns of mixed sizes. Mutation testing catches the in-place
+3996, 4410, 16000, 12346 bytes, 1 MB, two cycling patterns of mixed sizes, and the one-hop buffers the live
+host uses (`sa-hop44`, `sa-hop48`, `sa-hop44m`: 5880, 6400 and 2940 bytes; one frame per hop). Mutation testing catches the in-place
 window, frame-1 duplication, pending skip and its timestamp (needs mixed buffer sizes), time rebase, B's start bin,
 8-bit waveform offset, the `rem` carry, the resampling overrun, and each FFT rounding point. Survivors are changes
 of an ulp or so in the tables, the power sum or the accumulator, which rarely move a value across an 11-bit
