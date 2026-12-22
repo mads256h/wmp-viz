@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, FromSample, Host, SampleFormat, SizedSample, Stream, StreamConfig};
-use wmpvis_core::analysis::FFT_SIZE;
 
 /// Where to capture from.
 #[derive(Clone, Debug)]
@@ -24,31 +23,26 @@ pub enum Source {
     Named(String),
 }
 
-/// The latest samples of up to two channels.
-struct Ring {
-    data: [Vec<f32>; 2],
-    pos: usize,
-    /// Total frames received, to tell whether audio is flowing.
+/// Samples not yet taken by the render loop: interleaved, one or two channels.
+struct Queue {
+    data: Vec<f32>,
+    /// Total sample frames received, to tell whether audio is flowing.
     frames: u64,
 }
 
-const RING_LEN: usize = 4 * FFT_SIZE;
-
-impl Ring {
-    fn push(&mut self, left: f32, right: f32) {
-        self.data[0][self.pos] = left;
-        self.data[1][self.pos] = right;
-        self.pos = (self.pos + 1) % RING_LEN;
-        self.frames += 1;
-    }
-}
+/// The rate WMP's analysis usually saw: most music is 44.1 kHz, and the DMO sat
+/// before the mixer. The sound server resamples if the device runs at another rate.
+const PREFERRED_RATE: u32 = 44_100;
 
 pub struct Capture {
     _stream: Stream,
-    ring: Arc<Mutex<Ring>>,
+    ring: Arc<Mutex<Queue>>,
     error: Arc<Mutex<Option<String>>>,
     pub description: String,
     pub sample_rate: u32,
+    /// 1 or 2: a mono device stays mono, as a mono file did in WMP; more channels
+    /// are cut to the first two.
+    pub channels: u16,
 }
 
 impl Capture {
@@ -68,7 +62,7 @@ impl Capture {
         }
         .map_err(|e| format!("{description}: {e}"))?;
         let mut config: StreamConfig = supported.config();
-        let ring = Arc::new(Mutex::new(Ring { data: [vec![0.0; RING_LEN], vec![0.0; RING_LEN]], pos: 0, frames: 0 }));
+        let ring = Arc::new(Mutex::new(Queue { data: Vec::new(), frames: 0 }));
         let error = Arc::new(Mutex::new(None));
         let open = |config: &StreamConfig| match supported.sample_format() {
             SampleFormat::F32 => build::<f32>(&device, config, &ring, &error),
@@ -79,35 +73,42 @@ impl Capture {
             SampleFormat::F64 => build::<f64>(&device, config, &ring, &error),
             f => Err(cpal::Error::with_message(cpal::ErrorKind::UnsupportedConfig, format!("sample format {f}"))),
         };
-        // Ask for ~10 ms buffers so the analysis window slides smoothly from
-        // frame to frame (servers otherwise deliver large chunks, e.g. PulseAudio's
-        // default record fragment); fall back to the device's default.
-        let default_buffer = config.buffer_size;
-        config.buffer_size = cpal::BufferSize::Fixed((config.sample_rate / 100).max(64));
-        let stream = match open(&config) {
-            Ok(s) => s,
-            Err(_) => {
-                config.buffer_size = default_buffer;
-                open(&config).map_err(|e| format!("{description}: {e}"))?
+        // Ask for 44.1 kHz and ~10 ms buffers, so frames arrive steadily (servers
+        // otherwise deliver large chunks, e.g. PulseAudio's default record fragment);
+        // fall back to the device's own rate, then to its default buffers.
+        let (default_rate, default_buffer) = (config.sample_rate, config.buffer_size);
+        let mut attempts = Vec::new();
+        for rate in [PREFERRED_RATE, default_rate] {
+            attempts.push((rate, cpal::BufferSize::Fixed((rate / 100).max(64))));
+        }
+        attempts.push((default_rate, default_buffer));
+        let mut stream = None;
+        let mut last_error = None;
+        for (rate, buffer) in attempts {
+            config.sample_rate = rate;
+            config.buffer_size = buffer;
+            match open(&config) {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(e) => last_error = Some(e),
             }
-        };
+        }
+        let stream = stream.ok_or_else(|| format!("{description}: {}", last_error.unwrap()))?;
         stream.play().map_err(|e| format!("{description}: {e}"))?;
-        Ok(Self { _stream: stream, ring, error, description, sample_rate: config.sample_rate })
+        let channels = config.channels.min(2);
+        Ok(Self { _stream: stream, ring, error, description, sample_rate: config.sample_rate, channels })
     }
 
-    /// Copies the latest [`FFT_SIZE`] frames of each channel, oldest first.
-    /// Returns the number of frames received so far.
-    pub fn latest(&self, out: &mut [Vec<f32>; 2]) -> u64 {
-        let ring = self.ring.lock().unwrap();
-        for (ch, o) in out.iter_mut().enumerate() {
-            o.resize(FFT_SIZE, 0.0);
-            let start = (ring.pos + RING_LEN - FFT_SIZE) % RING_LEN;
-            let (a, b) = ring.data[ch].split_at(start);
-            let first = b.len().min(FFT_SIZE);
-            o[..first].copy_from_slice(&b[..first]);
-            o[first..].copy_from_slice(&a[..FFT_SIZE - first]);
-        }
-        ring.frames
+    /// Moves the samples received since the last call into `out` (interleaved,
+    /// [`channels`](Self::channels) per frame). Returns the number of sample
+    /// frames received so far.
+    pub fn take(&self, out: &mut Vec<f32>) -> u64 {
+        let mut q = self.ring.lock().unwrap();
+        out.clear();
+        std::mem::swap(out, &mut q.data);
+        q.frames
     }
 
     /// The last stream error, if any.
@@ -119,7 +120,7 @@ impl Capture {
 fn build<T>(
     device: &Device,
     config: &StreamConfig,
-    ring: &Arc<Mutex<Ring>>,
+    ring: &Arc<Mutex<Queue>>,
     error: &Arc<Mutex<Option<String>>>,
 ) -> Result<Stream, cpal::Error>
 where
@@ -127,16 +128,22 @@ where
     f32: FromSample<T>,
 {
     let channels = config.channels as usize;
+    let keep = channels.min(2);
+    // Two seconds at most, should the render loop stall.
+    let cap = 2 * config.sample_rate as usize * keep;
     let ring = ring.clone();
     let error = error.clone();
     device.build_input_stream::<T, _, _>(
         *config,
         move |data, _| {
-            let mut ring = ring.lock().unwrap();
+            let mut q = ring.lock().unwrap();
             for frame in data.chunks_exact(channels) {
-                let left = frame[0].to_sample::<f32>();
-                let right = if channels > 1 { frame[1].to_sample::<f32>() } else { left };
-                ring.push(left, right);
+                q.data.extend(frame[..keep].iter().map(|s| s.to_sample::<f32>()));
+                q.frames += 1;
+            }
+            if q.data.len() > cap {
+                let excess = q.data.len() - cap;
+                q.data.drain(..excess);
             }
         },
         move |e| *error.lock().unwrap() = Some(e.to_string()),
