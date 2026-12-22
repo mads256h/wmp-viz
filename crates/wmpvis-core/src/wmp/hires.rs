@@ -1,0 +1,359 @@
+//! Enhanced mode for the 8-bit feedback visualizations (Battery, Ambience): the
+//! picture at the window's own resolution.
+//!
+//! Everything the visualization computes stays in *logical* pixels: a surface of the
+//! shape of the window, as large as the chosen resolution at that shape. The
+//! picture itself is `kx`×`ky` times larger (the native size), so what the original
+//! moves, draws and blurs by one pixel moves, draws and blurs by `k` here:
+//!
+//! - movement maps are computed per native pixel from the logical formulas at full
+//!   precision ([`trunc_mean`] standing in for their truncations), and sampled
+//!   between pixels ([`remap`]);
+//! - the blur spreads as far per frame as the original's 5-pixel cross does (a
+//!   Gaussian of the same variance, `0.4·k²` per axis), and fades the same ([`Blur`]);
+//! - shapes are anti-aliased lines `k` wide and round dots of a logical pixel's
+//!   area, in palette indices ([`Pen`]; the palettes are gradients).
+//!
+//! Logical coordinates come in two kinds. Pixel indices (integers, as the map
+//! formulas and edge lines use them) name a pixel whose centre is at `(x + 0.5)·k`.
+//! Positions the original truncates to a pixel (`ftol`) are points, at `x·k`.
+
+use crate::raster::{self, Bytes};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Hi {
+    /// The picture's (native) size.
+    pub nw: i32,
+    pub nh: i32,
+    /// Native pixels per logical pixel, across and down.
+    pub kx: f64,
+    pub ky: f64,
+    /// The reference size: what sizes that set a scale (a pull's strength, a wave's
+    /// period, an amplitude) are measured against, where the original measures them
+    /// against its surface. Sizes that mark the extent (the centre, the edges) are
+    /// the logical size's.
+    pub rw: i32,
+    pub rh: i32,
+}
+
+impl Hi {
+    /// The logical size and the mode for a `nw`×`nh` window, against a reference size
+    /// `rw`×`rh`: the reference scaled to fit, its longer side extended to the window's
+    /// shape. Both are even, as every original size is: the map formulas centre on
+    /// `w - cx`, which is `cx` only then.
+    pub fn fit(nw: i32, nh: i32, (rw, rh): (i32, i32)) -> (i32, i32, Hi) {
+        let k = (nw as f64 / rw as f64).min(nh as f64 / rh as f64);
+        let even = |v: f64| ((v * 0.5).round() as i32 * 2).max(8);
+        let (lw, lh) = (even(nw as f64 / k), even(nh as f64 / k));
+        (lw, lh, Hi { nw, nh, kx: nw as f64 / lw as f64, ky: nh as f64 / lh as f64, rw, rh })
+    }
+
+    /// The width of a logical pixel.
+    pub fn k(&self) -> f64 {
+        self.kx.min(self.ky)
+    }
+
+    /// The logical pixel index at native pixel `n`'s centre.
+    pub fn lx(&self, n: i32) -> f64 {
+        (n as f64 + 0.5) / self.kx - 0.5
+    }
+
+    pub fn ly(&self, n: i32) -> f64 {
+        (n as f64 + 0.5) / self.ky - 0.5
+    }
+
+    /// A native source position for a logical one (both pixel indices).
+    pub fn native(&self, x: f64, y: f64) -> [f32; 2] {
+        [((x + 0.5) * self.kx - 0.5) as f32, ((y + 0.5) * self.ky - 0.5) as f32]
+    }
+}
+
+/// What truncating `v` towards zero gives on average over its fraction: `v` moved
+/// half a pixel towards zero, and nothing within half a pixel of it. Where the
+/// original truncates a position this keeps its drift (half the motion of some
+/// movements) without its steps.
+pub(crate) fn trunc_mean(v: f64) -> f64 {
+    v.signum() * (v.abs() - 0.5).max(0.0)
+}
+
+/// The blur's 1-D kernel: a sampled Gaussian whose variance is `var` native pixels²,
+/// its weights summing to 1.
+fn kernel(var: f64) -> Vec<f32> {
+    let make = |s: f64| {
+        let r = (3.0 * s).ceil().max(1.0) as i32;
+        let w: Vec<f64> = (-r..=r).map(|i| (-(i * i) as f64 / (2.0 * s * s)).exp()).collect();
+        let sum: f64 = w.iter().sum();
+        w.into_iter().map(|v| v / sum).collect::<Vec<f64>>()
+    };
+    let variance = |w: &[f64]| {
+        let r = (w.len() / 2) as f64;
+        w.iter().enumerate().map(|(i, v)| (i as f64 - r).powi(2) * v).sum::<f64>()
+    };
+    // Sampling changes the variance a little at small sizes: find the σ that gives it.
+    let (mut lo, mut hi) = (0.05f64, var.sqrt() * 2.0 + 1.0);
+    for _ in 0..40 {
+        let mid = 0.5 * (lo + hi);
+        if variance(&make(mid)) < var {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    make(0.5 * (lo + hi)).into_iter().map(|v| v as f32).collect()
+}
+
+/// The blur at native size, and what it keeps between frames.
+#[derive(Default)]
+pub(crate) struct Blur {
+    /// Horizontal and vertical kernels, and the size they were made for.
+    kernels: Option<(Hi, Vec<f32>, Vec<f32>)>,
+    /// The intermediate rows.
+    tmp: Vec<f32>,
+}
+
+impl Blur {
+    /// Each pixel of `dst` the average of `src` round it (the original's 5-pixel cross
+    /// scaled by `k`: a Gaussian of variance 0.4·k² per axis), rounded down as its
+    /// `sum / 5` is on average, then through `ring`. The edges wrap round (`wrap`,
+    /// as Battery's do) or repeat.
+    pub fn run(&mut self, hi: Hi, src: &[u8], dst: &mut [u8], ring: &[u8; 0x500], wrap: bool) {
+        if self.kernels.as_ref().is_none_or(|(k, _, _)| *k != hi) {
+            self.kernels = Some((hi, kernel(0.4 * hi.kx * hi.kx), kernel(0.4 * hi.ky * hi.ky)));
+        }
+        let (_, kh, kv) = self.kernels.as_ref().expect("made");
+        let (w, h) = (hi.nw as usize, hi.nh as usize);
+        self.tmp.resize(w * h, 0.0);
+        let tmp = &mut self.tmp;
+        let edge = |i: isize, n: usize| {
+            if wrap { i.rem_euclid(n as isize) as usize } else { i.clamp(0, n as isize - 1) as usize }
+        };
+        // Across, a tap at a time over the whole row.
+        let rh = kh.len() / 2;
+        let mut row = vec![0f32; w + 2 * rh];
+        for y in 0..h {
+            let s = &src[y * w..][..w];
+            for (r, &v) in row[rh..rh + w].iter_mut().zip(s) {
+                *r = v as f32;
+            }
+            for i in 0..rh {
+                row[i] = s[edge(i as isize - rh as isize, w)] as f32;
+                row[rh + w + i] = s[edge((w + i) as isize, w)] as f32;
+            }
+            let t = &mut tmp[y * w..][..w];
+            t.fill(0.0);
+            for (j, &k) in kh.iter().enumerate() {
+                for (a, &v) in t.iter_mut().zip(&row[j..][..w]) {
+                    *a += k * v;
+                }
+            }
+        }
+        // Down.
+        let rv = kv.len() / 2;
+        let mut acc = vec![0f32; w];
+        for y in 0..h {
+            acc.fill(0.1);
+            for (j, &k) in kv.iter().enumerate() {
+                let yy = edge(y as isize + j as isize - rv as isize, h);
+                for (a, &t) in acc.iter_mut().zip(&tmp[yy * w..][..w]) {
+                    *a += k * t;
+                }
+            }
+            for (d, &a) in dst[y * w..][..w].iter_mut().zip(&acc) {
+                *d = ring[(a as usize).min(255) * 5];
+            }
+        }
+    }
+}
+
+/// A movement at native size: every pixel of `dst` from its source position in
+/// `src`, between pixels; during a transition, `t` of the way from the old map's
+/// position to the new one's.
+pub(crate) fn remap(hi: Hi, src: &[u8], dst: &mut [u8], map: &[[f32; 2]], old: Option<(&[[f32; 2]], f32)>) {
+    let (w, h) = (hi.nw as usize, hi.nh as usize);
+    let (mx, my) = ((w - 1) as f32, (h - 1) as f32);
+    for (i, d) in dst.iter_mut().enumerate() {
+        let [mut x, mut y] = map[i];
+        if let Some((o, t)) = old {
+            let [ox, oy] = o[i];
+            x = ox + (x - ox) * t;
+            y = oy + (y - oy) * t;
+        }
+        let (x, y) = (x.clamp(0.0, mx), y.clamp(0.0, my));
+        let (x0, y0) = (x as usize, y as usize);
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+        let p = |x: usize, y: usize| src[y * w + x] as f32;
+        let top = p(x0, y0) + (p(x1, y0) - p(x0, y0)) * fx;
+        let bot = p(x0, y1) + (p(x1, y1) - p(x0, y1)) * fx;
+        *d = (top + (bot - top) * fy + 0.5) as u8;
+    }
+}
+
+/// A native map from the original's integer map on the `w`×`h` logical surface
+/// (`map[i]` the source pixel's index): each native pixel moves by the displacement
+/// of the logical pixels round it, interpolated between their centres (not across
+/// seams). The truncations' coherent part (whole regions moving a pixel more, which
+/// shapes some movements) stays; their pixel-to-pixel noise averages out.
+pub(crate) fn upsample(hi: Hi, w: i32, h: i32, map: &[i32]) -> Vec<[f32; 2]> {
+    let d: Vec<[f32; 2]> = map
+        .iter()
+        .enumerate()
+        .map(|(i, &m)| {
+            let (x, y) = (i as i32 % w, i as i32 / w);
+            [(m % w - x) as f32, (m / w - y) as f32]
+        })
+        .collect();
+    let at = |x: usize, y: usize| d[y * w as usize + x];
+    let cell = |p: f64, n: i32| {
+        let p = p.clamp(0.0, (n - 1) as f64);
+        let i = (p as usize).min(n as usize - 1);
+        (i, (i + 1).min(n as usize - 1), (p - i as f64) as f32)
+    };
+    let mut out = vec![[0.0f32; 2]; (hi.nw * hi.nh) as usize];
+    for ny in 0..hi.nh {
+        let y = hi.ly(ny);
+        let (y0, y1, fy) = cell(y, h);
+        for nx in 0..hi.nw {
+            let x = hi.lx(nx);
+            let (x0, x1, fx) = cell(x, w);
+            let q = [at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1)];
+            let spread = |c: usize| {
+                let (lo, hi) = q.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(v[c]), h.max(v[c])));
+                hi - lo
+            };
+            let [dx, dy] = if spread(0).max(spread(1)) > 1.5 {
+                // A seam (a map's edge, the identity's border): no blending across it.
+                q[(fx >= 0.5) as usize + 2 * (fy >= 0.5) as usize]
+            } else {
+                let lerp = |a: [f32; 2], b: [f32; 2], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                lerp(lerp(q[0], q[1], fx), lerp(q[2], q[3], fx), fy)
+            };
+            out[(ny * hi.nw + nx) as usize] = hi.native(x + dx as f64, y + dy as f64);
+        }
+    }
+    out
+}
+
+/// Drawing on a native picture in logical coordinates, `w`×`h` logical pixels.
+pub(crate) struct Pen<'a> {
+    pub hi: Hi,
+    pub w: i32,
+    pub h: i32,
+    pub px: &'a mut [u8],
+}
+
+impl Pen<'_> {
+    pub fn bytes(&mut self) -> Bytes<'_> {
+        Bytes { w: self.hi.nw, h: self.hi.nh, px: self.px }
+    }
+
+    /// A point the original truncates to a pixel, in native coordinates.
+    fn point(&self, x: f64, y: f64) -> (f64, f64) {
+        (x * self.hi.kx, y * self.hi.ky)
+    }
+
+    /// Pixel `(x, y)`'s whole square.
+    pub fn cell(&mut self, x: i32, y: i32, c: u8) {
+        let hi = self.hi;
+        let (x0, y0) = (x as f64 * hi.kx, y as f64 * hi.ky);
+        raster::fill_rect(&mut self.bytes(), x0, y0, x0 + hi.kx, y0 + hi.ky, c as u32);
+    }
+
+    /// A dot at a point, as large as a logical pixel (in area).
+    pub fn dot(&mut self, x: f64, y: f64, c: u8) {
+        let (px, py) = self.point(x, y);
+        let d = self.hi.k() * core::f64::consts::FRAC_2_SQRT_PI; // √(4/π)
+        raster::disc(&mut self.bytes(), px, py, d, c as u32);
+    }
+
+    /// A line between points, `k` wide; with `clamp` the ends are kept on the
+    /// surface first (as a clamped line's are kept on the edge pixels).
+    pub fn line(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, c: u8, clamp: bool) {
+        let (w, h) = (self.w as f64, self.h as f64);
+        let cx = |x: f64| if clamp { x.clamp(0.5, w - 0.5) } else { x };
+        let cy = |y: f64| if clamp { y.clamp(0.5, h - 0.5) } else { y };
+        let (ax, ay) = self.point(cx(x0), cy(y0));
+        let (bx, by) = self.point(cx(x1), cy(y1));
+        let k = self.hi.k();
+        raster::line(&mut self.bytes(), ax, ay, bx, by, k, c as u32);
+    }
+
+    /// A line between pixel indices (their centres).
+    pub fn line_px(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, c: u8) {
+        let p = |v: i32| v as f64 + 0.5;
+        self.line(p(x0), p(y0), p(x1), p(y1), c, false);
+    }
+
+    /// Edge strips one logical pixel wide: top and bottom (`rows`), left and right
+    /// (`cols`).
+    pub fn edges(&mut self, rows: bool, cols: bool, c: u8) {
+        let hi = self.hi;
+        let (w, h) = (hi.nw as f64, hi.nh as f64);
+        let c = c as u32;
+        let mut b = self.bytes();
+        if rows {
+            raster::fill_rect(&mut b, 0.0, 0.0, w, hi.ky, c);
+            raster::fill_rect(&mut b, 0.0, h - hi.ky, w, h, c);
+        }
+        if cols {
+            raster::fill_rect(&mut b, 0.0, 0.0, hi.kx, h, c);
+            raster::fill_rect(&mut b, w - hi.kx, 0.0, w, h, c);
+        }
+    }
+
+    /// The edge strips mapped through `lut`.
+    pub fn edges_lut(&mut self, lut: &[u8; 256]) {
+        let hi = self.hi;
+        let (w, h) = (hi.nw as usize, hi.nh as usize);
+        let (rows, cols) = ((hi.ky.round() as usize).clamp(1, h), (hi.kx.round() as usize).clamp(1, w));
+        for y in 0..h {
+            let row = &mut self.px[y * w..][..w];
+            if y < rows || y >= h - rows {
+                row.iter_mut().for_each(|p| *p = lut[*p as usize]);
+            } else {
+                for x in (0..cols).chain(w - cols..w) {
+                    row[x] = lut[row[x] as usize];
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kernel_matches_the_cross() {
+        for var in [0.4, 1.6, 6.4, 14.4] {
+            let k = kernel(var);
+            assert!((k.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+            let r = (k.len() / 2) as f64;
+            let v: f64 = k.iter().enumerate().map(|(i, &w)| (i as f64 - r).powi(2) * w as f64).sum();
+            assert!((v - var).abs() < 0.02 * var + 0.01, "{var}: {v}");
+        }
+    }
+
+    #[test]
+    fn fit_keeps_the_reference_scale() {
+        let (w, h, hi) = Hi::fit(1920, 1080, (384, 288));
+        assert_eq!((w, h), (512, 288));
+        assert!((hi.kx - 3.75).abs() < 1e-9 && (hi.ky - 3.75).abs() < 1e-9);
+        let (w, h, _) = Hi::fit(930, 1025, (384, 288));
+        assert_eq!((w, h), (384, 424));
+        let (w, h, _) = Hi::fit(1920, 1080, (256, 192));
+        assert_eq!((w, h), (342, 192));
+    }
+
+    #[test]
+    fn blur_keeps_a_flat_field() {
+        let hi = Hi::fit(64, 48, (32, 24)).2;
+        let ring: [u8; 0x500] = core::array::from_fn(|s| (s / 5) as u8);
+        let src = vec![100u8; 64 * 48];
+        let mut dst = vec![0u8; 64 * 48];
+        for wrap in [true, false] {
+            Blur::default().run(hi, &src, &mut dst, &ring, wrap);
+            assert!(dst.iter().all(|&v| v == 100), "wrap {wrap}");
+        }
+    }
+}

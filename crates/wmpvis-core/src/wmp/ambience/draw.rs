@@ -148,9 +148,17 @@ pub struct Geom {
     pub h: i32,
     pub cx: i32,
     pub cy: i32,
+    /// The size the builders take their scales from (radii, lens size): the
+    /// surface's, except in enhanced mode (the reference size).
+    pub sw: i32,
+    pub sh: i32,
 }
 
 impl Geom {
+    pub fn new(w: i32, h: i32) -> Self {
+        Self { w, h, cx: w / 2, cy: h / 2, sw: w, sh: h }
+    }
+
     /// Shared skeleton of the polar map builders: `f(dxp, dyp)` gives the angle and
     /// radius to sample from, or `None` for the identity.
     fn polar(&self, mut f: impl FnMut(i32, i32) -> Option<(f64, f64)>) -> Vec<i32> {
@@ -183,7 +191,7 @@ impl Geom {
 
     /// `sqrt(w² + h²) / 2`, the radius M2 and M3 scale by.
     fn half_diag(&self) -> f64 {
-        ((self.w * self.w + self.h * self.h) as f64).sqrt() * 0.5
+        ((self.sw * self.sw + self.sh * self.sh) as f64).sqrt() * 0.5
     }
 
     /// 0x4b8b914b: rotate by `a`, pull in by `b`.
@@ -218,7 +226,7 @@ impl Geom {
     pub fn m3(&self, a: f32, b: f32) -> Vec<i32> {
         let big_r = self.half_diag();
         let inv_r = 1.0 / big_r;
-        let cx = self.cx;
+        let cx = self.sw / 2;
         self.polar(|dxp, dyp| {
             let theta0 = Self::angle(dxp, dyp).to_f64();
             let d = Self::dist(dxp, dyp);
@@ -265,7 +273,7 @@ impl Geom {
     /// 0x4b8b9601: a lens of radius `cy - 10`.
     pub fn m5(&self, a: f32) -> Vec<i32> {
         assert!(self.cy > 10, "M5 leaves its map unwritten for cy <= 10");
-        let k = (self.cy - 10) as f64;
+        let k = (self.sh / 2 - 10) as f64;
         self.polar(|dxp, dyp| {
             let d = Self::dist(dxp, dyp);
             let theta = Self::angle(dxp, dyp).fadd(a as f64);
@@ -287,7 +295,7 @@ impl Geom {
 
     /// 0x4b8b97a9: twist growing towards the vertical centre line.
     pub fn m6(&self, a: f32) -> Vec<i32> {
-        let cx = self.cx;
+        let cx = self.sw / 2;
         self.polar(|dxp, dyp| {
             let theta0 = Self::angle(dxp, dyp).to_f64();
             let d = Self::dist(dxp, dyp);
@@ -346,8 +354,8 @@ impl Geom {
 
     /// 0x4b8b9bde: rotation and radius both scaled by the distance from `w/4`.
     pub fn m9(&self, a: f32, b: f32) -> Vec<i32> {
-        let q4 = (self.w >> 2) as f64;
-        let s = ((self.w >> 1) + (self.w >> 2)) as f64;
+        let q4 = (self.sw >> 2) as f64;
+        let s = ((self.sw >> 1) + (self.sw >> 2)) as f64;
         self.polar(|dxp, dyp| {
             let d = Self::dist(dxp, dyp);
             let g = (q4 - d) / s;

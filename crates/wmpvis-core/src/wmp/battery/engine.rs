@@ -39,7 +39,7 @@ pub(super) struct Engine {
     pub target: [Rgb; 256],
     /// Enhanced mode: the surfaces are at this native size (see `hi`).
     pub hi: Option<super::hi::Hi>,
-    pub hi_state: super::hi::HiState,
+    pub blur: crate::wmp::hires::Blur,
 }
 
 impl Engine {
@@ -62,7 +62,7 @@ impl Engine {
             pal: core::array::from_fn(|i| (i as u32) << 16),
             target: [0; 256],
             hi: None,
-            hi_state: Default::default(),
+            blur: Default::default(),
         }
     }
 
