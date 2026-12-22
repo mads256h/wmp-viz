@@ -292,30 +292,50 @@ impl Particles {
         self.cam.rotate(&[0.7, 0.0, 0.0]);
     }
 
-    pub fn render(&mut self, t: &mut Canvas, level: f64, dt: f64, rng: &mut MsvcRand) {
+    /// The layer's own part of the frame: emitting, moving, the camera.
+    pub fn simulate(&mut self, level: f64, dt: f64, rng: &mut MsvcRand) {
         match self.kind {
             Kind::Flame => self.flame(level, dt, rng),
             Kind::Fountain => self.fountain(level, dt, rng),
             Kind::Spyro => self.spyro(level, dt),
         }
-        for i in (0..self.list.p.len()).rev() {
-            let mut p = self.list.p[i];
-            let (x, y) = self.cam.project(&p.pos);
-            let idx = if p.life == 0.0 { 0x7f } else { ftol((p.life - p.age) / p.life * 127.0) as u8 as usize };
-            self.sprite.mode = Mode::Add;
-            self.sprite.set_tint(self.pal[idx]);
-            self.sprite.blit(t, x, y);
-            p.pos[1] *= -1.0;
-            let (x, y) = self.cam.project(&p.pos);
-            self.mirror.mode = Mode::Add;
-            self.mirror.set_tint(self.pal[idx + 0x80]);
-            self.mirror.blit(t, x, y);
-        }
-        t.fade = match self.kind {
+    }
+
+    pub fn len(&self) -> usize {
+        self.list.p.len()
+    }
+
+    /// Particle `i`'s two sprites: the viewport position (corner) and tint of its
+    /// own, then of its reflection's (`true`).
+    pub fn sprites(&self, i: usize) -> [(f64, f64, u32, bool); 2] {
+        let mut p = self.list.p[i];
+        let (x, y) = self.cam.project(&p.pos);
+        let idx = if p.life == 0.0 { 0x7f } else { ftol((p.life - p.age) / p.life * 127.0) as u8 as usize };
+        p.pos[1] *= -1.0;
+        let (mx, my) = self.cam.project(&p.pos);
+        [(x, y, self.pal[idx], false), (mx, my, self.pal[idx + 0x80], true)]
+    }
+
+    /// The main canvas's fade for the closing blur.
+    pub fn fade(&self) -> u8 {
+        match self.kind {
             Kind::Flame => 4,
             Kind::Fountain => 12,
             Kind::Spyro => 10,
-        };
+        }
+    }
+
+    pub fn render(&mut self, t: &mut Canvas, level: f64, dt: f64, rng: &mut MsvcRand) {
+        self.simulate(level, dt, rng);
+        for i in (0..self.len()).rev() {
+            for (x, y, tint, mirror) in self.sprites(i) {
+                let s = if mirror { &mut self.mirror } else { &mut self.sprite };
+                s.mode = Mode::Add;
+                s.set_tint(tint);
+                s.blit(t, x, y);
+            }
+        }
+        t.fade = self.fade();
         t.blur_in_place();
     }
 

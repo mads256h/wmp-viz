@@ -68,6 +68,26 @@ impl Hi {
     }
 }
 
+/// Runs `f(first_row, band)` over bands of `buf`'s rows (`w` long) on up to 12
+/// threads; on one where there are none (wasm).
+pub(crate) fn par_bands<T: Send>(buf: &mut [T], w: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    let h = buf.len() / w.max(1);
+    #[cfg(not(target_arch = "wasm32"))]
+    let n = std::thread::available_parallelism().map_or(1, |n| n.get()).min(12).min(h / 32).max(1);
+    #[cfg(target_arch = "wasm32")]
+    let n = 1;
+    if n <= 1 {
+        return f(0, buf);
+    }
+    let per = h.div_ceil(n);
+    std::thread::scope(|s| {
+        for (k, band) in buf.chunks_mut(per * w).enumerate() {
+            let f = &f;
+            s.spawn(move || f(k * per, band));
+        }
+    });
+}
+
 /// What truncating `v` towards zero gives on average over its fraction: `v` moved
 /// half a pixel towards zero, and nothing within half a pixel of it. Where the
 /// original truncates a position this keeps its drift (half the motion of some
@@ -78,7 +98,7 @@ pub(crate) fn trunc_mean(v: f64) -> f64 {
 
 /// The blur's 1-D kernel: a sampled Gaussian whose variance is `var` native pixels²,
 /// its weights summing to 1.
-fn kernel(var: f64) -> Vec<f32> {
+pub(crate) fn kernel(var: f64) -> Vec<f32> {
     let make = |s: f64| {
         let r = (3.0 * s).ceil().max(1.0) as i32;
         let w: Vec<f64> = (-r..=r).map(|i| (-(i * i) as f64 / (2.0 * s * s)).exp()).collect();

@@ -114,7 +114,7 @@ fn segment_distance(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> f64
 /// Calls `f(x, y, coverage)` once for every pixel a segment `width` wide with round
 /// ends touches: column by column (or row by row, along the longer axis), over the
 /// span the stroke can reach in that column.
-fn segment_pixels(
+pub(crate) fn segment_pixels(
     (w, h): (i32, i32),
     (x0, y0, x1, y1): (f64, f64, f64, f64),
     width: f64,
@@ -192,20 +192,26 @@ pub struct Mask {
     w: i32,
     h: i32,
     a: Vec<f32>,
+    /// The pixels touched so far, each once.
+    touched: Vec<u32>,
     /// Rows touched so far.
     rows: (i32, i32),
 }
 
 impl Mask {
     pub fn new(w: i32, h: i32) -> Self {
-        Self { w, h, a: vec![0.0; (w.max(0) * h.max(0)) as usize], rows: (h, -1) }
+        Self { w, h, a: vec![0.0; (w.max(0) * h.max(0)) as usize], touched: Vec::new(), rows: (h, -1) }
     }
 
     /// A segment `width` wide with round ends (consecutive segments join smoothly).
     pub fn line(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, width: f64) {
-        let (w, a, rows) = (self.w, &mut self.a, &mut self.rows);
+        let (w, a, rows, touched) = (self.w, &mut self.a, &mut self.rows, &mut self.touched);
         segment_pixels((self.w, self.h), (x0, y0, x1, y1), width, |x, y, c| {
-            let p = &mut a[(y * w + x) as usize];
+            let i = (y * w + x) as usize;
+            let p = &mut a[i];
+            if *p == 0.0 {
+                touched.push(i as u32);
+            }
             *p = p.max(c);
             rows.0 = rows.0.min(y);
             rows.1 = rows.1.max(y);
@@ -219,15 +225,12 @@ impl Mask {
             return;
         }
         cv.touch(0, r0, self.w - 1, r1);
-        for y in r0..=r1 {
-            for x in 0..self.w {
-                let p = &mut self.a[(y * self.w + x) as usize];
-                if *p > 0.0 {
-                    cv.blend(x, y, c, *p);
-                    *p = 0.0;
-                }
-            }
+        for &i in &self.touched {
+            let p = &mut self.a[i as usize];
+            cv.blend(i as i32 % self.w, i as i32 / self.w, c, *p);
+            *p = 0.0;
         }
+        self.touched.clear();
         self.rows = (self.h, -1);
     }
 }

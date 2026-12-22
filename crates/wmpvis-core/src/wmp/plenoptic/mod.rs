@@ -9,12 +9,15 @@
 //! Arithmetic follows the x87 code at 53-bit precision (`f64`).
 
 mod canvas;
+mod hi;
 mod particles;
 
 use canvas::{Canvas, Mode, gradient};
+use hi::HiCanvas;
 use particles::{Kind, Particles};
 
 use crate::surface::Surface;
+use crate::wmp::hires::{Hi, par_bands};
 use crate::x87::{fcos, fsin, ftol};
 use crate::{MsvcRand, PlayState, Rand, TimedLevel, Visualization};
 
@@ -152,17 +155,23 @@ impl Circles {
         gradient(0xffffa000, 0xff00ff00, 0x200, &mut self.pal[1]);
     }
 
+    /// The two rings' colours now.
+    fn colours(&self) -> (u32, u32) {
+        let inv = 1.0 / self.period;
+        let time = self.layer.time;
+        let c0 = self.pal[0][(ftol(inv * time * 1024.0) & 0x3ff) as usize];
+        let c1 = self.pal[1][(ftol(inv * time * 1126.4) & 0x3ff) as usize];
+        (c0, c1)
+    }
+
     /// 0x4b8d1415.
     fn render(&mut self, t: &mut Canvas, a: &Audio) {
+        let (c0, c1) = self.colours();
         let c = &mut self.canvas;
         c.match_size(t);
         c.mode = Mode::Average;
         t.fade = 4;
         t.blur_into(c);
-        let inv = 1.0 / self.period;
-        let time = self.layer.time;
-        let c0 = self.pal[0][(ftol(inv * time * 1024.0) & 0x3ff) as usize];
-        let c1 = self.pal[1][(ftol(inv * time * 1126.4) & 0x3ff) as usize];
         circle(c, a, 0.35, 0.5, 0.25, 0, c0);
         circle(c, a, 0.35, 0.5, 0.255, 0, c0);
         circle(c, a, 0.65, 0.5, 0.25, 1, c1);
@@ -230,6 +239,10 @@ pub struct Plenoptic {
     particles: [(Layer, Particles); 3],
     out: Surface,
     black: bool,
+    enhanced: bool,
+    window: (usize, usize),
+    /// Enhanced mode's canvas (see `hi`).
+    hc: Option<Box<HiCanvas>>,
 }
 
 impl Default for Plenoptic {
@@ -259,6 +272,9 @@ impl Plenoptic {
             particles: [Kind::Flame, Kind::Fountain, Kind::Spyro].map(|k| (Layer::default(), Particles::new(k))),
             out: Surface::new(w as usize, h as usize),
             black: false,
+            enhanced: false,
+            window: (0, 0),
+            hc: None,
         }
     }
 
@@ -334,22 +350,47 @@ impl Plenoptic {
         }
         let (t, a, level) = (&mut self.target, &self.audio, self.level);
         let w = t.w;
+        let hc = self.hc.as_deref_mut();
         match self.effect {
             0 => {
                 if begin(&mut self.circles.layer) {
                     self.circles.init();
                 }
-                self.circles.render(t, a);
+                match hc {
+                    Some(h) => {
+                        let (c0, c1) = self.circles.colours();
+                        t.fade = 4;
+                        h.blur(4, false);
+                        h.circles(a, c0, c1);
+                        h.zoom(1.05);
+                    }
+                    None => self.circles.render(t, a),
+                }
                 self.circles.layer.time += dt;
             }
             1 => {
                 begin(&mut self.lines.layer);
-                self.lines.render(t, a);
+                match hc {
+                    Some(h) => {
+                        t.fade = 4;
+                        h.blur(4, false);
+                        h.lines(a);
+                        h.zoom(1.03);
+                    }
+                    None => self.lines.render(t, a),
+                }
                 self.lines.layer.time += dt;
             }
             2 => {
                 begin(&mut self.vox);
-                vox(t, a);
+                match hc {
+                    Some(h) => {
+                        h.spectrum(a);
+                        t.fade = 4;
+                        h.blur(4, true);
+                    }
+                    None => vox(t, a),
+                }
                 self.vox.time += dt;
             }
             e @ 3..=5 => {
@@ -357,12 +398,44 @@ impl Plenoptic {
                 if begin(layer) {
                     p.init(w);
                 }
-                p.render(t, level, dt, &mut self.rng);
+                match hc {
+                    Some(h) => {
+                        p.simulate(level, dt, &mut self.rng);
+                        h.particles(p);
+                        t.fade = p.fade();
+                        h.blur(t.fade, true);
+                    }
+                    None => p.render(t, level, dt, &mut self.rng),
+                }
                 layer.time += dt;
             }
             _ => {}
         }
-        self.frame_border();
+        match self.hc.as_deref_mut() {
+            Some(h) => h.frame(),
+            None => self.frame_border(),
+        }
+    }
+
+    fn wanted_hi(&self) -> Option<Hi> {
+        let (ww, wh) = self.window;
+        (self.enhanced && ww > 0 && wh > 0).then(|| Hi::fit(ww as i32, wh as i32, RESOLUTIONS[0]).2)
+    }
+
+    /// Enhanced: a native canvas for the window (cleared); else the original's.
+    fn make_canvas(&mut self, hi: Option<Hi>) {
+        match hi {
+            Some(hi) => {
+                let (lw, lh, _) = Hi::fit(hi.nw, hi.nh, RESOLUTIONS[0]);
+                self.hc = Some(Box::new(HiCanvas::new(hi, lw, lh)));
+                self.out = Surface::new(hi.nw as usize, hi.nh as usize);
+            }
+            None => {
+                self.hc = None;
+                self.target.fill(0);
+                self.out = Surface::new(self.target.w as usize, self.target.h as usize);
+            }
+        }
     }
 
     /// The layer at +0xd60f8 (0x4b8d1255), run after every effect: a black frame
@@ -376,6 +449,20 @@ impl Plenoptic {
     }
 
     fn present(&mut self) {
+        if let Some(hc) = &self.hc {
+            let (w, h) = (hc.hi.nw as usize, hc.hi.nh as usize);
+            let black = self.black;
+            par_bands(self.out.pixels_mut(), w, |y0, band| {
+                for (r, row) in band.chunks_mut(w).enumerate() {
+                    let src = &hc.t[(h - 1 - y0 - r) * w..][..w];
+                    for (d, s) in row.iter_mut().zip(src) {
+                        let b = |v: f32| (v + 0.5).min(255.0) as u32;
+                        *d = if black { 0 } else { b(s[2]) << 16 | b(s[1]) << 8 | b(s[0]) };
+                    }
+                }
+            });
+            return;
+        }
         let (w, h) = (self.target.w as usize, self.target.h as usize);
         for y in 0..h {
             let src = &self.target.px[(h - 1 - y) * w..][..w];
@@ -393,6 +480,10 @@ impl Visualization for Plenoptic {
 
     /// `Render` (0x4b8ce422).
     fn render(&mut self, levels: &TimedLevel) {
+        let want = self.wanted_hi();
+        if want != self.hc.as_ref().map(|h| h.hi) {
+            self.make_canvas(want);
+        }
         let dt = self.take_levels(levels);
         self.black = false;
         match levels.state {
@@ -403,7 +494,10 @@ impl Visualization for Plenoptic {
             _ if self.fade_frames < 1 => self.black = true,
             _ => {
                 self.fade_frames -= 1;
-                self.target.blur_in_place();
+                match self.hc.as_deref_mut() {
+                    Some(h) => h.blur(self.target.fade, true),
+                    None => self.target.blur_in_place(),
+                }
             }
         }
         self.present();
@@ -415,6 +509,21 @@ impl Visualization for Plenoptic {
 
     fn preset_names(&self) -> &[&'static str] {
         &PRESETS
+    }
+
+    fn resize(&mut self, width: usize, height: usize) {
+        self.window = (width, height);
+    }
+
+    /// Enhanced Plenoptic: see `hi`. The canvas is made again (cleared) when the mode
+    /// or, enhanced, the window's size changes; the layers carry on.
+    fn set_enhanced(&mut self, on: bool) -> bool {
+        self.enhanced = on;
+        true
+    }
+
+    fn enhanced(&self) -> bool {
+        self.enhanced
     }
 
     fn current_preset(&self) -> usize {
