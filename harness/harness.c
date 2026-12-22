@@ -64,6 +64,7 @@ static struct {
     const char *peek;         /* OFF:LEN[,OFF:LEN..]: interface-relative bytes dumped after each frame */
     const char *states;       /* F:S[,F:S..]: from frame F on, TimedLevel.state is S */
     const char *switches;     /* F:P[,F:P..]: SetCurrentPreset(P) before frame F */
+    const char *resolutions;  /* F:R[,F:R..]: Battery's SetResolution(R) before frame F */
     unsigned fpucw;           /* x87 control word to render with */
     int frames, width, height, preset, bmp_every, trace_rand, alchemy_check, paint, channels, repeat_every;
     double fps;
@@ -362,6 +363,8 @@ static void usage(void) {
         "  --repeat-every N  every Nth frame repeats the previous frame's time stamp\n"
         "  --states F:S,..   from frame F on, pass play state S (0 stopped, 1 paused, 2 playing)\n"
         "  --switch F:P,..   SetCurrentPreset(P) before rendering frame F\n"
+        "  --resolution F:R,.. Battery only: SetResolution(R) (0 256x192, 1 384x288, 2 512x384) before\n"
+        "                    frame F, after any --switch for that frame\n"
         "  --levels FILE     read 4096-byte level frames instead of synthesizing\n"
         "  --crt PATH        bind the DLL's msvcrt.dll imports to this (renamed) native msvcrt\n"
         "  --fpucw CW        x87 control word (default 0x027F, the Windows default)\n"
@@ -401,6 +404,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--repeat-every")) opt.repeat_every = atoi(v);
         else if (!strcmp(a, "--states")) opt.states = v;
         else if (!strcmp(a, "--switch")) opt.switches = v;
+        else if (!strcmp(a, "--resolution")) opt.resolutions = v;
         else if (!strcmp(a, "--paint")) opt.paint = atoi(v);
         else if (!strcmp(a, "--fpucw")) opt.fpucw = (unsigned)strtoul(v, NULL, 0);
         else if (!strcmp(a, "--frames")) opt.frames = atoi(v);
@@ -451,6 +455,16 @@ int main(int argc, char **argv) {
     }
     if (opt.trace_rand) g_randlog = open_out("rand.txt", "w");
     set_clock(0);
+
+    /* Battery reads its resolution from the registry on every surface creation and
+       SetResolution stores it there: start each run from the default (1, 384x288). */
+    if (!_stricmp(kv->name, "battery")) {
+        HKEY key;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\MediaPlayer\\Battery", 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+            RegDeleteValueW(key, L"Resolution");
+            RegCloseKey(key);
+        }
+    }
 
     IWMPEffects2 *fx = NULL;
     HRESULT hr;
@@ -548,6 +562,7 @@ int main(int argc, char **argv) {
     if (opt.repeat_every > 0) fprintf(meta, "repeat_every=%d\n", opt.repeat_every);
     if (opt.states) fprintf(meta, "states=%s\n", opt.states);
     if (opt.switches) fprintf(meta, "switch=%s\n", opt.switches);
+    if (opt.resolutions) fprintf(meta, "resolution=%s\n", opt.resolutions);
     SysFreeString(title);
     if (opt.preset >= 0) {
         hr = fx->lpVtbl->SetCurrentPreset(fx, opt.preset);
@@ -622,6 +637,23 @@ int main(int argc, char **argv) {
             if (f == from) {
                 HRESULT shr = fx->lpVtbl->SetCurrentPreset(fx, preset);
                 if (FAILED(shr)) fprintf(stderr, "frame %d: SetCurrentPreset(%d) = 0x%08lx\n", f, preset, shr);
+            }
+            p += n;
+            if (*p == ',') p++;
+        }
+        for (const char *p = opt.resolutions; p && *p; ) {
+            int from, res, n = 0;
+            if (sscanf(p, "%d:%d%n", &from, &res, &n) != 2 || _stricmp(kv->name, "battery")) {
+                fprintf(stderr, "bad --resolution %s (battery only)\n", opt.resolutions);
+                return 2;
+            }
+            if (f == from) {
+                /* Battery's resolution interface sits just before IWMPEffects (obj+0xcf4 vs +0xcf8):
+                   QueryInterface, AddRef, Release, GetResolutions, GetResolution, SetResolution. */
+                void **itf = (void **)((BYTE *)fx - 4);
+                HRESULT (WINAPI *set_res)(void *, LONG) = ((void ***)itf)[0][5];
+                HRESULT rhr = set_res(itf, res);
+                if (FAILED(rhr)) fprintf(stderr, "frame %d: SetResolution(%d) = 0x%08lx\n", f, res, rhr);
             }
             p += n;
             if (*p == ',') p++;

@@ -2,9 +2,8 @@
 
 Ported as `wmpvis_core::wmp::Battery` (`crates/wmpvis-core/src/wmp/battery/`): the engine, all 15 movements and
 10 effects, the 25 stock presets and Randomization (preset 0) with its transitions between movements. All are
-pixel-exact against the original under the harness at the default 384×288, including switches between presets
-(see "Verification"). Not ported: the other two resolutions, and the keyboard commands with their help and
-information text.
+pixel-exact against the original under the harness at all three resolutions, including switches between presets
+and resolutions (see "Verification"). Not ported: the keyboard commands with their help and information text.
 
 Offsets are from the **object** unless noted. The engine E sits at obj+4 and its offsets are given from E.
 `IWMPEffects` sits at obj+0xcf8.
@@ -18,8 +17,8 @@ Offsets are from the **object** unless noted. The engine E sits at obj+4 and its
     `HKCU\Software\Microsoft\MediaPlayer\Battery\Presets`. The randomizer is always preset 0;
   - sets the current preset (+0xd10) to 0;
   - activates preset 0.
-- The resolution table at 0x4b9c8b60 holds 256×192, 384×288 and 512×384. Its index at +0xd24 defaults to 1, so
-  the picture is **384×288**.
+- The resolution table at 0x4b9c8b60 holds 256×192, 384×288 and 512×384. The ctor sets the index at +0xd24 to
+  1 and the engine's size (E+0x3c/+0x40) from it. See "Resolution".
 - The engine (ctor 0x4b8c194e) holds:
   - +4: the randomizer;
   - +0x18: the list of 10 effects;
@@ -56,6 +55,26 @@ There is no flip.
 Render takes both surfaces' DCs (0x4b8c2a4c) **before** the palette step. The DC keeps the colour table it was
 created with, so **a palette change shows one frame late**. The port presents through the palette as it was at
 the start of Render.
+
+## Resolution
+
+Battery picks its render size from three; the window always gets the picture through `StretchBlt`.
+
+- The interface at obj+0xcf4 (vtable 0x4b78b768, just before IWMPEffects at +0xcf8) has, after IUnknown:
+  - `GetResolutions` (0x4b8bd045): count 3 and the table at 0x4b9c8b60;
+  - `GetResolution` (0x4b8bd6c7): `HKCU\Software\Microsoft\MediaPlayer\Battery\Resolution`, default 1,
+    anything above 2 read as 2, kept at obj+0xd24 (the interface's +0x30);
+  - `SetResolution` (0x4b8bd747): E_INVALIDARG outside 0..=2. A new index is written to the registry, then
+    0x4b8be347 runs at once through the vtable at obj+0xc98.
+- 0x4b8be347 is the same routine the first Render uses to make the surfaces. In windowed mode it sets the
+  engine's size from `GetResolution` (fullscreen: the size it is given), reads the transitions settings, and
+  calls 0x4b8be06e. That makes both surfaces again, filled with 0, and sends every preset the size (vt+0x14):
+  - movements are resized on their next use and rebuild their maps (the old transitions are dropped);
+  - the Randomizer stores the new height, so its movement timer minimum becomes `max(60, h/3)` again (64 at
+    256×192, 96 at 384×288, 128 at 512×384), and loses the palette lock (see "Surfaces and present").
+- The registry value persists, so the next Battery starts at that size. The harness deletes it before each run;
+  `harness --resolution F:R` calls `SetResolution(R)` before frame F. The port takes the same calls through
+  `Visualization::set_resolution`.
 
 ## Render (0x4b8be55b)
 
@@ -555,9 +574,14 @@ F). All identical:
 - `bat-switch-s3000`, `bat-switch-s3038`: switches to presets 7 and 3 and back, with movement timers below 96
   after reactivation (down to 60), so the next movement arrives unfinished.
 
-Not covered yet:
+Other resolutions (`--resolution F:R,..`; captures `--size` match the resolution). All identical:
 
-- other resolutions;
-- the help and info text.
+- `bat-r0-p0`, `bat-r2-p0`: Randomization at 256×192 and 512×384, sa-mix repeated, 2400 frames.
+- `bat-r0-stock`, `bat-r2-stock`: every stock preset in turn (60 frames each) at both sizes.
+- `bat-rchange`: eight resolution changes at 384×288 around switches to presets 9 and 16 and back
+  (2000 frames). The 420 frames rendered at another size are stretched by the original and not compared;
+  every later frame at 384×288 matches.
+
+Not covered yet: the help and info text.
 
 `PlayerTransitions` depends on the machine's RAM; the harness (and the port) run with transitions on.
