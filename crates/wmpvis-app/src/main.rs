@@ -33,8 +33,8 @@ usage: wmpvis [options]
                     Plenoptic: 0 Random, 1 Smokey Circles, 2 Smokey Lines, 3 Vox, 4 Flame, 5 Fountain,
                     6 Spyro; Ambience: 0 Random, 1 Swirl, 2 Warp, 3 Anon, 4 Falloff, 5 Water,
                     6 Bubble, 7 Dizzy, 8 Windmill, 9 Niagara, 10 Blender, 11 X Marks the Spot,
-                    12 Down the Drain, 13 Thingus; Battery: 1 brightsphere, the only preset
-                    ported so far)
+                    12 Down the Drain, 13 Thingus; Battery: 0 Randomization, 1-25 the stock presets)
+  --resolution N    Battery's render size: 0 256x192, 1 384x288 (default), 2 512x384
   --seed N          seed for the visualization's rand() (default: current time, like the original)
   --effects LIST    Alchemy: only use these effects (registry indices, e.g. 0,4 = Shift + SuperStar;
                     0 Shift, 3 WonderWave, 4 SuperStar, 5 BassBounce, 6 AtomBalls). A debugging aid
@@ -46,7 +46,7 @@ usage: wmpvis [options]
   --list-devices    list input devices and exit
   --verbose         print audio statistics once per second
 
-keys: V next visualization, P next preset, F / F11 / double click fullscreen, Esc leave fullscreen, Q quit";
+keys: V next visualization, P next preset, R next render size (Battery), F / F11 / double click fullscreen, Esc leave fullscreen, Q quit";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VisKind {
@@ -124,9 +124,7 @@ impl VisKind {
             VisKind::Battery => {
                 // Palette changes come from rand(), seeded with time() on creation.
                 let mut b = Battery::with_rand_state(seed);
-                if !b.select_preset(preset) {
-                    b.select_preset(1); // Randomization is not ported yet
-                }
+                b.select_preset(preset);
                 Box::new(b)
             }
             VisKind::Scope => Box::new(Scope::new(384, 288)),
@@ -141,6 +139,8 @@ struct Options {
     effects: Option<u32>,
     /// Preset to start with (WMP's default is 0).
     preset: usize,
+    /// Render size, for visualizations that offer a choice.
+    resolution: Option<usize>,
     /// Enhancement: apply BassBounce's zoom, which the original never showed.
     bass_bounce: bool,
     fps: f64,
@@ -154,6 +154,7 @@ fn parse_args() -> Result<Option<Options>, String> {
         seed: None,
         effects: None,
         preset: 0,
+        resolution: None,
         bass_bounce: false,
         fps: 30.0,
         source: Source::Playback,
@@ -179,6 +180,7 @@ fn parse_args() -> Result<Option<Options>, String> {
             "--seed" => o.seed = Some(value()?.parse().map_err(|_| "bad --seed")?),
             "--bass-bounce" => o.bass_bounce = true,
             "--preset" => o.preset = value()?.parse().map_err(|_| "bad --preset")?,
+            "--resolution" => o.resolution = Some(value()?.parse().ok().filter(|&r| r <= 2).ok_or("bad --resolution")?),
             "--effects" => {
                 let mut mask = 0u32;
                 for part in value()?.split(',') {
@@ -244,8 +246,12 @@ impl App {
             Err(e) => eprintln!("audio capture failed: {e}"),
         }
         let kind = options.vis;
+        let mut vis = kind.create(options.seed.unwrap_or_else(time_seed), options.effects, options.preset);
+        if let Some(r) = options.resolution {
+            vis.set_resolution(r);
+        }
         Self {
-            vis: kind.create(options.seed.unwrap_or_else(time_seed), options.effects, options.preset),
+            vis,
             kind,
             capture,
             analyser: Analyser::new(),
@@ -272,7 +278,9 @@ impl App {
             Err(e) => format!("no audio: {e}"),
         };
         let preset = self.vis.preset_names().get(self.vis.current_preset()).map(|p| format!(": {p}"));
-        format!("{}{} — {source}", self.vis.title(), preset.unwrap_or_default())
+        let size = self.vis.resolutions().get(self.vis.resolution()).filter(|_| self.vis.resolutions().len() > 1);
+        let size = size.map(|(w, h)| format!(" ({w}×{h})")).unwrap_or_default();
+        format!("{}{}{size} — {source}", self.vis.title(), preset.unwrap_or_default())
     }
 
     /// One render step at the fixed frame rate.
@@ -333,6 +341,13 @@ impl App {
         // The next preset that can be selected (Battery's are not all ported).
         let cur = self.vis.current_preset();
         if (1..=n).any(|k| self.vis.select_preset((cur + k) % n)) {
+            self.update_title();
+        }
+    }
+
+    fn next_resolution(&mut self) {
+        let n = self.vis.resolutions().len();
+        if n > 1 && self.vis.set_resolution((self.vis.resolution() + 1) % n) {
             self.update_title();
         }
     }
@@ -420,6 +435,7 @@ impl ApplicationHandler for App {
                     "f" => self.toggle_fullscreen(),
                     "v" => self.next_vis(),
                     "p" => self.next_preset(),
+                    "r" => self.next_resolution(),
                     _ => {}
                 },
                 _ => {}

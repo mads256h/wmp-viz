@@ -146,7 +146,7 @@ See `docs/re/wmp-battery.md`.
 | **Movement transitions depend on RAM** (`PlayerTransitions` defaults to on only with ≥ 500 MB and enough free memory) | Randomization's movement changes animate on one machine and cut on another | make it a setting |
 | **Stock preset switches never transition**: the new movement replaces the old one at once (only Randomization uses the 18-step blend) | every preset switch is a hard cut | blend from the old movement's map, as Randomization does |
 | **Parameters are parsed by OLEAUT** (`VariantChangeTypeEx`, locale 0x409) | possibly an ulp away from a correctly rounded parse; no difference seen | parse exactly |
-| **Fixed 384×288**, stretched with COLORONCOLOR | blocky picture | expose the resolution; filtered scaling |
+| **At most 512×384** (registry `Resolution`: 256×192, 384×288 default, 512×384), stretched with COLORONCOLOR | blocky picture | render at the window size; filtered scaling |
 | **`CSwirlShift` calls `rand()` for every pixel** of its map (a ±2 jitter) | ~110 000 calls into the shared generator whenever the map is built | own generator, or no jitter |
 | **`CCircleWaveform`'s channels use different cosines** (channel 0 the unrounded one, channel 1 the stored double) and its radius follows spectrum bin 0 (DC) only | the two halves are not exact mirrors (±1 px); the circle hardly reacts to music | one precision; a band average |
 | **`CEdgeGradiant` turns round only after leaving 0..=255** | the border flashes 255→0 (value 256) and 0→255 (value −1) at the turns | turn at the ends |

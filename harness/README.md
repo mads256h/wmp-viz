@@ -126,6 +126,10 @@ These options help with them (`--set` only where the object layout is known; the
 - `--channels N` is what `MediaInfo` reports (default 2; `--channels 1` exercises mono paths).
 - `--states F:S[,F:S..]` passes play state S (0 stopped, 1 paused, 2 playing) from frame F on, to test the
   paused and stopped paths; refdiff reads it from `meta.txt`.
+- `--resolution F:R[,F:R..]` (Battery only) calls its `SetResolution(R)` (0 256×192, 1 384×288, 2 512×384)
+  before frame F, after any switch for that frame. Give `--size` the resolution's size; refdiff skips frames
+  rendered at another size. The harness deletes Battery's `Resolution` registry value first, so every run
+  starts at 384×288.
 - `--switch F:P[,F:P..]` calls `SetCurrentPreset(P)` before rendering frame F (Battery's switches between
   Randomization and the stock presets); refdiff replays it from `meta.txt`.
 - Battery's stock presets come from the registry: run `harness/import-battery-presets.sh` once in the prefix you

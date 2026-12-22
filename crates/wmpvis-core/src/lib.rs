@@ -56,6 +56,19 @@ pub trait Visualization {
     fn select_preset(&mut self, _index: usize) -> bool {
         false
     }
+    /// The fixed render sizes the visualization offers (Battery's options page);
+    /// empty if it has no choice.
+    fn resolutions(&self) -> &[(i32, i32)] {
+        &[]
+    }
+    /// The index into `resolutions` in use.
+    fn resolution(&self) -> usize {
+        0
+    }
+    /// Switch to `resolutions()[index]`; false if out of range.
+    fn set_resolution(&mut self, _index: usize) -> bool {
+        false
+    }
     /// Spare-time work that never changes the output, such as building data a
     /// later preset switch would otherwise compute all at once. Hosts call it after
     /// each frame; one call does about a millisecond of work.

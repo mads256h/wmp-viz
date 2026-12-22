@@ -59,3 +59,19 @@ fn randomization_with_switches_renders_identically() {
         }
     }
 }
+
+/// `SetResolution` remakes the surfaces at once, at any point, and only for a new index.
+#[test]
+fn resolution_changes_resize_the_frame() {
+    let mut b = Battery::with_rand_state(7);
+    let tl = TimedLevel::default();
+    assert_eq!(b.resolutions().len(), 3);
+    assert!(b.set_resolution(0));
+    b.render(&tl);
+    assert_eq!((b.frame().width(), b.frame().height()), (256, 192));
+    assert!(b.set_resolution(2));
+    b.render(&tl);
+    assert_eq!((b.frame().width(), b.frame().height()), (512, 384));
+    assert!(!b.set_resolution(3));
+    assert_eq!(b.resolution(), 2);
+}

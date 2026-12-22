@@ -197,6 +197,21 @@ fn parse_switches(meta: &HashMap<String, String>) -> Result<Vec<(usize, usize)>,
         .collect()
 }
 
+/// `resolution=F:R,..` (harness `--resolution`): Battery's `SetResolution(R)` before
+/// frame F, after that frame's switches.
+fn parse_resolutions(meta: &HashMap<String, String>) -> Result<Vec<(usize, usize)>, String> {
+    let Some(v) = meta.get("resolution") else { return Ok(Vec::new()) };
+    v.split(',')
+        .map(|e| {
+            let (f, r) = e.split_once(':').ok_or(format!("bad resolution {v}"))?;
+            Ok((
+                f.parse().map_err(|_| format!("bad resolution {v}"))?,
+                r.parse().map_err(|_| format!("bad resolution {v}"))?,
+            ))
+        })
+        .collect()
+}
+
 fn state_at(states: &[(usize, PlayState)], f: usize) -> PlayState {
     states.iter().rfind(|(from, _)| f >= *from).map_or(PlayState::Playing, |s| s.1)
 }
@@ -312,8 +327,8 @@ fn run(args: Args) -> Result<bool, String> {
             Vis::Ambience(Box::new(a))
         }
         "battery" => {
-            if (w, h) != (384, 288) {
-                return Err("battery captures must be 384x288".into());
+            if !wmpvis_core::wmp::battery::RESOLUTIONS.contains(&(w as i32, h as i32)) {
+                return Err("battery captures must be 256x192, 384x288 or 512x384 (with --resolution)".into());
             }
             // FinalConstruct: srand(time()), with the hooked time().
             let mut b = Battery::with_rand_state(seed);
@@ -331,6 +346,7 @@ fn run(args: Args) -> Result<bool, String> {
         meta.get("repeat_every").map(|_| meta_num(&meta, "repeat_every")).transpose()?.unwrap_or(0);
     let states = parse_states(&meta)?;
     let switches = parse_switches(&meta)?;
+    let resolutions = parse_resolutions(&meta)?;
     let paint_every: usize = meta.get("paint").map(|_| meta_num(&meta, "paint")).transpose()?.unwrap_or(0);
     if let Some(out) = &args.out {
         fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -340,7 +356,7 @@ fn run(args: Args) -> Result<bool, String> {
     let mut zoom_diffs = 0usize;
     let mut ours = vec![0u8; frame_bytes];
     let mut all_ours = Vec::new();
-    let (mut identical, mut first_diff) = (0usize, None);
+    let (mut identical, mut first_diff, mut skipped) = (0usize, None, 0usize);
     for f in 0..n {
         let raw = &levels[f * TimedLevel::RAW_LEN..][..TimedLevel::RAW_LEN];
         let tf = if repeat_every > 0 && f > 0 && f % repeat_every == 0 { f - 1 } else { f };
@@ -361,7 +377,19 @@ fn run(args: Args) -> Result<bool, String> {
                 return Err(format!("frame {f}: preset {p} is not ported"));
             }
         }
+        for &(_, r) in resolutions.iter().filter(|(from, _)| *from == f) {
+            if !vis.get().set_resolution(r) {
+                return Err(format!("frame {f}: bad resolution {r}"));
+            }
+        }
         vis.get().render(&tl);
+        // At another size than the capture's rectangle the original stretches its
+        // picture (StretchBlt): not compared.
+        let fr = vis.get().frame();
+        if (fr.width(), fr.height()) != (w, h) {
+            skipped += 1;
+            continue;
+        }
         vis.get().frame().write_bgrx(&mut ours);
         if let (Some(z), Vis::Alchemy(a)) = (&zoom_ref, &vis) {
             let theirs: Vec<i32> =
@@ -414,12 +442,14 @@ fn run(args: Args) -> Result<bool, String> {
     if let Some(out) = &args.out {
         fs::write(out.join("frames.raw"), &all_ours).map_err(|e| format!("frames.raw: {e}"))?;
     }
+    let n = n - skipped;
     println!(
-        "{identical}/{n} frames identical{}{}",
+        "{identical}/{n} frames identical{}{}{}",
+        if skipped > 0 { format!(" ({skipped} at another size skipped)") } else { String::new() },
         first_diff.map(|f| format!(", first difference at frame {f}")).unwrap_or_default(),
         if zoom_ref.is_some() { format!(", zoom rect differs in {zoom_diffs}") } else { String::new() }
     );
-    Ok(identical == n && zoom_diffs == 0)
+    Ok(n > 0 && identical == n && zoom_diffs == 0)
 }
 
 fn main() -> ExitCode {

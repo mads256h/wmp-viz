@@ -274,6 +274,10 @@ pub struct Battery {
     /// +0xf30: frames of fading out left after playback stops.
     stop_frames: i32,
     created: bool,
+    /// +0xd24: the resolution index the surfaces were made at (`RESOLUTIONS`).
+    res: usize,
+    /// The registry's `Battery\Resolution` (default 1), which every creation reads.
+    res_setting: usize,
     out: Surface,
 }
 
@@ -318,8 +322,28 @@ impl Battery {
             post: Vec::new(),
             stop_frames: 0,
             created: false,
+            res: 1,
+            res_setting: 1,
             out: Surface::new(w as usize, h as usize),
         }
+    }
+
+    /// 0x4b8be347: the resolution from the registry (`GetResolution`, 0x4b8bd6c7),
+    /// the engine's size from the table, then 0x4b8be06e: both surfaces made anew
+    /// and filled with 0, and every preset told the size (vt+0x14).
+    fn create(&mut self) {
+        self.created = true;
+        self.res = self.res_setting.min(2);
+        let (w, h) = RESOLUTIONS[self.res];
+        (self.e.w, self.e.h) = (w, h);
+        self.e.create_surfaces();
+        self.out = Surface::new(w as usize, h as usize);
+        // The Randomizer's size handler (0x4b8c2ef3) stores the size, ends a message
+        // it never began (0x4b8c2fd3) and puts back the palette lock it saved then,
+        // false: a locked preset loses its lock. (The stock presets' handler,
+        // 0x4b8c310d, keeps the lock as it found it.)
+        self.rz.height = h;
+        self.e.locked = false;
     }
 
     /// Whether every component of preset `index` is ported.
@@ -555,15 +579,7 @@ impl Visualization for Battery {
     /// `Render` (0x4b8be55b).
     fn render(&mut self, levels: &TimedLevel) {
         if !self.created {
-            self.created = true;
-            self.e.create_surfaces();
-            // Then 0x4b8be06e tells every preset the size (vt+0x14). The Randomizer's
-            // handler (0x4b8c2ef3) ends a message it never began (0x4b8c2fd3) and puts
-            // back the palette lock it saved then, false: a preset chosen before the
-            // first frame loses its lock. (The stock presets' handler, 0x4b8c310d,
-            // keeps the lock as it found it.)
-            self.e.locked = false;
-            self.rz.height = self.e.h;
+            self.create();
         }
         // Render takes both surfaces' DCs (0x4b8c2a4c) before the palette step, and
         // the DC keeps the colour table it was created with: a palette change shows
@@ -609,6 +625,29 @@ impl Visualization for Battery {
 
     fn frame(&self) -> &Surface {
         &self.out
+    }
+
+    fn resolutions(&self) -> &[(i32, i32)] {
+        &RESOLUTIONS
+    }
+
+    fn resolution(&self) -> usize {
+        self.res
+    }
+
+    /// `SetResolution` (0x4b8bd747, on the interface at obj+0xcf4): 0 is 256×192, 1
+    /// 384×288, 2 512×384. A new index is stored (in the registry) and the surfaces
+    /// are made again at once, even before the first frame: both cleared to 0 and
+    /// every preset told the size, as on the first frame.
+    fn set_resolution(&mut self, index: usize) -> bool {
+        if index > 2 {
+            return false;
+        }
+        if index != self.res {
+            self.res_setting = index;
+            self.create();
+        }
+        true
     }
 
     fn preset_names(&self) -> &[&'static str] {
