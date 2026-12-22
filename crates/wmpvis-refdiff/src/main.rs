@@ -3,7 +3,11 @@
 //!
 //! ```text
 //! wmpvis-refdiff CAPTURE_DIR [--out DIR] [--frames N] [--quiet]
+//! wmpvis-refdiff CAPTURE_DIR --enhanced WxH --shots F[,F..] --out DIR [--frames N]
 //! ```
+//! With `--enhanced`, nothing is compared: the capture is replayed in enhanced mode at
+//! W×H, and frames F.. are written to DIR as `enh-F.ppm`, with the original's frame
+//! (from the capture) as `orig-F.ppm`, for looking at side by side.
 //! Reads `meta.txt`, `levels.raw` and `frames.raw` from the capture. With `--out`,
 //! writes the port's `frames.raw` and, for the first differing frame, PPMs of the
 //! reference, the port and a difference mask.
@@ -22,11 +26,14 @@ struct Args {
     out: Option<PathBuf>,
     frames: Option<usize>,
     quiet: bool,
+    enhanced: Option<(usize, usize)>,
+    shots: Vec<usize>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
     let (mut capture, mut out, mut frames, mut quiet) = (None, None, None, false);
+    let (mut enhanced, mut shots) = (None, Vec::new());
     while let Some(a) = it.next() {
         match a.as_str() {
             "--out" => out = Some(it.next().ok_or("--out needs a value")?.into()),
@@ -34,12 +41,28 @@ fn parse_args() -> Result<Args, String> {
                 frames = Some(it.next().ok_or("--frames needs a value")?.parse().map_err(|e| format!("--frames: {e}"))?)
             }
             "--quiet" => quiet = true,
+            "--enhanced" => {
+                let v = it.next().ok_or("--enhanced needs WxH")?;
+                let (w, h) = v.split_once('x').ok_or("--enhanced needs WxH")?;
+                enhanced = Some((w.parse().map_err(|_| "bad --enhanced")?, h.parse().map_err(|_| "bad --enhanced")?));
+            }
+            "--shots" => {
+                shots = it
+                    .next()
+                    .ok_or("--shots needs F[,F..]")?
+                    .split(',')
+                    .map(|f| f.parse().map_err(|_| format!("bad --shots {f}")))
+                    .collect::<Result<_, _>>()?
+            }
             "-h" | "--help" => return Err(String::new()),
             _ if capture.is_none() && !a.starts_with('-') => capture = Some(a.into()),
             _ => return Err(format!("unexpected argument {a}")),
         }
     }
-    Ok(Args { capture: capture.ok_or("missing CAPTURE_DIR")?, out, frames, quiet })
+    if enhanced.is_some() && out.is_none() {
+        return Err("--enhanced needs --out".into());
+    }
+    Ok(Args { capture: capture.ok_or("missing CAPTURE_DIR")?, out, frames, quiet, enhanced, shots })
 }
 
 /// The harness's `--paint` test pattern (`test_pattern` in harness.c).
@@ -342,6 +365,12 @@ fn run(args: Args) -> Result<bool, String> {
     if let Vis::Alchemy(a) = &mut vis {
         alchemy_setup(a, &meta, w, h)?;
     }
+    if let Some((ew, eh)) = args.enhanced {
+        vis.get().resize(ew, eh);
+        if !vis.get().set_enhanced(true) {
+            return Err(format!("{name} has no enhanced mode yet"));
+        }
+    }
     let repeat_every: usize =
         meta.get("repeat_every").map(|_| meta_num(&meta, "repeat_every")).transpose()?.unwrap_or(0);
     let states = parse_states(&meta)?;
@@ -383,6 +412,18 @@ fn run(args: Args) -> Result<bool, String> {
             }
         }
         vis.get().render(&tl);
+        if args.enhanced.is_some() {
+            if args.shots.contains(&f) {
+                let out = args.out.as_ref().unwrap();
+                let fr = vis.get().frame();
+                write_ppm(&out.join(format!("enh-{f}.ppm")), fr.width(), fr.height(), fr.pixels().iter().copied())
+                    .map_err(|e| format!("enh-{f}.ppm: {e}"))?;
+                let r = &reference[f * frame_bytes..][..frame_bytes];
+                let px = r.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b) & 0xffffff);
+                write_ppm(&out.join(format!("orig-{f}.ppm")), w, h, px).map_err(|e| format!("orig-{f}.ppm: {e}"))?;
+            }
+            continue;
+        }
         // At another size than the capture's rectangle the original stretches its
         // picture (StretchBlt): not compared.
         let fr = vis.get().frame();
@@ -438,6 +479,10 @@ fn run(args: Args) -> Result<bool, String> {
         if args.out.is_some() {
             all_ours.extend_from_slice(&ours);
         }
+    }
+    if args.enhanced.is_some() {
+        println!("{n} frames rendered in enhanced mode, {} written", args.shots.len());
+        return Ok(true);
     }
     if let Some(out) = &args.out {
         fs::write(out.join("frames.raw"), &all_ours).map_err(|e| format!("frames.raw: {e}"))?;

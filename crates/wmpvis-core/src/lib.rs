@@ -56,6 +56,19 @@ pub trait Visualization {
     fn select_preset(&mut self, _index: usize) -> bool {
         false
     }
+    /// Enhanced mode: the visualization draws at the size it is given by
+    /// [`resize`](Self::resize) (the window's, in physical pixels), with everything
+    /// sized as it looked at the original's resolution, and with the fixes listed in
+    /// `docs/re/enhancements.md` for it. Off (the default) is the original, pixel for
+    /// pixel. Returns false, changing nothing, if the visualization has no enhanced
+    /// mode yet.
+    fn set_enhanced(&mut self, _on: bool) -> bool {
+        false
+    }
+    /// Whether enhanced mode is on.
+    fn enhanced(&self) -> bool {
+        false
+    }
     /// The fixed render sizes the visualization offers (Battery's options page);
     /// empty if it has no choice.
     fn resolutions(&self) -> &[(i32, i32)] {
