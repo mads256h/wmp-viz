@@ -24,18 +24,23 @@ pub struct ShiftData {
     pub incomplete: bool,
     /// `+0xc`: first row not built yet.
     pub progress: i32,
+    /// Rows built at the reference height's pace (enhanced mode builds a taller
+    /// logical table in step with it); `progress` itself otherwise.
+    pub ref_progress: i32,
 }
 
 impl ShiftData {
     fn free(&mut self) {
         self.table = Vec::new();
         self.progress = 0;
+        self.ref_progress = 0;
         self.incomplete = true;
     }
 
     fn allocate(&mut self, w: i32, h: i32) {
         self.table = vec![0; (w * h) as usize];
         self.progress = 0;
+        self.ref_progress = 0;
         self.incomplete = true;
     }
 
@@ -79,6 +84,11 @@ pub struct Shift {
     row_offset: Vec<i32>,
     /// `+0x328`: `mult[k][p] = trunc((p - width) * (k + 1) / 23)`, `p` in `0..2*width`.
     mult: Vec<Vec<i16>>,
+    /// The `width` in `mult`'s definition (the larger side, see
+    /// `build_multiplication_tables`).
+    mult_offset: i32,
+    /// The reference height (the render data's), whose pace tables are built at.
+    ref_height: i32,
 }
 
 impl Shift {
@@ -95,7 +105,7 @@ impl Shift {
         children.push(ShiftChild::stretch());
         children.push(ShiftChild::snafu());
         children.push(ShiftChild::snafu());
-        let empty = || ShiftData { table: Vec::new(), incomplete: true, progress: 0 };
+        let empty = || ShiftData { table: Vec::new(), incomplete: true, progress: 0, ref_progress: 0 };
         Self {
             base: spec.base(),
             transition_mode: 0,
@@ -115,6 +125,8 @@ impl Shift {
             transition_counter: 0,
             row_offset: Vec::new(),
             mult: Vec::new(),
+            mult_offset: 0,
+            ref_height: 0,
         }
     }
 
@@ -123,10 +135,15 @@ impl Shift {
         let (w, h) = (self.base.width, self.base.height);
         self.row_offset = (0..=h).map(|y| w * y).collect();
         let step = (1.0f32 / 23.0) as f64; // the binary stores 1/23 as a float: 0.043478261679410934
+        // The original indexes both axes from `width`, which only fits a surface no
+        // taller than wide (every original size); enhanced mode's tall surfaces need
+        // the larger side.
+        let m = w.max(h);
+        self.mult_offset = m;
         self.mult = (0..TRANSITION_STEPS)
             .map(|k| {
                 let f = (k + 1) as f64 * step;
-                (0..2 * w).map(|p| ftol((p - w) as f64 * f) as i16).collect()
+                (0..2 * m).map(|p| ftol((p - m) as f64 * f) as i16).collect()
             })
             .collect();
     }
@@ -178,6 +195,7 @@ impl Shift {
             y += 1;
         }
         data.progress = y;
+        data.ref_progress = self.ref_height;
         data.incomplete = false;
     }
 
@@ -197,11 +215,20 @@ impl Shift {
         let b = self.next2.map(|i| &self.children[i]);
         let mut y = self.data[nxt].progress as u32;
         let mut p = self.row_offset[y as usize] as usize;
+        // Three rows a frame of the reference height; a taller table as many as
+        // keep it in step, so it is complete at the same frame.
+        let rh = self.ref_height;
+        let mut r = self.data[nxt].ref_progress;
         for _ in 0..3 {
-            if y == h as u32 {
+            if r == rh {
                 self.data[nxt].incomplete = false;
                 break;
             }
+            r += 1;
+        }
+        self.data[nxt].ref_progress = r;
+        let target = if rh == h { r } else { ((r as i64 * h as i64 + rh as i64 - 1) / rh as i64) as i32 };
+        while (y as i32) < target {
             for x in 0..w {
                 let (nx, ny) = Self::map(a, b, x, y as i32);
                 self.data[nxt].table[p] = (self.row_offset[ny as usize] + nx) as u32;
@@ -209,8 +236,9 @@ impl Shift {
                     let c = self.data[self.cur].table[p];
                     let cx = (c as i32) % w;
                     let cy = (c / w as u32) as i32;
-                    let ix = (w - cx + nx) as usize;
-                    let iy = (w - cy + ny) as usize;
+                    let m = self.mult_offset;
+                    let ix = (m - cx + nx) as usize;
+                    let iy = (m - cy + ny) as usize;
                     for (k, t) in self.transitions.iter_mut().enumerate() {
                         let m = &self.mult[k];
                         t.table[p] = (self.row_offset[(m[iy] as i32 + cy) as usize] + m[ix] as i32 + cx) as u32;
@@ -289,6 +317,7 @@ impl Shift {
     /// `CToleranceShift::UpdateTables` (0x4b0de476): returns the table to shift with.
     fn update_tables(&mut self, rd: &RenderData, rng: &mut dyn Rand) -> Slot {
         self.allow_transitions = !rd.plain_shift;
+        self.ref_height = rd.height as i32;
         if !self.data[self.cur].allocated() {
             self.size_change(rng);
         }
@@ -360,6 +389,7 @@ impl Effect for Shift {
             let cur = self.cur;
             self.data[cur].incomplete = true;
             self.data[cur].progress = 0;
+            self.data[cur].ref_progress = 0;
             self.complete_table(cur, self.current, self.current2);
             return;
         }
@@ -393,6 +423,7 @@ impl Effect for Shift {
             let nxt = self.nxt;
             self.data[nxt].incomplete = true;
             self.data[nxt].progress = 0;
+            self.data[nxt].ref_progress = 0;
             self.next = self.select_random_shift(rng);
             if rng.rand() % 5 == 0
                 && let Some(a) = self.next
@@ -413,6 +444,7 @@ impl Effect for Shift {
             let cur = self.cur;
             self.data[cur].incomplete = true;
             self.data[cur].progress = 0;
+            self.data[cur].ref_progress = 0;
         }
     }
 
@@ -434,6 +466,9 @@ impl Effect for Shift {
 pub fn perform_shift(table: &[u32], rd: &mut RenderData) {
     if table.is_empty() {
         return;
+    }
+    if let Some(h) = rd.hi.as_deref_mut() {
+        return h.shift(table);
     }
     if rd.has_mmx && !rd.plain_shift {
         mmx_blur_shift(table, rd);

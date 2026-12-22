@@ -3,7 +3,9 @@
 //! (`CTLineRender`) and the waveform renderer (`CTWaveformRender`).
 //! See `docs/re/alchemy-wonderwave.md`.
 
+use super::hi::Place;
 use super::random::safe_mod;
+use super::render_data::Target;
 use crate::x87::{Ext, fcos, fpatan, fsin, ftol, round_float};
 use crate::{Rand, Surface, TimedLevel};
 
@@ -447,11 +449,13 @@ impl WaveformRender {
     }
 
     /// `CTWaveformRender::RenderWaveform` (0x4b0dcca0): the waveform along the
-    /// line from `(x1, y1)` to `(x2, y2)`, offset perpendicular to it.
+    /// line from `(x1, y1)` to `(x2, y2)`, offset perpendicular to it. Enhanced, the
+    /// same points unrounded, the line's points placed by `place`, as one stroke.
     #[allow(clippy::too_many_arguments)]
     pub fn render_waveform(
         &mut self,
-        surface: &mut Surface,
+        target: &mut Target,
+        place: Place,
         levels: &TimedLevel,
         x1: i32,
         y1: i32,
@@ -482,6 +486,16 @@ impl WaveformRender {
         self.color.length = n / self.color.count;
         self.on_start_line(rng);
 
+        // Enhanced: the unrounded points, at pixel centres, placed.
+        let at = |h: &super::hi::AlchemyHi, bx: f64, by: f64, ox: f64, oy: f64| {
+            let (x, y) = h.place(place, bx + 0.5, by + 0.5);
+            (x + ox, y + oy)
+        };
+        let (mut hp, mut hm) = ((0.0, 0.0), (0.0, 0.0));
+        if let Target::Hi(h) = target {
+            hp = at(h, x1f, y1f, ox, oy);
+            hm = at(h, x1f, y1f, -ox, -oy);
+        }
         let (nf, dxf, dyf) = (n as f32 as f64, dx as f32 as f64, dy as f32 as f64);
         for i in 1..n {
             let t = (i as f64 / nf) as f32 as f64;
@@ -492,25 +506,46 @@ impl WaveformRender {
             let x = round_f64(ox + bx);
             let oy = l * sin_a;
             let y = round_f64(oy + by);
-            self.line.draw_clipped_line(surface, px, py, x, y, rng);
+            let c = self.line.color.current;
+            match target {
+                Target::Px(surface) => self.line.draw_clipped_line(surface, px, py, x, y, rng),
+                Target::Hi(h) => {
+                    let q = at(h, bx, by, ox, oy);
+                    h.segment(hp.0, hp.1, q.0, q.1, c);
+                    hp = q;
+                }
+            }
             (px, py) = (x, y);
             if self.mirror {
                 // The mirrored point uses the offsets as stored to floats.
-                let x = round_f64(-(ox as f32 as f64) + bx);
-                let y = round_f64(-(oy as f32 as f64) + by);
-                self.line.draw_clipped_line(surface, mx, my, x, y, rng);
+                let (ox, oy) = (ox as f32 as f64, oy as f32 as f64);
+                let x = round_f64(-ox + bx);
+                let y = round_f64(-oy + by);
+                match target {
+                    Target::Px(surface) => self.line.draw_clipped_line(surface, mx, my, x, y, rng),
+                    Target::Hi(h) => {
+                        let q = at(h, bx, by, -ox, -oy);
+                        h.segment(hm.0, hm.1, q.0, q.1, c);
+                        hm = q;
+                    }
+                }
                 (mx, my) = (x, y);
             }
             self.on_start_line(rng);
         }
+        if let Target::Hi(h) = target {
+            h.stroke(self.line.mode, self.line.blend, self.line.margin);
+        }
     }
 
     /// `CTWaveformRender::RenderWaveformRad` (0x4b0dcf57): a waveform of length
-    /// `length` through `(cx, cy)` at angle `angle`.
+    /// `length` through `(cx, cy)` at angle `angle`. Enhanced, drawn `stretch` times
+    /// as long (the same points, spaced out).
     #[allow(clippy::too_many_arguments)]
     pub fn render_waveform_rad(
         &mut self,
-        surface: &mut Surface,
+        target: &mut Target,
+        stretch: f64,
         levels: &TimedLevel,
         cx: i32,
         cy: i32,
@@ -527,7 +562,8 @@ impl WaveformRender {
         let b = a + PI_F32;
         let y2 = round_float(fsin(b).fmul(half) as f32) + cy;
         let x2 = round_float(fcos(b as f32 as f64).fmul(half) as f32) + cx;
-        self.render_waveform(surface, levels, x1, y1, x2, y2, rng);
+        let place = Place::Scaled { cx: cx as f64 + 0.5, cy: cy as f64 + 0.5, k: stretch };
+        self.render_waveform(target, place, levels, x1, y1, x2, y2, rng);
     }
 }
 
@@ -543,5 +579,52 @@ mod tests {
         // RoundFloat rounds half away from zero: -0.5 → -1.
         assert_eq!(interpolate_rgb(0x000001, 0x000000, 0.5), 0x000000);
         assert_eq!(interpolate_rgb(0xff000000, 0, 0.5), 0); // top byte dropped
+    }
+}
+
+#[cfg(test)]
+mod profile {
+    use super::*;
+    use crate::MsvcRand;
+
+    /// Cross-sections of a line in each mode on black, colour 0x0000ff (blue = 255).
+    #[test]
+    #[ignore]
+    fn line_profiles() {
+        let mut rng = MsvcRand::with_seed(1);
+        for (mode, blend) in [(0, 0.0f32), (1, 0.0), (2, 0.1), (3, 0.5)] {
+            for (dx, dy) in [(100, 0), (100, 50), (100, 100)] {
+                let mut s = Surface::new(200, 200);
+                let mut l = LineRender::new(&mut rng);
+                l.setup_render_mode(mode, &s);
+                l.blend = blend;
+                l.color.current = 0xff;
+                l.hold_color = true;
+                l.draw_line(&mut s, 50, 50, 50 + dx, 50 + dy, &mut rng);
+                // Sum across the line per unit length, and the profile by perpendicular distance.
+                let len = ((dx * dx + dy * dy) as f64).sqrt();
+                let (nx, ny) = (-dy as f64 / len, dx as f64 / len);
+                let mut bins = [0.0f64; 9];
+                let mut cnt = [0.0f64; 9];
+                for y in 0..200 {
+                    for x in 0..200 {
+                        let (px, py) = ((x - 50) as f64, (y - 50) as f64);
+                        let along = (px * dx as f64 + py * dy as f64) / len;
+                        if along < 20.0 || along > len - 20.0 {
+                            continue;
+                        }
+                        let d = px * nx + py * ny;
+                        let b = (d + 4.5).floor();
+                        if (0.0..9.0).contains(&b) {
+                            bins[b as usize] += (s.pixels()[y as usize * 200 + x as usize] & 0xff) as f64 / 255.0;
+                            cnt[b as usize] += 1.0;
+                        }
+                    }
+                }
+                let prof: Vec<String> = (0..9).map(|i| format!("{:.2}", bins[i] / cnt[i].max(1.0))).collect();
+                let area: f64 = (0..9).map(|i| bins[i] / cnt[i].max(1.0)).sum();
+                eprintln!("mode {mode} ({dx},{dy}): {} area {area:.2}", prof.join(" "));
+            }
+        }
     }
 }

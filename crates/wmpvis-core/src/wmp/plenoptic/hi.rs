@@ -19,11 +19,9 @@
 use super::Audio;
 use super::particles::Particles;
 use crate::raster;
-use crate::wmp::hires::{Hi, kernel, par_bands};
+use crate::wmp::fblur::{FBlur, Finish, Px};
+use crate::wmp::hires::{Hi, par_bands};
 use crate::x87::{fcos, fsin, ftol};
-
-/// A pixel: the DIB's bytes (blue, green, red, alpha) as floats.
-pub(super) type Px = [f32; 4];
 
 fn lanes(c: u32) -> Px {
     [0, 8, 16, 24].map(|s| ((c >> s) & 0xff) as f32)
@@ -36,196 +34,6 @@ enum Op {
     Add(f32),
     /// Mode Average: `s` of the way to `c` (`1 − 2⁻ⁿ` for `n` plots).
     Average(f32),
-}
-
-/// One axis of the blur: a sampled kernel when it is narrow, else three box passes
-/// of nearly the same variance (constant cost at any size).
-enum Kind {
-    Kernel(Vec<f32>),
-    Boxes([usize; 3]),
-}
-
-impl Kind {
-    fn new(var: f64) -> Self {
-        if var < 9.0 {
-            return Kind::Kernel(kernel(var));
-        }
-        // The three odd box widths, at most 4 apart, whose variances, (w² − 1)/12, sum
-        // closest to `var`.
-        let v = |w: usize| ((w * w) as f64 - 1.0) / 12.0;
-        let top = (12.0 * var + 1.0).sqrt() as usize | 1;
-        let mut best = ([1; 3], f64::MAX);
-        for a in (1..=top).step_by(2) {
-            for b in (a..=top).step_by(2) {
-                // Near-equal widths: the sum of very unequal boxes is no Gaussian.
-                for c in (b..=top.min(a + 4)).step_by(2) {
-                    let e = (v(a) + v(b) + v(c) - var).abs();
-                    if e < best.1 {
-                        best = ([a, b, c], e);
-                    }
-                }
-            }
-        }
-        Kind::Boxes(best.0)
-    }
-}
-
-/// A vertical stage: rows in (index `i`, outside the picture zero), each output row
-/// `j` the weighted sum of inputs `j − r ..= j + r`, out once input `j + r` is in.
-struct Stage {
-    /// Weights, or `None` for a box (a running sum).
-    weights: Option<Vec<f32>>,
-    n: usize,
-    ring: Vec<Vec<Px>>,
-    acc: Vec<Px>,
-    out: Vec<Px>,
-}
-
-impl Stage {
-    fn new(weights: Option<Vec<f32>>, n: usize) -> Self {
-        Self { weights, n, ring: Vec::new(), acc: Vec::new(), out: Vec::new() }
-    }
-
-    fn reach(&self) -> usize {
-        self.n / 2
-    }
-
-    fn reset(&mut self, w: usize) {
-        self.ring.resize(self.n, Vec::new());
-        for r in &mut self.ring {
-            r.clear();
-            r.resize(w, [0.0; 4]);
-        }
-        self.acc.clear();
-        self.acc.resize(w, [0.0; 4]);
-        self.out.resize(w, [0.0; 4]);
-    }
-
-    /// Takes input row `i`; true when output row `i − reach` is in `out`.
-    fn take(&mut self, i: usize, h: usize, row: Option<&[Px]>) -> bool {
-        let slot = i % self.n;
-        match &self.weights {
-            None => {
-                let old = &mut self.ring[slot];
-                let inv = 1.0 / self.n as f32;
-                let row = row.unwrap_or(&[]);
-                let zero = [0.0f32; 4];
-                let w = self.acc.len();
-                for x in 0..w {
-                    let r = if row.is_empty() { zero } else { row[x] };
-                    let (a, o) = (&mut self.acc[x], &mut old[x]);
-                    let mut v = [0.0f32; 4];
-                    for c in 0..4 {
-                        a[c] += r[c] - o[c];
-                        v[c] = a[c] * inv;
-                    }
-                    *o = r;
-                    self.out[x] = v;
-                }
-            }
-            Some(k) => {
-                match row {
-                    Some(row) => self.ring[slot].copy_from_slice(row),
-                    None => self.ring[slot].fill([0.0; 4]),
-                }
-                self.out.fill([0.0; 4]);
-                // Input i − n + 1 + t, for t in 0..n (rows before 0 are still zero).
-                for (t, &kw) in k.iter().enumerate() {
-                    let src = &self.ring[(i + 1 + t) % self.n];
-                    for (o, s) in self.out.iter_mut().zip(src) {
-                        for c in 0..4 {
-                            o[c] += kw * s[c];
-                        }
-                    }
-                }
-            }
-        }
-        (self.reach()..self.reach() + h).contains(&i)
-    }
-}
-
-/// Feeds input row `i` to stage `s` and on down the chain; the output row index if
-/// the last stage gave one.
-fn push(st: &mut [Stage], s: usize, i: usize, h: usize, row: Option<&[Px]>) -> Option<usize> {
-    let (head, tail) = st.split_at_mut(s + 1);
-    let cur = &mut head[s];
-    if !cur.take(i, h, row) {
-        return None;
-    }
-    let j = i - cur.reach();
-    if tail.is_empty() {
-        return Some(j);
-    }
-    let out = std::mem::take(&mut cur.out);
-    let r = push(tail, 0, j, h, Some(&out));
-    head[s].out = out;
-    r
-}
-
-/// The blur along one axis.
-struct Axis {
-    kind: Kind,
-}
-
-impl Axis {
-    fn new(var: f64) -> Self {
-        Self { kind: Kind::new(var) }
-    }
-
-    /// Fresh stages to run it down rows `w` long.
-    fn stages(&self, w: usize) -> Vec<Stage> {
-        let mut st = match &self.kind {
-            Kind::Kernel(k) => vec![Stage::new(Some(k.clone()), k.len())],
-            Kind::Boxes(b) => b.iter().map(|&n| Stage::new(None, n)).collect(),
-        };
-        for s in &mut st {
-            s.reset(w);
-        }
-        st
-    }
-}
-
-fn row_kernel(src: &[Px], dst: &mut [Px], k: &[f32]) {
-    let r = (k.len() / 2) as isize;
-    let n = src.len() as isize;
-    for (x, d) in dst.iter_mut().enumerate() {
-        let mut acc = [0.0f32; 4];
-        for (j, &kw) in k.iter().enumerate() {
-            let sx = x as isize + j as isize - r;
-            if (0..n).contains(&sx) {
-                let s = src[sx as usize];
-                for c in 0..4 {
-                    acc[c] += kw * s[c];
-                }
-            }
-        }
-        *d = acc;
-    }
-}
-
-fn row_box(src: &[Px], dst: &mut [Px], width: usize) {
-    let r = width / 2;
-    let n = src.len();
-    let inv = 1.0 / width as f32;
-    let mut acc = [0.0f32; 4];
-    for s in &src[..r.min(n)] {
-        for c in 0..4 {
-            acc[c] += s[c];
-        }
-    }
-    for x in 0..n {
-        if x + r < n {
-            for c in 0..4 {
-                acc[c] += src[x + r][c];
-            }
-        }
-        if x > r {
-            for c in 0..4 {
-                acc[c] -= src[x - r - 1][c];
-            }
-        }
-        dst[x] = acc.map(|v| v * inv);
-    }
 }
 
 /// The canvas and what the drawing keeps between frames.
@@ -241,14 +49,14 @@ pub(super) struct HiCanvas {
     c: Vec<Px>,
     /// The blur's rows blurred across.
     s1: Vec<Px>,
-    /// The blur's axes, copying and in place.
-    passes: [(Axis, Axis); 2],
+    /// The blur, copying and in place.
+    passes: [FBlur; 2],
 }
 
 impl HiCanvas {
     pub fn new(hi: Hi, lw: i32, lh: i32) -> Self {
         let n = (hi.nw * hi.nh) as usize;
-        let k2 = |v: f64| (Axis::new(v * hi.kx * hi.kx), Axis::new(v * hi.ky * hi.ky));
+        let k2 = |v: f64| FBlur::new(v * hi.kx * hi.kx, v * hi.ky * hi.ky, false);
         Self { hi, lw, lh, t: vec![[0.0; 4]; n], c: Vec::new(), s1: vec![[0.0; 4]; n], passes: [k2(0.5), k2(1.0)] }
     }
 
@@ -259,59 +67,16 @@ impl HiCanvas {
 
     /// 0x4b8cf117 scaled: the main canvas blurred into the layer canvas
     /// (`in_place` false) or into itself, each channel less the pass's loss.
-    ///
-    /// Across, row by row; then down, in bands of rows: each band's rows flow
-    /// through the vertical stages (each keeping a ring of the rows it spans),
-    /// starting as far above the band as the stages reach.
     pub fn blur(&mut self, fade: u8, in_place: bool) {
         let (w, h) = (self.hi.nw as usize, self.hi.nh as usize);
         let loss = if in_place { 2.0 * fade as f32 + 0.75 } else { fade as f32 + 0.375 };
         if !in_place && self.c.len() != w * h {
             self.c = vec![[0.0; 4]; w * h];
         }
-        let (across, down) = &self.passes[in_place as usize];
-        let src = &self.t;
-        par_bands(&mut self.s1, w, |y0, band| {
-            let mut tmp = vec![[0.0f32; 4]; w];
-            for (r, row) in band.chunks_mut(w).enumerate() {
-                let src = &src[(y0 + r) * w..][..w];
-                match &across.kind {
-                    Kind::Kernel(k) => row_kernel(src, row, k),
-                    Kind::Boxes(b) => {
-                        row_box(src, row, b[0]);
-                        row_box(row, &mut tmp, b[1]);
-                        row_box(&tmp, row, b[2]);
-                    }
-                }
-            }
-        });
-        let s1 = &self.s1;
+        let blur = &self.passes[in_place as usize];
+        blur.across(&self.t, &mut self.s1, w);
         let dst = if in_place { &mut self.t } else { &mut self.c };
-        par_bands(dst, w, |y0, band| {
-            let y1 = y0 + band.len() / w;
-            let mut st = down.stages(w);
-            let reach: usize = st.iter().map(Stage::reach).sum();
-            let mut emit = |j: Option<usize>, st: &[Stage]| {
-                if let Some(j) = j.filter(|j| (y0..y1).contains(j)) {
-                    let out = &st[st.len() - 1].out;
-                    for (d, o) in band[(j - y0) * w..][..w].iter_mut().zip(out) {
-                        *d = o.map(|v| (v - loss).max(0.0));
-                    }
-                }
-            };
-            for i in y0.saturating_sub(reach)..h.min(y1 + reach) {
-                let j = push(&mut st, 0, i, h, Some(&s1[i * w..][..w]));
-                emit(j, &st);
-            }
-            if y1 + reach > h {
-                for s in 0..st.len() {
-                    for i in h..h + st[s].reach() {
-                        let j = push(&mut st, s, i, h, None);
-                        emit(j, &st);
-                    }
-                }
-            }
-        });
+        blur.down(&self.s1, dst, w, h, Finish::Loss(loss));
     }
 
     /// 0x4b8cefa5 between pixels: the layer canvas magnified by `zoom` about the
@@ -576,16 +341,6 @@ mod tests {
                 assert!((vx / m / (want * passes * hi.kx * hi.kx) - 1.0).abs() < 0.05, "{nw}: x {}", vx / m);
                 assert!((vy / m / (want * passes * hi.ky * hi.ky) - 1.0).abs() < 0.05, "{nw}: y {}", vy / m);
             }
-        }
-    }
-
-    #[test]
-    fn boxes_match_the_variance() {
-        for var in [9.0, 9.7, 15.7, 31.4, 100.0] {
-            let Kind::Boxes(b) = Kind::new(var) else { panic!() };
-            assert!(b[2] - b[0] <= 4);
-            let v: f64 = b.iter().map(|&w| ((w * w) as f64 - 1.0) / 12.0).sum();
-            assert!((v - var).abs() / var < 0.05, "{var}: {b:?} gives {v}");
         }
     }
 }

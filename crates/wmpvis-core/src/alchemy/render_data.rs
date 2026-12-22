@@ -1,7 +1,14 @@
 //! `CToleranceRenderData`: per-frame audio analysis and the surfaces effects draw into.
 //! See `docs/re/alchemy-core.md` §2–3.
 
+use super::hi::AlchemyHi;
 use crate::{Surface, TimedLevel};
+
+/// Where effects draw: the original's front surface, or enhanced mode's picture.
+pub enum Target<'a> {
+    Px(&'a mut Surface),
+    Hi(&'a mut AlchemyHi),
+}
 
 const HISTORY: usize = 30;
 
@@ -42,6 +49,10 @@ pub struct RenderData {
     /// DirectDraw `CToleranceSurface::Render` reads it, and nothing calls that,
     /// so in WMP9 it has no effect (`docs/re/alchemy-bassbounce.md`).
     pub zoom_rect: [i32; 4],
+    /// Enhanced mode's picture (see `hi`); the effects still run at `width`×`height`.
+    pub hi: Option<Box<AlchemyHi>>,
+    /// The size Shift builds its tables for: the logical surface's when enhanced.
+    pub shift_size: (usize, usize),
 }
 
 impl RenderData {
@@ -69,6 +80,8 @@ impl RenderData {
             history_index: 0,
             levels: Box::default(),
             zoom_rect: [0; 4],
+            hi: None,
+            shift_size: (width, height),
         }
     }
 
@@ -79,6 +92,14 @@ impl RenderData {
 
     pub fn front_mut(&mut self) -> &mut Surface {
         &mut self.surfaces[self.front]
+    }
+
+    /// Where effects draw this frame.
+    pub fn target(&mut self) -> Target<'_> {
+        match &mut self.hi {
+            Some(h) => Target::Hi(h),
+            None => Target::Px(&mut self.surfaces[self.front]),
+        }
     }
 
     pub fn back_mut(&mut self) -> &mut Surface {

@@ -29,7 +29,7 @@ regression captures are re-run after each change.
 | Battery | the `Resolution` setting's size (384×288 by default) | ✅ see below |
 | Ambience | `Assault_Resolution`'s size (256×192 by default) | ✅ see below |
 | Plenoptic | 256×192 (the default `Plenoptic_Resolution`) | ✅ see below |
-| Alchemy | — | not yet (original shown) |
+| Alchemy | 384×288 (the DirectDraw size) | ✅ see below |
 
 ### Battery
 
@@ -107,6 +107,32 @@ bottom-up like the original's DIB:
 - About 4–9 ms a frame at 1920×1080: the blur, zoom, drawing and conversion run in bands of rows on up to 12
   threads (one on wasm).
 
+### Alchemy
+
+The effects run as in the original, on the 384×288 reference geometry, so they make the same `rand()` calls
+and the schedule picks the same effects, parameters and colours (test `enhanced_keeps_the_rand_stream`, wide
+and tall). Only their drawing changes, onto a floating-point picture at native size (`alchemy/hi.rs`):
+
+- **Shift:** its tables are built for the logical surface (the window's shape), at the reference's pace (three
+  reference rows a frame, a taller table in step, so it completes at the same frame and Randomize waits as
+  long). Each native pixel moves by the logical pixels' displacement, interpolated except across seams, as in
+  Ambience. The MMX path's character stays: the shifted image lands two rows down (the picture streams
+  downwards) and the top two rows are filled from the table's first two pixels. The blur is a Gaussian of
+  `(3·avg4 + c) / 4`'s variance (0.375 per axis) that **wraps round the edges** like the MMX code (the top
+  row's upper neighbour is the bottom row) and is **rounded down to whole levels** like its integer sums. Both
+  matter: with black edges or a fixed average loss, the dim flat backgrounds the original keeps for minutes
+  fade to black.
+- **Lines** (WonderWave, SuperStar, AtomBalls' wave) are the same points unrounded, as anti-aliased strokes
+  with the cross-section each `CTLineRender` mode leaves (measured on the original's plotter, test
+  `line_profiles`: mode 0 a 10% line, mode 1 a solid core with 55% shoulders, modes 2–3 softer, by the blend),
+  inside the modes' margins.
+- **Balls:** AtomBalls' disc and rim at full precision.
+- **Two sizes:** SuperStar centred at the reference scale; WonderWave through the centre and as long as the
+  surface's diagonal (the same points, spaced out); AtomBalls' positions spread over the surface (they wander
+  the whole window), their sizes the reference's. BassBounce's zoom rectangle (the `--bass-bounce` option) is
+  mapped to the native picture.
+- About 15 ms a frame at 1920×1080.
+
 ## Alchemy (mpvis.dll)
 
 | what | evidence | status in binary | enhancement idea |
@@ -128,6 +154,7 @@ bottom-up like the original's DIB:
 | **WonderWave's waveform** | `NormalRender` passes `ftol(amplitude) * height` with amplitude in 0.1..0.425, so the amplitude is always 0 and the "waves" are straight lines (`docs/re/alchemy-wonderwave.md`) | bug: the shape code (`CTLevelScale` windows, mirroring) is fully implemented but has no effect | `ftol(amplitude * height)`: real waveforms |
 | `CTWaveformRender` smooth segment colours (+0x89) | `OnStartWaveformLine` fades the colour along each segment when set | never set | smoother colour gradients |
 | AtomBalls' **second target size** (+0xd8) and **spring mass** (+0x148) | Randomize draws a second size (1 in 15 differs from the first) and sets mass 1.0 | never read; mass is always 1 | let the size spring pull towards a second target, vary the mass |
+| Shift's transition **multiplication tables** are indexed from the width on both axes | `iy = width − cy + ny` into a `2·width` table | only fits surfaces no taller than wide, which every original size is; enhanced mode's tall surfaces index from the larger side | — |
 | AtomBalls' **re-placement** on resize | SizeChange re-places the ball at random when it is outside the screen | unreachable: `SetBounceRect` has already moved it inside | — |
 | **BassBounce's zoom** | writes a zoom rectangle that shrinks on strong beats (RenderData +0x48) | only the DirectDraw presenter reads it, and nothing calls that, so it has no effect | zoom the presented picture with `RenderData::zoom_rect`: the bass bounce as designed |
 | Higher internal resolution | DDraw path fixed at 384×288. The D3D path goes up to 1024² by window size | — | render at the canvas size |

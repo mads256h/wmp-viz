@@ -170,7 +170,10 @@ impl Schedule {
         }
         if rd.size_changed {
             for e in effects.iter_mut() {
-                set_size(e.as_mut(), rd.width as i32, rd.height as i32, rng);
+                // Shift's tables cover the surface the picture has (enhanced: the
+                // logical surface); everything else keeps the reference geometry.
+                let (w, h) = if e.base().kind == kind::SHIFT { rd.shift_size } else { (rd.width, rd.height) };
+                set_size(e.as_mut(), w as i32, h as i32, rng);
             }
         }
         if !rd.frozen {

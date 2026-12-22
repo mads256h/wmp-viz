@@ -1,0 +1,337 @@
+//! Alchemy's enhanced mode: the picture at the window's native size, in floating
+//! point (see `wmp::hires` for the logical/native scheme).
+//!
+//! The effects run as in the original, on the 384×288 reference geometry, so they
+//! make the same `rand()` calls and choices; only their drawing comes here, mapped
+//! onto the logical surface (the window's shape at the reference scale). The Shift
+//! effect's tables are built for the logical surface (at the original's pace, see
+//! `Shift::build_next_table`) and applied per native pixel:
+//!
+//! - the displacement of the logical pixels round each native pixel, interpolated
+//!   (not across seams), as Ambience does; the MMX path's two-row drift (the shifted
+//!   image lands two rows down) and its top rows, filled from the table's first two
+//!   pixels, are kept: they are what everyone saw;
+//! - the blur `(3·avg4 + c) / 4` as a Gaussian of its variance, 0.375 per axis,
+//!   wrapping round the edges as the MMX code does, and rounded down to whole levels
+//!   like its integer sums: flat areas keep their colour (the dim backgrounds that
+//!   linger), detail fades (a fixed average loss would fade everything);
+//! - lines as anti-aliased strokes with the cross-section each `CTLineRender` mode
+//!   gives (measured: `wave.rs`, test `line_profiles`), the balls' discs and rims
+//!   at full precision.
+
+use crate::Surface;
+use crate::wmp::fblur::{FBlur, Finish, Px};
+use crate::wmp::hires::{Hi, par_bands};
+use crate::x87::fcos;
+
+fn lanes(c: u32) -> Px {
+    [0, 8, 16, 24].map(|s| ((c >> s) & 0xff) as f32)
+}
+
+/// How an effect's reference coordinates map onto the logical surface.
+#[derive(Clone, Copy, Debug)]
+pub enum Place {
+    /// The reference box centred: shapes at the centre (SuperStar).
+    Centred,
+    /// Stretched over the surface: what wanders the screen (AtomBalls).
+    Spread,
+    /// Centred and scaled by `k` about `(cx, cy)`: lines across the whole surface
+    /// (WonderWave).
+    Scaled { cx: f64, cy: f64, k: f64 },
+}
+
+pub struct AlchemyHi {
+    pub(crate) hi: Hi,
+    /// The logical size.
+    pub lw: i32,
+    pub lh: i32,
+    /// The picture (the front surface) and the shift's staging picture.
+    cur: Vec<Px>,
+    stage: Vec<Px>,
+    s1: Vec<Px>,
+    blur: FBlur,
+    /// The stroke being gathered: segments (logical points) and their colours.
+    segs: Vec<([f64; 4], u32)>,
+    /// Per native pixel, the colour of the segment that covers it most (the
+    /// coverage goes in the alpha lane).
+    col: Vec<u32>,
+    pub out: Surface,
+}
+
+impl AlchemyHi {
+    pub(crate) fn new(hi: Hi, lw: i32, lh: i32) -> Self {
+        let n = (hi.nw * hi.nh) as usize;
+        Self {
+            hi,
+            lw,
+            lh,
+            cur: vec![[0.0; 4]; n],
+            stage: vec![[0.0; 4]; n],
+            s1: vec![[0.0; 4]; n],
+            // The MMX blur wraps round: the top row's upper neighbour is the bottom
+            // row, the first column's left one the row before's last pixel.
+            blur: FBlur::new(0.375 * hi.kx * hi.kx, 0.375 * hi.ky * hi.ky, true),
+            segs: Vec::new(),
+            col: vec![0; n],
+            out: Surface::new(hi.nw as usize, hi.nh as usize),
+        }
+    }
+
+    /// Where a reference point lands on the logical surface: the reference box
+    /// centred.
+    pub fn centred(&self, x: f64, y: f64) -> (f64, f64) {
+        (x + (self.lw - self.hi.rw) as f64 * 0.5, y + (self.lh - self.hi.rh) as f64 * 0.5)
+    }
+
+    /// Where a reference point lands spread over the whole surface (for what
+    /// wanders the screen: AtomBalls).
+    pub fn spread(&self, x: f64, y: f64) -> (f64, f64) {
+        (x * self.lw as f64 / self.hi.rw as f64, y * self.lh as f64 / self.hi.rh as f64)
+    }
+
+    /// Where a reference point lands by `place`.
+    pub fn place(&self, place: Place, x: f64, y: f64) -> (f64, f64) {
+        match place {
+            Place::Centred => self.centred(x, y),
+            Place::Spread => self.spread(x, y),
+            Place::Scaled { cx, cy, k } => self.centred(cx + (x - cx) * k, cy + (y - cy) * k),
+        }
+    }
+
+    /// The logical surface's diagonal over the reference's.
+    pub fn diagonal_ratio(&self) -> f64 {
+        let d = |w: i32, h: i32| ((w * w + h * h) as f64).sqrt();
+        d(self.lw, self.lh) / d(self.hi.rw, self.hi.rh)
+    }
+
+    /// `CToleranceShiftData::PerformShift` (MMX path) at native size: `table`
+    /// (`lw`×`lh`, `dst[i] = src[table[i]]`) applied two rows down, blurred.
+    pub fn shift(&mut self, table: &[u32]) {
+        let hi = self.hi;
+        let (lw, lh) = (self.lw as usize, self.lh as usize);
+        let (w, h) = (hi.nw as usize, hi.nh as usize);
+        if table.len() != lw * lh {
+            return;
+        }
+        let disp = |x: usize, y: usize| {
+            let i = y * lw + x;
+            let t = table[i] as usize;
+            [(t % lw) as f32 - x as f32, (t / lw) as f32 - y as f32]
+        };
+        let cell = |p: f64, n: usize| {
+            let p = p.clamp(0.0, (n - 1) as f64);
+            let i = (p as usize).min(n - 1);
+            (i, (i + 1).min(n - 1), (p - i as f64) as f32)
+        };
+        let src = &self.cur;
+        let sample = |x: f64, y: f64| -> Px {
+            let [nx, ny] = hi.native(x, y);
+            let (x0, x1, fx) = cell(nx as f64, w);
+            let (y0, y1, fy) = cell(ny as f64, h);
+            let (a, b, c, d) = (src[y0 * w + x0], src[y0 * w + x1], src[y1 * w + x0], src[y1 * w + x1]);
+            let mut o = [0.0; 4];
+            for k in 0..4 {
+                let top = a[k] + (b[k] - a[k]) * fx;
+                let bot = c[k] + (d[k] - c[k]) * fx;
+                o[k] = top + (bot - top) * fy;
+            }
+            o
+        };
+        // Staging rows 0–1: the table's first two pixels, alternating (the first
+        // loop's pointer never advances).
+        let point = |t: u32| ((t as usize % lw) as f64, (t as usize / lw) as f64);
+        let top = {
+            let (p, q) = (point(table[0]), point(table[1]));
+            let (a, b) = (sample(p.0, p.1), sample(q.0, q.1));
+            [0, 1, 2, 3].map(|k| (a[k] + b[k]) * 0.5)
+        };
+        par_bands(&mut self.stage, w, |y0, band| {
+            for (r, row) in band.chunks_mut(w).enumerate() {
+                let ly = hi.ly((y0 + r) as i32) - 2.0;
+                if ly < -0.5 {
+                    row.fill(top);
+                    continue;
+                }
+                let (ya, yb, fy) = cell(ly, lh);
+                for (nx, d) in row.iter_mut().enumerate() {
+                    let lx = hi.lx(nx as i32);
+                    let (xa, xb, fx) = cell(lx, lw);
+                    let q = [disp(xa, ya), disp(xb, ya), disp(xa, yb), disp(xb, yb)];
+                    let spread = |c: usize| {
+                        let (lo, hi) = q.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(v[c]), h.max(v[c])));
+                        hi - lo
+                    };
+                    let [dx, dy] = if spread(0).max(spread(1)) > 1.5 {
+                        q[(fx >= 0.5) as usize + 2 * (fy >= 0.5) as usize]
+                    } else {
+                        let lerp =
+                            |a: [f32; 2], b: [f32; 2], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                        lerp(lerp(q[0], q[1], fx), lerp(q[2], q[3], fx), fy)
+                    };
+                    *d = sample(lx + dx as f64, ly + dy as f64);
+                }
+            }
+        });
+        self.blur.across(&self.stage, &mut self.s1, w);
+        self.blur.down(&self.s1, &mut self.cur, w, h, Finish::Floor);
+    }
+
+    /// Adds a segment (logical points) to the stroke being gathered.
+    pub fn segment(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, c: u32) {
+        self.segs.push(([x0, y0, x1, y1], c));
+    }
+
+    /// Draws the gathered segments as one stroke in a `CTLineRender` mode, each
+    /// pixel once (by the segment that covers it most), inside `margin` logical
+    /// pixels of the edges.
+    pub fn stroke(&mut self, mode: i32, blend: f32, margin: i32) {
+        if self.segs.is_empty() {
+            return;
+        }
+        // Cross-sections: the core pixel's strength and its neighbours' across.
+        let (core, side) = match mode {
+            0 => (0.09, 0.0),
+            1 => (1.0, 0.55),
+            _ => (0.6 + 0.12 * (0.5 - blend) / 0.4, 0.4 + 0.15 * (0.5 - blend) / 0.4),
+        };
+        let hi = self.hi;
+        let (kx, ky, k) = (hi.kx, hi.ky, hi.k());
+        let w = hi.nw as usize;
+        let m = margin.max(2) as f64;
+        let (x_lo, x_hi) = (m * kx, (self.lw as f64 - m) * kx);
+        let (y_lo, y_hi) = (m * ky, (self.lh as f64 - m) * ky);
+        let segs: Vec<([f64; 4], u32)> =
+            self.segs.drain(..).map(|(s, c)| ([s[0] * kx, s[1] * ky, s[2] * kx, s[3] * ky], c)).collect();
+        let reach = 1.5 * k + 1.0;
+        let col = &mut self.col;
+        // Bands of the colour buffer and the picture, together.
+        let cur = &mut self.cur;
+        let bands: Vec<(usize, &mut [Px], &mut [u32])> = {
+            let h = hi.nh as usize;
+            #[cfg(not(target_arch = "wasm32"))]
+            let n = std::thread::available_parallelism().map_or(1, |n| n.get()).min(12).min(h / 32).max(1);
+            #[cfg(target_arch = "wasm32")]
+            let n = 1;
+            let per = h.div_ceil(n) * w;
+            cur.chunks_mut(per).zip(col.chunks_mut(per)).enumerate().map(|(i, (p, c))| (i * per / w, p, c)).collect()
+        };
+        let work = |(y0, band, cb): (usize, &mut [Px], &mut [u32])| {
+            let bh = band.len() / w;
+            let (top, bottom) = (y0 as f64 - reach, (y0 + bh) as f64 + reach);
+            let mut touched = Vec::new();
+            for &([x0, sy0, x1, sy1], c) in &segs {
+                if sy0.max(sy1) < top || sy0.min(sy1) > bottom {
+                    continue;
+                }
+                let o = y0 as f64;
+                crate::raster::segment_pixels((w as i32, bh as i32), (x0, sy0 - o, x1, sy1 - o), 3.0 * k, |x, y, _| {
+                    let (px, py) = (x as f64 + 0.5, (y0 + y as usize) as f64 + 0.5);
+                    if px < x_lo || px >= x_hi || py < y_lo || py >= y_hi {
+                        return;
+                    }
+                    let d = seg_distance(px, py, x0, sy0, x1, sy1);
+                    // Coverage of the core (a logical pixel wide) and of the whole (3).
+                    let c1 = (0.5 * k + 0.5 - d).clamp(0.0, 1.0);
+                    let c3 = (1.5 * k + 0.5 - d).clamp(0.0, 1.0);
+                    let a = (core as f64 * c1 + side as f64 * (c3 - c1)) as f32;
+                    let i = y as usize * w + x as usize;
+                    let p = &mut band[i][3];
+                    if *p == 0.0 && a > 0.0 {
+                        touched.push(i);
+                    }
+                    if a > *p {
+                        *p = a;
+                        cb[i] = c;
+                    }
+                });
+            }
+            for i in touched {
+                let p = &mut band[i];
+                let a = std::mem::take(&mut p[3]);
+                let c = lanes(cb[i]);
+                for k in 0..3 {
+                    p[k] += a * (c[k] - p[k]);
+                }
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::scope(|s| {
+            let work = &work;
+            for b in bands {
+                s.spawn(move || work(b));
+            }
+        });
+        #[cfg(target_arch = "wasm32")]
+        bands.into_iter().for_each(work);
+    }
+
+    /// `CTStrongRenderAtomBalls::DrawBall` at full precision: centre and radius in
+    /// logical pixels (points).
+    pub fn ball(&mut self, cx: f64, cy: f64, r: f64, strength: f32, color: u32, rim: u32) {
+        if r <= 0.0 {
+            return;
+        }
+        let hi = self.hi;
+        let w = hi.nw as usize;
+        let (color, rim) = (lanes(color), lanes(rim));
+        let reach = r + 3.2;
+        let (na, nb) =
+            (((cx - reach) * hi.kx).floor().max(0.0) as i32, ((cx + reach) * hi.kx).ceil().min(hi.nw as f64) as i32);
+        let (lw, lh) = (self.lw as f64, self.lh as f64);
+        par_bands(&mut self.cur, w, |y0, band| {
+            let y1 = y0 + band.len() / w;
+            let ma = ((cy - reach) * hi.ky).floor().max(y0 as f64) as i32;
+            let mb = ((cy + reach) * hi.ky).ceil().min(y1 as f64) as i32;
+            for ny in ma..mb {
+                let y = (ny as f64 + 0.5) / hi.ky;
+                if y >= lh {
+                    continue;
+                }
+                for nx in na..nb {
+                    let x = (nx as f64 + 0.5) / hi.kx;
+                    if x >= lw {
+                        continue;
+                    }
+                    let (dx, dy) = (x - cx, y - cy);
+                    let mut t = (r * r - (dx * dx + dy * dy)) / r;
+                    let p = &mut band[(ny as usize - y0) * w + nx as usize];
+                    if t >= 1.0 {
+                        let a = t / r;
+                        let k = fcos(a * a * 1.5707963705062866).fmul(strength as f64) as f32;
+                        // interpolate_rgb(color, p, k): `color + (p − color)·k`.
+                        for c in 0..3 {
+                            p[c] = color[c] + (p[c] - color[c]) * k;
+                        }
+                    }
+                    if t > -3.140000104904175 && t < 3.140000104904175 {
+                        t = t.abs();
+                        let k = ((t.cos() + 1.0) * 0.5) as f32;
+                        for c in 0..3 {
+                            p[c] += (rim[c] - p[c]) * k;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// The picture into `out`.
+    pub fn present(&mut self) {
+        let w = self.hi.nw as usize;
+        let cur = &self.cur;
+        par_bands(self.out.pixels_mut(), w, |y0, band| {
+            for (d, s) in band.iter_mut().zip(&cur[y0 * w..]) {
+                let b = |v: f32| (v + 0.5).clamp(0.0, 255.0) as u32;
+                *d = b(s[2]) << 16 | b(s[1]) << 8 | b(s[0]);
+            }
+        });
+    }
+}
+
+fn seg_distance(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
+    let (dx, dy) = (x1 - x0, y1 - y0);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 { (((px - x0) * dx + (py - y0) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    let (qx, qy) = (x0 + t * dx - px, y0 + t * dy - py);
+    (qx * qx + qy * qy).sqrt()
+}
