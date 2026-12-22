@@ -37,6 +37,9 @@ pub(super) struct Engine {
     pub pal: [Rgb; 256],
     /// +0x890: where the fade goes.
     pub target: [Rgb; 256],
+    /// Enhanced mode: the surfaces are at this native size (see `hi`).
+    pub hi: Option<super::hi::Hi>,
+    pub hi_state: super::hi::HiState,
 }
 
 impl Engine {
@@ -58,12 +61,26 @@ impl Engine {
             // A blue ramp until the first fade.
             pal: core::array::from_fn(|i| (i as u32) << 16),
             target: [0; 256],
+            hi: None,
+            hi_state: Default::default(),
         }
+    }
+
+    /// The size sizes that set a scale are measured against: the surface's, or in
+    /// enhanced mode the reference size (see `Hi::rw`).
+    pub fn scale_dims(&self) -> (i32, i32) {
+        self.hi.map_or((self.w, self.h), |hi| (hi.rw, hi.rh))
+    }
+
+    /// The surfaces' size: the logical size, or in enhanced mode the native one.
+    pub fn dims(&self) -> (i32, i32) {
+        self.hi.map_or((self.w, self.h), |hi| (hi.nw, hi.nh))
     }
 
     /// Creating the surfaces (0x4b8be06e): both filled with index 0.
     pub fn create_surfaces(&mut self) {
-        let n = (self.w * self.h) as usize;
+        let (w, h) = self.dims();
+        let n = (w * h) as usize;
         self.a = vec![0; n];
         self.b = vec![0; n];
     }
@@ -185,6 +202,9 @@ impl Engine {
     /// right run on into the previous and next row, up and down across the top and
     /// bottom edges.
     pub fn blur(&mut self, ring: &[u8; 0x500]) {
+        if self.hi.is_some() {
+            return self.hi_blur(ring);
+        }
         core::mem::swap(&mut self.a, &mut self.b);
         let (w, h) = (self.w as usize, self.h as usize);
         let n = w * h;

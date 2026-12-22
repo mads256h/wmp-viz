@@ -5,6 +5,7 @@
 //! map to the new one.
 
 use super::engine::Engine;
+use super::hi::Hi;
 use crate::x87::{fcos, fpatan, fsin, fsin_fcos, ftol};
 use crate::{MsvcRand, Rand};
 
@@ -131,6 +132,16 @@ pub(super) struct Movement {
     cacheable: bool,
     /// The base positions of the rows built so far, for [`MapCache`].
     rec: Vec<(i32, i32)>,
+    /// Enhanced mode: the map is per native pixel (`fmap`, source positions in
+    /// native pixels) and a transition goes from `fold`; `row` counts native rows.
+    hi: Option<Hi>,
+    fmap: Vec<[f32; 2]>,
+    fold: Vec<[f32; 2]>,
+    /// Enhanced: the build's progress in the reference surface's rows, and Swirl's
+    /// jitter (its own, so the shared `rand()` sees the original's calls and
+    /// Randomization makes the original's choices).
+    lrow: i32,
+    jitter_rng: MsvcRand,
 }
 
 /// What a movement's base positions depend on.
@@ -186,28 +197,42 @@ impl Movements {
     /// 0x4b8bffcb: a new size, `trans` allocating transition maps. The same size
     /// with a map keeps everything; otherwise the map, transitions and previous
     /// movement are dropped and the map is rebuilt (unless the size is 0).
-    pub fn resize(&mut self, i: usize, w: i32, h: i32, trans: bool) {
+    pub fn resize(&mut self, i: usize, w: i32, h: i32, trans: bool, hi: Option<Hi>) {
         let m = &mut self.list[i];
-        if m.w == w && m.h == h && !m.map.is_empty() {
+        if m.w == w && m.h == h && m.hi == hi && m.allocated() {
             return;
         }
-        if !m.map.is_empty() {
+        if m.allocated() {
             m.map = Vec::new();
+            m.fmap = Vec::new();
             m.free_transitions();
             m.prev = None;
         }
         (m.w, m.h, m.cx, m.cy) = (0, 0, 0, 0);
+        m.hi = None;
         if w <= 0 && h <= 0 {
             return;
         }
-        let n = (w * h).max(0) as usize;
-        m.map = vec![0; n];
-        if trans {
-            m.step = 0;
-            m.trans = vec![vec![0; n]; STEPS as usize];
+        if let Some(hi) = hi {
+            let n = (hi.nw * hi.nh).max(1) as usize;
+            m.fmap = vec![[0.0; 2]; n];
+            if trans {
+                m.step = 0;
+                m.fold = vec![[0.0; 2]; n];
+            } else {
+                m.step = STEPS;
+            }
         } else {
-            m.step = STEPS;
+            let n = (w * h).max(0) as usize;
+            m.map = vec![0; n];
+            if trans {
+                m.step = 0;
+                m.trans = vec![vec![0; n]; STEPS as usize];
+            } else {
+                m.step = STEPS;
+            }
         }
+        m.hi = hi;
         (m.w, m.h, m.cx, m.cy) = (w, h, w >> 1, h >> 1);
         m.params_changed();
     }
@@ -221,12 +246,12 @@ impl Movements {
     /// previous movement's map unless `syncing` (+0x115).
     pub fn build_rows(&mut self, i: usize, rng: &mut MsvcRand, syncing: bool) {
         let m = &self.list[i];
-        if m.built || m.map.is_empty() {
+        if m.built || !m.allocated() {
             return;
         }
         if let Some(p) = m.prev {
             let pm = &self.list[p];
-            if pm.map.is_empty() || pm.w != m.w || pm.h != m.h {
+            if !pm.allocated() || pm.w != m.w || pm.h != m.h || pm.hi != m.hi {
                 let m = &mut self.list[i];
                 m.prev = None;
                 m.free_transitions();
@@ -234,6 +259,20 @@ impl Movements {
         }
         // The previous movement is never this one (it was current when this one
         // was picked, and the pick skips the current movement).
+        if self.list[i].hi.is_some() {
+            let fill = match self.list[i].prev {
+                Some(p) if !syncing && p != i && self.list[i].step < STEPS => {
+                    Some(core::mem::take(&mut self.list[p].fmap))
+                }
+                _ => None,
+            };
+            let m = &mut self.list[i];
+            m.build_rows_hi(rng, fill.as_deref());
+            if let (Some(old), Some(p)) = (fill, m.prev) {
+                self.list[p].fmap = old;
+            }
+            return;
+        }
         let fill = match self.list[i].prev {
             Some(p) if !syncing && p != i && self.list[i].step < STEPS => Some(core::mem::take(&mut self.list[p].map)),
             _ => None,
@@ -250,19 +289,26 @@ impl Movements {
     /// movement's map, then pull every pixel of the picture from the scratch
     /// surface through the map, or the transition map of the moment.
     pub fn apply(&mut self, i: usize, e: &mut Engine, rng: &mut MsvcRand, cache: &mut MapCache) {
-        if (e.w, e.h) != (self.list[i].w, self.list[i].h) {
-            self.resize(i, e.w, e.h, false);
+        let m = &self.list[i];
+        if (e.w, e.h, e.hi) != (m.w, m.h, m.hi) {
+            self.resize(i, e.w, e.h, false, e.hi);
         }
         let m = &mut self.list[i];
-        if !m.map.is_empty() && !m.built {
+        if m.allocated() && !m.built {
             m.free_transitions();
             m.sync_build(rng, cache);
         }
         if let Some(p) = self.list[i].prev {
-            self.resize(p, 0, 0, false);
+            self.resize(p, 0, 0, false, None);
         }
         let m = &mut self.list[i];
-        if m.map.is_empty() {
+        if !m.allocated() {
+            return;
+        }
+        if m.hi.is_some() {
+            let t = m.advance(rng).map(|s| (s + 1) as f32 / (STEPS + 1) as f32);
+            let old = if t.is_some() && !m.fold.is_empty() { Some(m.fold.as_slice()) } else { None };
+            e.hi_remap(&m.fmap, old.zip(t));
             return;
         }
         core::mem::swap(&mut e.a, &mut e.b);
@@ -297,7 +343,17 @@ impl Movement {
             prev: None,
             cacheable: false,
             rec: Vec::new(),
+            hi: None,
+            fmap: Vec::new(),
+            fold: Vec::new(),
+            lrow: 0,
+            jitter_rng: MsvcRand::with_seed(1),
         }
+    }
+
+    /// Whether the map is allocated (sized).
+    fn allocated(&self) -> bool {
+        !self.map.is_empty() || !self.fmap.is_empty()
     }
 
     /// A movement of `kind` with `params` at `w`×`h`, for building base maps ahead.
@@ -326,17 +382,25 @@ impl Movement {
     /// Vtable +8 (0x4b8bf7ca), after new parameters: rebuild the map.
     pub fn params_changed(&mut self) {
         self.row = 0;
+        self.lrow = 0;
         self.built = false;
     }
 
     /// 0x4b8bf474.
     fn free_transitions(&mut self) {
         self.trans = Vec::new();
+        self.fold = Vec::new();
         self.step = STEPS;
     }
 
     /// The loop in 0x4b8bf73e, from the cache when the build has not started.
     fn sync_build(&mut self, rng: &mut MsvcRand, cache: &mut MapCache) {
+        if self.hi.is_some() {
+            while !self.built {
+                self.build_rows_hi(rng, None);
+            }
+            return;
+        }
         if self.row == 0 && self.cacheable {
             let key = self.key();
             if let Some(base) = cache.get(&key) {
@@ -431,6 +495,14 @@ impl Movement {
     /// 0x4b8bf4b3: the map to use this frame. During a transition each step lasts
     /// `rand() % 15 + 1` frames (the first what was left of the last transition).
     fn get_map(&mut self, rng: &mut MsvcRand) -> &[i32] {
+        match self.advance(rng) {
+            Some(step) => &self.trans[step],
+            None => &self.map,
+        }
+    }
+
+    /// The transition step to use this frame, or none (the map itself).
+    fn advance(&mut self, rng: &mut MsvcRand) -> Option<usize> {
         if self.step < STEPS {
             let hold = self.hold;
             self.hold -= 1;
@@ -439,11 +511,59 @@ impl Movement {
                 self.hold = rng.rand() % 15 + 1;
             }
             if self.step < STEPS {
-                return &self.trans[self.step as usize];
+                return Some(self.step as usize);
             }
             self.free_transitions();
         }
-        &self.map
+        None
+    }
+
+    /// Enhanced mode's [`Movement::build_rows`]: each pixel's source from the
+    /// formulas at its logical position, as many native rows as the original's three
+    /// rows are of its surface, so the build takes as many frames. Swirl makes the
+    /// original's `rand()` calls for them (one a pixel of the reference surface).
+    fn build_rows_hi(&mut self, rng: &mut MsvcRand, old: Option<&[[f32; 2]]>) {
+        let hi = self.hi.expect("enhanced");
+        let target = (self.lrow + 3).min(hi.rh);
+        if self.kind == Kind::Swirl {
+            for _ in 0..(target - self.lrow) * hi.rw {
+                rng.rand();
+            }
+        }
+        let end = if target >= hi.rh { hi.nh } else { (hi.nh as i64 * target as i64 / hi.rh as i64) as i32 };
+        while self.row < end {
+            let ny = self.row;
+            let y = hi.ly(ny);
+            for nx in 0..hi.nw {
+                let x = hi.lx(nx);
+                let (mut sx, mut sy) = self.base_f(x, y);
+                if self.kind == Kind::Swirl {
+                    // One value for both axes, uniform with the original's mean
+                    // (−0.5) and variance (1.25).
+                    let d = self.jitter_rng.rand() as f64 / 32768.0 * 3.872983346207417 - 2.4364916731037085;
+                    sy += if y < self.cy as f64 { -d } else { d };
+                    sx += if x < self.cx as f64 { -d } else { d };
+                }
+                // Off the surface as the original's truncated position would be.
+                let (w, h) = (self.w as f64, self.h as f64);
+                if sx <= -1.0 || sx >= w {
+                    sx = if self.keep_oob { x } else { self.oob.0 as f64 };
+                }
+                if sy <= -1.0 || sy >= h {
+                    sy = if self.keep_oob { y } else { self.oob.1 as f64 };
+                }
+                let i = (ny * hi.nw + nx) as usize;
+                self.fmap[i] = [((sx + 0.5) * hi.kx - 0.5) as f32, ((sy + 0.5) * hi.ky - 0.5) as f32];
+                if let Some(old) = old {
+                    self.fold[i] = old[i];
+                }
+            }
+            self.row += 1;
+        }
+        self.lrow = target;
+        if self.lrow >= hi.rh {
+            self.built = true;
+        }
     }
 
     /// The end of `CSwirlShift`'s displacement: a random ±2 jitter, away from the
@@ -748,4 +868,162 @@ impl Movement {
             }
         }
     }
+
+    /// [`Movement::base`] at full precision, at a logical position between pixels
+    /// (enhanced mode). Where the original truncates a position, the truncation's
+    /// average effect stays ([`trunc_mean`]): it is half the motion of some movements
+    /// (the outward streaming of the centred ones). What it truncates as a count
+    /// (ring, tile, lobe, sector) is truncated alike.
+    fn base_f(&self, x: f64, y: f64) -> (f64, f64) {
+        let t = trunc_mean;
+        let p = &self.params;
+        let (w, h, cx, cy) = (self.w, self.h, self.cx as f64, self.cy as f64);
+        // Scales from the reference size, extents from the surface.
+        let hi = self.hi.expect("enhanced");
+        let (sw, sh) = (hi.rw, hi.rh);
+        let diag = ((sw * sw + sh * sh) as f64).sqrt() * 0.5;
+        let polar = |x: f64, y: f64| {
+            let (dx, dy) = (cx - x, cy - y);
+            (dy.atan2(dx), (dx * dx + dy * dy).sqrt())
+        };
+        let cart =
+            |theta: f64, r: f64| ((w - self.cx) as f64 - t(theta.cos() * r), (h - self.cy) as f64 - t(theta.sin() * r));
+        let trig = |x: f64, y: f64, d: f64| {
+            let (theta, r) = polar(x, y);
+            let g = match ftol(p[2]) {
+                0 => theta.cos() * TWO_OVER_PI,
+                1 => theta.sin() * TWO_OVER_PI,
+                2 if (x + 0.5).floor() as i64 % 2 == 0 => theta.cos() * TWO_OVER_PI,
+                2 => theta.sin() * TWO_OVER_PI,
+                _ => 0.0,
+            };
+            (theta + p[0], r - r / d * (sw as f64 * p[1]) * g)
+        };
+        match self.kind {
+            Kind::Linear => (x + ftol(p[0]) as f64, y + ftol(p[1]) as f64),
+            Kind::Thingus => {
+                let (theta, r) = polar(x, y);
+                let d = ((sw >> 2) as f64 - r) / ((sw >> 1) + (sw >> 2)) as f64;
+                cart(d * p[0] + theta, sw as f64 * p[1] * d + r)
+            }
+            Kind::Zoom => {
+                let (theta, r) = polar(x, y);
+                cart(theta + p[0], r - r / diag * (sw as f64 * p[1]))
+            }
+            Kind::Trig => {
+                let (theta, r) = trig(x, y, diag);
+                cart(theta, r)
+            }
+            Kind::SinShimmer => {
+                let s = |c: f64| (c * p[1]).sin();
+                let wave = |a: f64, b: f64| t(a - (s(b) + s(a)) * p[0]);
+                match ftol(p[2]) {
+                    0 => (x, wave(y, x)),
+                    1 => (wave(x, y), y),
+                    _ => (x, y),
+                }
+            }
+            Kind::EdgeFalloff => {
+                let k = p[0] + 1.0;
+                let from_end = |c: f64, n: i32| {
+                    let e = n as f64 - c - 1.0;
+                    c - t(k * e - e)
+                };
+                match ftol(p[1]) {
+                    0 => (t(k * x), y),
+                    1 => (x, t(k * y)),
+                    2 => (from_end(x, w), y),
+                    3 => (x, from_end(y, h)),
+                    _ => (x, y),
+                }
+            }
+            Kind::TrigStretch => {
+                let (t1, r1) = trig(x, y, diag);
+                let (t2, r2) = polar(x, y);
+                let q = r2 / (sw >> 1) as f64;
+                let n = ftol(sh as f64 * p[3]) as f64;
+                let r3 = r2 - n * q * q * q;
+                let r = (r1 + r1 + r3) * 0.3333333333333333;
+                let theta = (t1 + t1 + (q * p[0] + t2)) * 0.3333333333333333;
+                cart(theta, r)
+            }
+            Kind::RingSpin => {
+                let (theta, r) = polar(x, y);
+                let mut d = (sh >> 1) as f64 * p[1];
+                if d == 0.0 {
+                    d = TINY;
+                }
+                let inv = 1.0 / d;
+                let fr = r - (inv * r).trunc() * d;
+                cart(theta + p[0], r - inv * fr * fr)
+            }
+            Kind::Stretch => {
+                let (theta, r) = polar(x, y);
+                let n = ftol(sh as f64 * p[1]) as f64;
+                let q = r / (sw >> 1) as f64;
+                cart(q * p[0] + theta, r - n * q * q * q)
+            }
+            Kind::Tile => {
+                let mut size = sh as f64 * p[0];
+                if size == 0.0 {
+                    size = TINY;
+                }
+                let inv = 1.0 / size;
+                let pull = |c: f64| {
+                    let fr = c - (inv * c).trunc() * size;
+                    let v = inv * fr;
+                    c - t(v * v * v * fr)
+                };
+                (pull(x), pull(y))
+            }
+            Kind::Starburst => {
+                let (theta, r) = polar(x, y);
+                let n = ftol(sh as f64 * p[1]) as f64;
+                let mut q = r / (sw >> 1) as f64;
+                let r = if p[3] == 0.0 {
+                    q *= (ftol(p[2]) as f64 * theta).sin();
+                    n * q * q * q + r
+                } else {
+                    let lobes = if p[2] == 0.0 { 1.0 } else { p[2] };
+                    if (theta / (SIX_28 / lobes)).trunc() as i64 % 2 != 0 {
+                        n * q * q * q + r
+                    } else {
+                        r - n * q * q * q
+                    }
+                };
+                cart(q * p[0] + theta, r)
+            }
+            Kind::Swirl => {
+                let nx = x + t((p[2] * SIX_28 / sh as f64 * y).sin() * p[1]);
+                let ny = y + t((p[2] * SIX_28 / sw as f64 * x).cos() * p[1]);
+                let (theta, r) = polar(nx, ny);
+                let theta = theta + p[0];
+                cart(theta, r - (theta * p[2]).sin() * p[1])
+            }
+            Kind::Twirlocity => {
+                let (theta, r) = polar(x, y);
+                let s = sh as f64 * 0.5;
+                let v = if p[2] == 0.0 {
+                    if s != 0.0 { r / s } else { 0.0 }
+                } else if r != 0.0 {
+                    s / r
+                } else {
+                    0.0
+                };
+                cart((v * PI_D * p[0]).cos() * p[1] + theta, r)
+            }
+            Kind::Shiitake => {
+                let (theta, r) = polar(x, y);
+                let r = r + p[0];
+                let u = TAU_D * r / (sh >> 1) as f64;
+                cart((u * p[3]).cos() * p[1] + theta + u * p[2], r)
+            }
+        }
+    }
+}
+
+/// What truncating `v` towards zero gives on average over its fraction: `v` moved
+/// half a pixel towards zero, and nothing within half a pixel of it.
+fn trunc_mean(v: f64) -> f64 {
+    v.signum() * (v.abs() - 0.5).max(0.0)
 }

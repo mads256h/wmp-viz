@@ -9,22 +9,45 @@
 
 use crate::surface::Surface;
 
-/// Something to draw on: 0x00RRGGBB pixels, top-down.
+/// Something to draw on, top-down.
 pub trait Canvas {
     fn size(&self) -> (i32, i32);
-    /// The pixel at `(x, y)`, which is on the canvas.
-    fn pixel_mut(&mut self, x: i32, y: i32) -> &mut u32;
+    /// Moves the pixel at `(x, y)` (on the canvas) towards `c` by `a` (0..=1).
+    fn blend(&mut self, x: i32, y: i32, c: u32, a: f32);
     /// Pixels `x0..=x1` × `y0..=y1` (on the canvas) are about to change.
     fn touch(&mut self, _x0: i32, _y0: i32, _x1: i32, _y1: i32) {}
 }
 
+/// 0x00RRGGBB pixels.
 impl Canvas for Surface {
     fn size(&self) -> (i32, i32) {
         (self.width() as i32, self.height() as i32)
     }
 
-    fn pixel_mut(&mut self, x: i32, y: i32) -> &mut u32 {
-        &mut self.row_mut(y as usize)[x as usize]
+    fn blend(&mut self, x: i32, y: i32, c: u32, a: f32) {
+        blend(&mut self.row_mut(y as usize)[x as usize], c, a);
+    }
+}
+
+/// 8-bit values (palette indices) blended as numbers, `c` being one of them.
+pub struct Bytes<'a> {
+    pub w: i32,
+    pub h: i32,
+    pub px: &'a mut [u8],
+}
+
+impl Canvas for Bytes<'_> {
+    fn size(&self) -> (i32, i32) {
+        (self.w, self.h)
+    }
+
+    fn blend(&mut self, x: i32, y: i32, c: u32, a: f32) {
+        let d = &mut self.px[(y * self.w + x) as usize];
+        if a >= 1.0 {
+            *d = c as u8;
+        } else if a > 0.0 {
+            *d = (*d as f32 + (c as u8 as f32 - *d as f32) * a + 0.5) as u8;
+        }
     }
 }
 
@@ -65,7 +88,7 @@ pub fn fill_rect(cv: &mut impl Canvas, x0: f64, y0: f64, x1: f64, y1: f64, c: u3
     for y in ya..yb {
         let cy = overlap(y, y0, y1);
         for x in xa..xb {
-            blend(cv.pixel_mut(x, y), c, cy * overlap(x, x0, x1));
+            cv.blend(x, y, c, cy * overlap(x, x0, x1));
         }
     }
 }
@@ -136,7 +159,7 @@ pub fn line(cv: &mut impl Canvas, x0: f64, y0: f64, x1: f64, y1: f64, width: f64
         return;
     }
     cv.touch(bx0, by0, bx1, by1);
-    segment_pixels(size, (x0, y0, x1, y1), width, |x, y, a| blend(cv.pixel_mut(x, y), c, a));
+    segment_pixels(size, (x0, y0, x1, y1), width, |x, y, a| cv.blend(x, y, c, a));
 }
 
 /// Coverage of a pixel whose centre is `d` from the centre of a dot `diameter` wide.
@@ -158,7 +181,7 @@ pub fn disc(cv: &mut impl Canvas, cx: f64, cy: f64, diameter: f64, c: u32) {
     for y in ya..yb {
         for x in xa..xb {
             let (ex, ey) = (x as f64 + 0.5 - cx, y as f64 + 0.5 - cy);
-            blend(cv.pixel_mut(x, y), c, dot((ex * ex + ey * ey).sqrt(), diameter));
+            cv.blend(x, y, c, dot((ex * ex + ey * ey).sqrt(), diameter));
         }
     }
 }
@@ -200,7 +223,7 @@ impl Mask {
             for x in 0..self.w {
                 let p = &mut self.a[(y * self.w + x) as usize];
                 if *p > 0.0 {
-                    blend(cv.pixel_mut(x, y), c, *p);
+                    cv.blend(x, y, c, *p);
                     *p = 0.0;
                 }
             }

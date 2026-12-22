@@ -105,15 +105,17 @@ impl DotPlane {
 
     /// Vtable +0x10 (0x4b8c560b).
     pub fn render(&mut self, levels: &TimedLevel, e: &mut Engine) {
+        // The camera from the scale size (enhanced: the reference size).
+        let (sw, sh) = e.scale_dims();
         if (e.w, e.h) != self.size {
             self.size = (e.w, e.h);
-            let (hw, hh) = ((e.w / 2) as f32, (e.h / 2) as f32);
-            let d = e.w as f64 * f32::from_bits(0x3f19999a) as f64; // 0.6
+            let (hw, hh) = ((sw / 2) as f32, (sh / 2) as f32);
+            let d = sw as f64 * f32::from_bits(0x3f19999a) as f64; // 0.6
             self.distance = d as f32;
             self.params[3] = d;
             self.moved = true;
             self.dirty = true;
-            self.camera.look([hw, hh, hh], [0.0; 3], e.w, e.h);
+            self.camera.look([hw, hh, hh], [0.0; 3], sw, sh);
             self.rebuild();
         }
         self.update(levels);
@@ -121,6 +123,9 @@ impl DotPlane {
         let n = self.n() as usize;
         let (w, h) = (e.w, e.h);
         let dx = if w > h { (w - h) >> 1 } else { 0 };
+        // Enhanced: the projection's square centred both ways.
+        let m = sw.min(sh);
+        let (hx, hy) = ((w - m) as f64 * 0.5, (h - m) as f64 * 0.5);
         for r in 0..n {
             for p in &self.points[r * STRIDE..r * STRIDE + n] {
                 let [x, y, _, q] = transform(&p.pos, &self.world);
@@ -128,6 +133,10 @@ impl DotPlane {
                     continue;
                 }
                 let k = 1.0 / q as f64;
+                if e.hi.is_some() {
+                    e.hi_dot(x as f64 * k + hx, k * y as f64 + hy, 0xfe);
+                    continue;
+                }
                 let sx = ftol(x as f64 * k) + dx;
                 let sy = ftol(k * y as f64);
                 if sx < 0 || sx >= w || sy < 0 || sy >= h {

@@ -11,6 +11,7 @@
 mod dotplane;
 mod effects;
 mod engine;
+mod hi;
 mod movement;
 pub mod presets;
 
@@ -279,6 +280,9 @@ pub struct Battery {
     /// The registry's `Battery\Resolution` (default 1), which every creation reads.
     res_setting: usize,
     out: Surface,
+    /// Enhanced mode (see `hi`), and the window's size in pixels for it.
+    enhanced: bool,
+    window: (usize, usize),
 }
 
 impl Default for Battery {
@@ -325,6 +329,8 @@ impl Battery {
             res: 1,
             res_setting: 1,
             out: Surface::new(w as usize, h as usize),
+            enhanced: false,
+            window: (0, 0),
         }
     }
 
@@ -334,16 +340,35 @@ impl Battery {
     fn create(&mut self) {
         self.created = true;
         self.res = self.res_setting.min(2);
-        let (w, h) = RESOLUTIONS[self.res];
+        let (mut w, mut h) = RESOLUTIONS[self.res];
+        self.e.hi = None;
+        if self.enhanced && self.window.0 > 0 && self.window.1 > 0 {
+            let (lw, lh, hi) = hi::Hi::fit(self.window.0 as i32, self.window.1 as i32, (w, h));
+            (w, h, self.e.hi) = (lw, lh, Some(hi));
+        }
         (self.e.w, self.e.h) = (w, h);
         self.e.create_surfaces();
-        self.out = Surface::new(w as usize, h as usize);
+        let (nw, nh) = self.e.dims();
+        self.out = Surface::new(nw as usize, nh as usize);
         // The Randomizer's size handler (0x4b8c2ef3) stores the size, ends a message
         // it never began (0x4b8c2fd3) and puts back the palette lock it saved then,
         // false: a locked preset loses its lock. (The stock presets' handler,
-        // 0x4b8c310d, keeps the lock as it found it.)
-        self.rz.height = h;
-        self.e.locked = false;
+        // 0x4b8c310d, keeps the lock as it found it.) Enhanced mode keeps it, and
+        // times by the reference height.
+        self.rz.height = self.e.scale_dims().1;
+        if !self.enhanced {
+            self.e.locked = false;
+        }
+    }
+
+    /// The size enhanced mode would draw at now, if it differs from the surfaces'.
+    fn wants_remake(&self) -> bool {
+        let want = if self.enhanced && self.window.0 > 0 && self.window.1 > 0 {
+            Some(hi::Hi::fit(self.window.0 as i32, self.window.1 as i32, RESOLUTIONS[self.res]).2)
+        } else {
+            None
+        };
+        self.created && want != self.e.hi
     }
 
     /// Whether every component of preset `index` is ported.
@@ -358,6 +383,9 @@ impl Battery {
     /// Builds a few rows of the base map of a preset near the current one whose
     /// map is not cached yet, so that switching to it does not stall.
     fn warm_maps(&mut self, rows: usize) {
+        if self.e.hi.is_some() {
+            return;
+        }
         let (w, h) = (self.e.w, self.e.h);
         if self.warming.is_none() {
             let n = PRESETS.len() as isize;
@@ -448,7 +476,7 @@ impl Battery {
     /// first time) it goes round again.
     fn new_movement(&mut self) {
         if let Some(c) = self.current.take() {
-            self.movements.resize(c, 0, 0, false);
+            self.movements.resize(c, 0, 0, false, None);
         }
         self.current = self.next.take();
         let n = self.movements.list.len() as i32;
@@ -459,7 +487,7 @@ impl Battery {
             }
         };
         self.next = Some(next);
-        self.movements.resize(next, self.e.w, self.e.h, TRANSITIONS);
+        self.movements.resize(next, self.e.w, self.e.h, TRANSITIONS, self.e.hi);
         let m = &mut self.movements.list[next];
         m.randomize(&mut self.rng);
         m.params_changed();
@@ -560,9 +588,10 @@ impl Battery {
     /// StretchBlt of the picture through `pal` (no flip).
     fn present(&mut self, pal: &[u32; 256], fill: bool) {
         let rgb = |c: u32| (c & 0xff) << 16 | (c & 0xff00) | (c >> 16) & 0xff;
-        let w = self.e.w as usize;
+        let (w, h) = self.e.dims();
+        let w = w as usize;
         let px1 = rgb(pal[1]);
-        for y in 0..self.e.h as usize {
+        for y in 0..h as usize {
             let src = &self.e.a[y * w..][..w];
             for (d, &s) in self.out.row_mut(y).iter_mut().zip(src) {
                 *d = if fill { px1 } else { rgb(pal[s as usize]) };
@@ -578,7 +607,7 @@ impl Visualization for Battery {
 
     /// `Render` (0x4b8be55b).
     fn render(&mut self, levels: &TimedLevel) {
-        if !self.created {
+        if !self.created || self.wants_remake() {
             self.create();
         }
         // Render takes both surfaces' DCs (0x4b8c2a4c) before the palette step, and
@@ -608,6 +637,11 @@ impl Visualization for Battery {
                     self.stop_frames -= 1;
                     // Then lines in index 1 (0x4b8c2a8a) along the top, bottom, left
                     // and right edges.
+                    if self.e.hi.is_some() {
+                        self.e.hi_border(1);
+                        self.present(&pal, false);
+                        return;
+                    }
                     let (w, h) = (self.e.w as usize, self.e.h as usize);
                     let a = &mut self.e.a;
                     a[..w].fill(1);
@@ -652,6 +686,21 @@ impl Visualization for Battery {
 
     fn preset_names(&self) -> &[&'static str] {
         &PRESET_NAMES
+    }
+
+    fn resize(&mut self, width: usize, height: usize) {
+        self.window = (width, height);
+    }
+
+    /// Enhanced Battery: see `hi`. The surfaces are made again (cleared) when the
+    /// mode or, in enhanced mode, the window's size changes; the palette lock stays.
+    fn set_enhanced(&mut self, on: bool) -> bool {
+        self.enhanced = on;
+        true
+    }
+
+    fn enhanced(&self) -> bool {
+        self.enhanced
     }
 
     fn current_preset(&self) -> usize {
@@ -746,5 +795,34 @@ mod tests {
             }
         }
         assert_eq!(PRESETS.iter().filter(|p| p.palette.is_some()).count(), 17);
+    }
+
+    /// Enhanced mode makes the original's `rand()` calls, frame by frame, so
+    /// Randomization picks the same movements, effects and palettes, whatever the
+    /// window's shape.
+    #[test]
+    fn enhanced_keeps_the_rand_stream() {
+        let mut orig = Battery::with_rand_state(12345);
+        let mut enh = [(480, 270), (300, 540)].map(|(w, h)| {
+            let mut b = Battery::with_rand_state(12345);
+            b.resize(w, h);
+            b.set_enhanced(true);
+            b
+        });
+        let mut lv = TimedLevel { state: PlayState::Playing, ..Default::default() };
+        let mut r = MsvcRand::with_seed(7);
+        for f in 0..2500 {
+            for c in 0..2 {
+                for i in 0..1024 {
+                    lv.frequency[c][i] = (r.rand() % 256) as u8 >> (i / 128);
+                    lv.waveform[c][i] = (128 + r.rand() % 120 - 60) as u8;
+                }
+            }
+            orig.render(&lv);
+            for b in &mut enh {
+                b.render(&lv);
+                assert_eq!(orig.rng.state(), b.rng.state(), "{:?}, frame {f}", b.window);
+            }
+        }
     }
 }
