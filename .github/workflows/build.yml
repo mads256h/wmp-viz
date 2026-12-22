@@ -1,0 +1,136 @@
+# Builds everything and uploads it as artifacts:
+# - the desktop app and the diff tools for Linux, Windows and macOS (universal),
+# - the WebAssembly page (web/ with the module),
+# - the 32-bit reference harness (it runs the original DLLs, which are not in the
+#   repository, under Windows or Wine).
+# The tests run on every platform in their own job, so a failing test doesn't hold
+# back the artifacts.
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  native:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+          - name: windows-x86_64
+            os: windows-latest
+          - name: macos-universal
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      # cpal builds its ALSA backend on Linux; winit loads Wayland/X11 at run time.
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+
+      - name: Build (Linux, Windows)
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          cargo build --release --locked --workspace --bins
+          mkdir -p dist
+          ext=""; [ "$RUNNER_OS" = Windows ] && ext=".exe"
+          for b in wmpvis wmpvis-refdiff sadiff; do cp "target/release/$b$ext" dist/; done
+
+      - name: Build (macOS, universal)
+        if: runner.os == 'macOS'
+        run: |
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --workspace --bins --target "$t"
+          done
+          mkdir -p dist
+          for b in wmpvis wmpvis-refdiff sadiff; do
+            lipo -create -output "dist/$b" \
+              "target/aarch64-apple-darwin/release/$b" "target/x86_64-apple-darwin/release/$b"
+          done
+          lipo -info dist/wmpvis
+
+      - name: Add licence
+        shell: bash
+        run: cp LICENSE dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wmpvis-${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+      - run: cargo test --release --locked --workspace
+
+  web:
+    name: web (wasm)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm
+      - run: web/build.sh
+      - name: Collect the page
+        run: |
+          mkdir -p dist
+          cp -r web/index.html web/main.js web/pkg LICENSE dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wmpvis-web
+          path: dist/
+          if-no-files-found: error
+
+  harness:
+    name: reference harness (i686 Windows)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MinGW-w64 (i686)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-mingw-w64-i686 make
+      - run: make -C harness
+      - name: Collect the harness
+        run: |
+          mkdir -p dist
+          cp build/harness/*.exe harness/*.sh harness/*.py harness/README.md LICENSE dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wmpvis-harness
+          path: dist/
+          if-no-files-found: error
