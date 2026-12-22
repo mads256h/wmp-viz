@@ -79,7 +79,14 @@ are found by name. Run `harness.exe --help`-style usage (any bad flag) for all o
 ## Audio analysis (wmp.dll's Spectrum Analyzer DMO)
 
 `sa_harness.exe` pushes PCM through the player's own analysis and dumps every frame it makes, so
-`wmpvis_core::sa` can be compared byte for byte (`docs/re/wmp-spectrum.md`):
+`wmpvis_core::sa` can be compared byte for byte (`docs/re/wmp-spectrum.md`).
+
+**Everything at once:** `harness/sa_suite.sh` builds a standard suite of 30 cases in `captures/sa-suite`
+(7 sample rates, mono, 8-bit, 9 buffer-size patterns, 7 clock scripts, 4 live-host scripts) and compares each.
+It takes a few seconds; the exit status is non-zero if anything differs. `harness/sa_suite.sh --existing`
+only re-compares every `captures/sa-*/` capture already made, for instance after changing the port.
+
+The pieces, by hand:
 
 ```sh
 target/release/sadiff gen mix /tmp/mix.pcm --seconds 12            # or noise, sweep, tones, music, ...
@@ -101,6 +108,22 @@ target/release/sadiff captures/sa-ev
 ```
 
 The script format is documented at the top of `sa_harness.c`; scripts can also be written by hand.
+
+Live mode checks the app's host, `wmpvis_core::live::LiveAnalyzer`, end to end. The script is what that host
+does (one-hop buffers as audio arrives in real time, none while paused, the clock at the newest window, renders
+at ~30 fps in every state with both spectrum flags). `sadiff` then feeds the audio through `LiveAnalyzer`
+itself, as floats in uneven pieces like a sound server's, ignoring the script's clock. It compares what the
+visualization gets: the DLL's results through WMP's host fallback (silence when stopped or empty) against
+`LiveAnalyzer::levels`:
+
+```sh
+target/release/sadiff gen mix /tmp/mix.pcm --seconds 20
+target/release/sadiff gen-live captures/sa-live --seconds 20 --seed 1   # prints the run_sa.sh line (one-hop --chunk)
+harness/run_sa.sh captures/sa-live /tmp/mix.pcm --rate 44100 --chunk 5880
+target/release/sadiff captures/sa-live
+```
+
+A capture that produced no frames or calls counts as a failure.
 
 ## wmp.dll visualizations
 `wmp.dll`'s `DllGetClassObject` returns `CLASS_E_CLASSNOTAVAILABLE` (0x80040111) for every built-in
