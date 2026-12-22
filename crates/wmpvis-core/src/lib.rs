@@ -14,6 +14,7 @@ pub mod alchemy;
 pub mod audio;
 pub mod debug;
 pub mod live;
+pub mod raster;
 pub mod rng;
 pub mod sa;
 pub mod surface;

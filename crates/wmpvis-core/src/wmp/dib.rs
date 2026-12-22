@@ -35,6 +35,20 @@ pub struct Dib {
     fill_pixel: u32,
 }
 
+impl crate::raster::Canvas for Dib {
+    fn size(&self) -> (i32, i32) {
+        (self.w, self.h)
+    }
+
+    fn pixel_mut(&mut self, x: i32, y: i32) -> &mut u32 {
+        &mut self.px[(y * self.w + x) as usize]
+    }
+
+    fn touch(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
+        self.grow(x0, y0, x1, y1);
+    }
+}
+
 impl Dib {
     /// A new surface (0x4b71ab52 then 0x4b8c9135): contents undefined (zero here),
     /// dirty = everything, no fill colour yet.

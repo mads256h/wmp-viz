@@ -4,6 +4,7 @@
 //! interface at +0; `IWMPEffects` is at +0x10).
 
 use super::dib::{Dib, pixel_of};
+use crate::raster;
 use crate::rng::{MsvcRand, Rand};
 use crate::sa::DbTables;
 use crate::surface::Surface;
@@ -334,7 +335,7 @@ impl Bars {
     /// 0x4b8c985b: draws bar element `e` from the bottom; with trails, the older
     /// heights above it in fading colours. Returns the top drawn height.
     #[allow(clippy::too_many_arguments)]
-    fn draw_bar(&mut self, dib: &mut Dib, ramp: &[u32; TRAIL], bg: u32, e: usize, x0: i32, x1: i32, v: i32) -> i32 {
+    fn draw_bar(&mut self, dib: &mut Dib, ramp: &[u32; TRAIL], bg: u32, e: usize, x: Span, v: i32) -> i32 {
         let h = dib.height();
         let mut v = if v < 1 { -1 } else { v };
         if h - 1 <= v {
@@ -342,7 +343,7 @@ impl Bars {
         }
         if !self.trails {
             if v >= 0 {
-                dib.fill_rect(x0, h - v, x1, h, ramp[0]);
+                x.rect(dib, h - v, h, ramp[0]);
             }
             return v;
         }
@@ -355,7 +356,7 @@ impl Bars {
                 break;
             }
             if low <= hv {
-                dib.fill_rect(x0, h - hv, x1, h - low, c);
+                x.rect(dib, h - hv, h - low, c);
                 low = hv + 1;
             }
             k = (k + 1) % TRAIL;
@@ -369,14 +370,14 @@ impl Bars {
     /// 0x4b8c9942: draws peak element `e` as a line above the bar top `top`; with
     /// trails, older peaks first in fading colours.
     #[allow(clippy::too_many_arguments)]
-    fn draw_peak(&mut self, dib: &mut Dib, ramp: &[u32; TRAIL], bg: u32, e: usize, x0: i32, x1: i32, v: i32, top: i32) {
+    fn draw_peak(&mut self, dib: &mut Dib, ramp: &[u32; TRAIL], bg: u32, e: usize, x: Span, v: i32, top: i32) {
         let h = dib.height();
         let top = top.max(1);
         let v = if h <= v { -1 } else { v };
-        let thick = self.px(1);
+        let thick = self.scale();
         if !self.trails {
             if top <= v {
-                peak_line(dib, x0, x1, h - v, thick, ramp[0]);
+                x.line(dib, h - v, thick, ramp[0]);
             }
             return;
         }
@@ -389,7 +390,7 @@ impl Bars {
                 *slot = -1;
             }
             if c != bg && top <= *slot {
-                peak_line(dib, x0, x1, h - *slot, thick, c);
+                x.line(dib, h - *slot, thick, c);
             }
         }
     }
@@ -457,18 +458,16 @@ impl Bars {
             }
             let v = self.bar_value(v, i);
             let lx0 = (gap + bw) * i as i32 + margin;
-            let (x0, x1) = if self.enhanced {
-                // Edges rounded from the layout, so every bar and gap keeps its share.
-                let a = (lx0 as f64 * k).round() as i32;
-                let b = ((lx0 + bw) as f64 * k).round() as i32 - 1;
-                (a, b.max(a).min(w - 1))
+            let x = if self.enhanced {
+                // Edges straight from the layout, anti-aliased.
+                Span { x0: 0, x1: 0, f: Some((lx0 as f64 * k, (lx0 + bw) as f64 * k)) }
             } else {
-                (lx0, (lx0 + bw - 1).min(w - 1))
+                Span { x0: lx0, x1: (lx0 + bw - 1).min(w - 1), f: None }
             };
-            let top = self.draw_bar(dib, &ramp_bar, bg, 2 * i, x0, x1, v);
+            let top = self.draw_bar(dib, &ramp_bar, bg, 2 * i, x, v);
             if self.settings.peaks {
                 let p = self.peak_value(v, i);
-                self.draw_peak(dib, &ramp_peak, bg, 2 * i + 1, x0, x1, p, top);
+                self.draw_peak(dib, &ramp_peak, bg, 2 * i + 1, x, p, top);
             }
         }
     }
@@ -477,6 +476,21 @@ impl Bars {
     /// window, at most 1024 samples.
     fn draw_scope(&self, dib: &mut Dib, levels: &TimedLevel) {
         let (w, h) = (dib.width(), dib.height());
+        if self.enhanced {
+            // All 1024 samples as one smooth line across the width, as the original
+            // spreads them, at the original's line weight.
+            let wave = &levels.waveform[0];
+            let m = (w.min(h) >> 1) as f64;
+            let y_off = (h as f64 - m) * 0.5;
+            let pt = |i: usize| (i as f64 * w as f64 / 1023.0, wave[i] as f64 * m / 256.0 + y_off);
+            let mut mask = raster::Mask::new(w, h);
+            for i in 1..1024 {
+                let ((x0, y0), (x1, y1)) = (pt(i - 1), pt(i));
+                mask.line(x0, y0, x1, y1, self.scale());
+            }
+            mask.composite(dib, pixel_of(self.settings.bar_color));
+            return;
+        }
         let wave = &levels.waveform[0];
         let color = pixel_of(self.settings.bar_color);
         let m = w.min(h) >> 1;
@@ -492,7 +506,7 @@ impl Bars {
                 acc = sum as f32;
                 let i = -ftol(sum * -1024.0);
                 let y = y_of(wave[i as usize]);
-                thick_line(dib, x - 1, y_prev, x, y, self.px(1), color);
+                dib.line(x - 1, y_prev, x, y, color);
                 y_prev = y;
             }
         } else {
@@ -501,7 +515,7 @@ impl Bars {
             for (i, &s) in wave.iter().enumerate().skip(1) {
                 let x = ftol(i as f64 * 0.0009765625 * wf);
                 let y = y_of(s);
-                thick_line(dib, x_prev, y_prev, x, y, self.px(1), color);
+                dib.line(x_prev, y_prev, x, y, color);
                 (x_prev, y_prev) = (x, y);
             }
         }
@@ -512,6 +526,17 @@ impl Bars {
     fn draw_dots(&self, dib: &mut Dib, levels: &TimedLevel) {
         let (w, h) = (dib.width(), dib.height());
         let color = pixel_of(self.settings.bar_color);
+        if self.enhanced {
+            // Columns 1..1023 of the original's 1024, spread across the width, as
+            // round dots of the original's size.
+            let k = self.scale();
+            for i in 1..1024 {
+                let v = levels.waveform[0][i] as i32 - 128;
+                let y = (v as f64 / 128.0 * (h - 1) as f64 + h as f64 / 2.0).clamp(0.0, h as f64 - 1.0) + 0.5;
+                raster::disc(dib, (i as f64 + 0.5) * w as f64 / 1024.0, y, k, color);
+            }
+            return;
+        }
         for x in 1..w.min(1024) {
             let v = levels.waveform[0][x as usize] as i32 - 128;
             let mut y = ftol(v as f64 * 0.0078125 * (h - 1) as f64) + h / 2;
@@ -520,12 +545,7 @@ impl Bars {
             } else if h <= y {
                 y = h - 1;
             }
-            let t = self.px(1);
-            if t == 1 {
-                dib.set_pixel(x, y, color);
-            } else {
-                dib.fill_rect(x - t / 2, y - t / 2, x - t / 2 + t - 1, y - t / 2 + t - 1, color);
-            }
+            dib.set_pixel(x, y, color);
         }
     }
 
@@ -632,29 +652,34 @@ impl Visualization for Bars {
     }
 }
 
-/// Enhanced mode's peak: `thick` rows from `y` down.
-fn peak_line(dib: &mut Dib, x0: i32, x1: i32, y: i32, thick: i32, c: u32) {
-    if thick == 1 {
-        dib.hline(x0, x1, y, c);
-    } else if (0..dib.height()).contains(&y) {
-        dib.fill_rect(x0, y, x1, y + thick - 1, c);
-    }
+/// A bar's columns: the original's inclusive pixel columns, or in enhanced mode
+/// its exact edges, drawn anti-aliased.
+#[derive(Clone, Copy)]
+struct Span {
+    x0: i32,
+    x1: i32,
+    f: Option<(f64, f64)>,
 }
 
-/// A line `thick` pixels wide: the original's 1-pixel Bresenham line, or squares
-/// stamped along it.
-fn thick_line(dib: &mut Dib, x0: i32, y0: i32, x1: i32, y1: i32, thick: i32, c: u32) {
-    if thick == 1 {
-        dib.line(x0, y0, x1, y1, c);
-        return;
+impl Span {
+    /// Rows `top..=bottom` (clipped).
+    fn rect(&self, dib: &mut Dib, top: i32, bottom: i32, c: u32) {
+        match self.f {
+            None => dib.fill_rect(self.x0, top, self.x1, bottom, c),
+            Some((a, b)) => raster::fill_rect(dib, a, top as f64, b, (bottom + 1) as f64, c),
+        }
     }
-    let (dx, dy) = (x1 - x0, y1 - y0);
-    let n = dx.abs().max(dy.abs()).max(1);
-    let o = thick / 2;
-    for i in 0..=n {
-        let x = x0 + (dx * i + n / 2 * dx.signum()) / n;
-        let y = y0 + (dy * i + n / 2 * dy.signum()) / n;
-        dib.fill_rect(x - o, y - o, x - o + thick - 1, y - o + thick - 1, c);
+
+    /// A peak at row `y`: the original's one-pixel line, or `thick` rows.
+    fn line(&self, dib: &mut Dib, y: i32, thick: f64, c: u32) {
+        match self.f {
+            None => dib.hline(self.x0, self.x1, y, c),
+            Some((a, b)) => {
+                if (0..dib.height()).contains(&y) {
+                    raster::fill_rect(dib, a, y as f64, b, y as f64 + thick, c);
+                }
+            }
+        }
     }
 }
 

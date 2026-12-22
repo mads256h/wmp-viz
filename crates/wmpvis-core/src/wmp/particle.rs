@@ -11,6 +11,7 @@
 //! +4).
 
 use super::dib::pixel_of;
+use crate::raster;
 use crate::surface::Surface;
 use crate::x87::{fcos, fptan, fsin, ftol};
 use crate::{PlayState, TimedLevel, Visualization};
@@ -502,32 +503,25 @@ impl Particle {
 }
 
 impl Particle {
-    /// Enhanced mode: points `k` pixels square (`k = min(w/384, h/288)`), centred in
-    /// both directions, and everything drawn shown (no present rectangle).
+    /// Enhanced mode: round points of the original's size (`k = min(w/384, h/288)`
+    /// pixels) at their exact projected positions, centred in both directions, and
+    /// everything drawn shown (no present rectangle).
     fn draw_enhanced(&mut self) {
         let out = &mut self.out;
         let (wi, hi) = (out.width() as i32, out.height() as i32);
         out.pixels_mut().fill(pixel_of(self.settings.background) & 0xffffff);
         let k = (wi as f64 / 384.0).min(hi as f64 / 288.0);
-        let t = (k.round() as i32).max(1);
-        let (dx, dy) = ((wi - wi.min(hi)) >> 1, (hi - wi.min(hi)) >> 1);
+        let (dx, dy) = (((wi - wi.min(hi)) / 2) as f64, ((hi - wi.min(hi)) / 2) as f64);
         for p in &self.points {
             let [x, y, _, q] = transform(&p.pos, &self.world);
             if q >= 0.0 || q.is_nan() {
                 continue;
             }
             let r = 1.0 / q as f64;
-            let sx = (x as f64 * r).round() as i32 + dx;
-            let sy = (y as f64 * r).round() as i32 + dy;
+            // The original's point covers pixel (sx, sy): centre it there.
+            let (sx, sy) = (x as f64 * r + dx + 0.5, y as f64 * r + dy + 0.5);
             let i = ftol(p.pos[1] as f64).clamp(0, COLORS as i32 - 1) as usize;
-            let c = pixel_of(self.table[i]) & 0xffffff;
-            let o = t / 2;
-            for yy in (sy - o).max(0)..(sy - o + t).min(hi) {
-                let row = out.row_mut(yy as usize);
-                for xx in (sx - o).max(0)..(sx - o + t).min(wi) {
-                    row[xx as usize] = c;
-                }
-            }
+            raster::disc(out, sx, sy, k, pixel_of(self.table[i]));
         }
     }
 }
