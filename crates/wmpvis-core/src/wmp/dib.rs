@@ -40,8 +40,8 @@ impl crate::raster::Canvas for Dib {
         (self.w, self.h)
     }
 
-    fn pixel_mut(&mut self, x: i32, y: i32) -> &mut u32 {
-        &mut self.px[(y * self.w + x) as usize]
+    fn blend(&mut self, x: i32, y: i32, c: u32, a: f32) {
+        crate::raster::blend(&mut self.px[(y * self.w + x) as usize], c, a);
     }
 
     fn touch(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {

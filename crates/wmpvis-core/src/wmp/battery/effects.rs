@@ -27,20 +27,25 @@ impl EdgeTrace {
     pub fn render(&mut self, e: &mut Engine) {
         let step = || ftol(self.params[0]);
         let (w, h) = (e.w, e.h);
-        let wu = w as usize;
         let mut p = ((self.pos + 1) % step() + 3).max(3);
         self.pos = p;
-        let a = &mut e.a;
-        let at = |x: i32, y: i32| (y * w + x) as usize;
+        let hi = e.hi.is_some();
+        // Pixels; enhanced, whole logical pixels.
+        let mut put = |x: i32, y: i32, c: u8| {
+            if hi {
+                e.hi_cell(x, y, c);
+            } else {
+                e.a[(y * w + x) as usize] = c;
+            }
+        };
         // Top, left to right.
         while p < w - 4 {
-            let i = p as usize;
-            a[i - 3] = 0xf5;
-            a[i - 2] = 0xff;
-            a[i - 1] = 0xff;
-            a[i] = 0xf5;
-            a[wu + i - 2] = 0xf5;
-            a[wu + i - 1] = 0xf5;
+            put(p - 3, 0, 0xf5);
+            put(p - 2, 0, 0xff);
+            put(p - 1, 0, 0xff);
+            put(p, 0, 0xf5);
+            put(p - 2, 1, 0xf5);
+            put(p - 1, 1, 0xf5);
             p += step();
         }
         p -= w;
@@ -49,12 +54,12 @@ impl EdgeTrace {
         }
         // Right, top to bottom.
         while p < h - 4 {
-            a[at(w - 1, p - 3)] = 0xf5;
-            a[at(w - 1, p - 2)] = 0xff;
-            a[at(w - 1, p - 1)] = 0xff;
-            a[at(w - 1, p)] = 0xf5;
-            a[at(w - 2, p - 2)] = 0xf5;
-            a[at(w - 2, p - 1)] = 0xf5;
+            put(w - 1, p - 3, 0xf5);
+            put(w - 1, p - 2, 0xff);
+            put(w - 1, p - 1, 0xff);
+            put(w - 1, p, 0xf5);
+            put(w - 2, p - 2, 0xf5);
+            put(w - 2, p - 1, 0xf5);
             p += step();
         }
         p -= h;
@@ -63,12 +68,12 @@ impl EdgeTrace {
         }
         // Bottom, right to left.
         while p < w - 4 {
-            a[at(w - 3 - p, h - 1)] = 0xf5;
-            a[at(w - 2 - p, h - 1)] = 0xff;
-            a[at(w - 1 - p, h - 1)] = 0xff;
-            a[at(w - p, h - 1)] = 0xf5;
-            a[at(w - 2 - p, h - 2)] = 0xf5;
-            a[at(w - 1 - p, h - 2)] = 0xf5;
+            put(w - 3 - p, h - 1, 0xf5);
+            put(w - 2 - p, h - 1, 0xff);
+            put(w - 1 - p, h - 1, 0xff);
+            put(w - p, h - 1, 0xf5);
+            put(w - 2 - p, h - 2, 0xf5);
+            put(w - 1 - p, h - 2, 0xf5);
             p += step();
         }
         p -= w;
@@ -77,12 +82,12 @@ impl EdgeTrace {
         }
         // Left, bottom to top.
         while p < h - 4 {
-            a[at(0, h - p - 3)] = 0xf5;
-            a[at(0, h - p - 2)] = 0xff;
-            a[at(0, h - p - 1)] = 0xff;
-            a[at(0, h - p)] = 0xf5;
-            a[at(1, h - p - 2)] = 0xf5;
-            a[at(1, h - p - 1)] = 0xf5;
+            put(0, h - p - 3, 0xf5);
+            put(0, h - p - 2, 0xff);
+            put(0, h - p - 1, 0xff);
+            put(0, h - p, 0xf5);
+            put(1, h - p - 2, 0xf5);
+            put(1, h - p - 1, 0xf5);
             p += step();
         }
     }
@@ -112,19 +117,26 @@ impl CircleWaveform {
     /// 0x4b8c766f.
     pub fn render(&mut self, levels: &TimedLevel, e: &mut Engine) {
         let k1 = 1.0 / 256.0;
-        let base = ftol(levels.frequency[0][0] as f64 * k1 * (e.h >> 1) as f64);
+        // Scales from the scale size (enhanced: the reference size).
+        let (sw, sh) = e.scale_dims();
+        let base = ftol(levels.frequency[0][0] as f64 * k1 * (sh >> 1) as f64);
         let rf = base as f32 as f64;
         let off = self.offset as f64;
         let (mut c0, mut c1) = (0u8, 0u8);
         let (mut p0, mut p1) = ((0, 0), (0, 0));
+        let hi = e.hi.is_some();
+        let (mut f0, mut f1) = ((0.0, 0.0), (0.0, 0.0));
         let mut k = 0;
         while k < ftol(self.params[1]) {
             let (mut cx, mut cy) = (e.w >> 1, e.h >> 1);
+            let (mut fx, mut fy) = (cx as f64, cy as f64);
             if ftol(self.params[1]) > 1 {
                 let a = f32::from_bits(0x40c90fdb) as f64 / self.params[1] * k as f64 + self.angle as f64;
-                let r8 = (e.w >> 3) as f64;
+                let r8 = (sw >> 3) as f64;
                 cx += ftol(fcos(a).fmul(r8));
                 cy += ftol(fsin(a).fmul(r8));
+                fx += a.cos() * r8;
+                fy += a.sin() * r8;
             }
             if self.params[2] > 1.0 {
                 self.params[2] = 1.0;
@@ -161,12 +173,25 @@ impl CircleWaveform {
                 let sin_d = fsin(theta).to_f64();
                 // Channel 0 multiplies by the unrounded cosine, channel 1 by the stored one.
                 let r0 = rf * (s0 as f64 * k1) + off;
+                let r1 = rf * (s1 as f64 * k1) + off;
+                if hi {
+                    // Points at full precision, the radius too (the bin unrounded).
+                    let rh = levels.frequency[0][0] as f64 * k1 * (sh >> 1) as f64;
+                    let (r0, r1) = (rh * (s0 as f64 * k1) + off, rh * (s1 as f64 * k1) + off);
+                    let q0 = (fx + 0.5 + cos_d * r0, fy + 0.5 + sin_d * r0);
+                    let q1 = (fx + 0.5 + cos_d * r1, fy + 0.5 - sin_d * r1);
+                    if i != 0 {
+                        e.hi_line(f0.0, f0.1, q0.0, q0.1, c0, true);
+                        e.hi_line(f1.0, f1.1, q1.0, q1.1, c1, true);
+                    }
+                    (f0, f1) = (q0, q1);
+                    continue;
+                }
                 let q0 = (ftol(cos.fmul(r0)) + cx, ftol(r0 * sin_d) + cy);
                 if i != 0 {
                     e.cline(p0.0, p0.1, q0.0, q0.1, c0);
                 }
                 p0 = q0;
-                let r1 = rf * (s1 as f64 * k1) + off;
                 let q1 = (ftol(cos_d * r1) + cx, cy - ftol(r1 * sin_d));
                 if i != 0 {
                     e.cline(p1.0, p1.1, q1.0, q1.1, c1);
@@ -181,6 +206,9 @@ impl CircleWaveform {
 
 /// The four border lines in `c` (the edge effects' 0x4b8c2a8a calls).
 fn border(e: &mut Engine, c: u8) {
+    if e.hi.is_some() {
+        return e.hi_border(c);
+    }
     let (w, h) = (e.w, e.h);
     e.line(0, 0, w - 1, 0, c);
     e.line(w - 1, 0, w - 1, h - 1, c);
@@ -258,6 +286,9 @@ impl WaveEdge {
     /// 0x4b8c734b.
     pub fn render(&mut self, levels: &TimedLevel, e: &mut Engine) {
         let src = if self.params[0] == 0.0 { &levels.waveform } else { &levels.frequency };
+        if e.hi.is_some() {
+            return e.hi_wave_edge(&src[0], &src[1]);
+        }
         let (w, h) = (e.w, e.h);
         let wu = w as usize;
         for x in 0..(w - 1).max(0) as usize {
@@ -370,7 +401,14 @@ impl JiggyScribble {
         let mut i = 0;
         while i < ftol(p[2]) {
             let (x, y) = point(t);
-            if lines {
+            if e.hi.is_some() {
+                if lines {
+                    e.hi_line(prev.0, prev.1, x, y, 0xff, true);
+                    prev = (x, y);
+                } else {
+                    e.hi_dot(x, y, 0xff);
+                }
+            } else if lines {
                 e.cline(ftol(prev.0), ftol(prev.1), ftol(x), ftol(y), 0xff);
                 prev = (x, y);
             } else if x >= 0.0 && y >= 0.0 && (e.w as f64) > x && (e.h as f64) > y {
@@ -479,7 +517,9 @@ impl JDar {
         self.angle = if a > TAU_F { a - TAU_F } else { a };
         let (cx, cy) = (e.w >> 1, e.h >> 1);
         let (mut px, mut py) = (cx, cy);
-        let len = rng.rand() % (e.w >> 1);
+        // Enhanced: points at full precision (pixel centres for the centre).
+        let (mut fpx, mut fpy) = (cx as f64 + 0.5, cy as f64 + 0.5);
+        let len = rng.rand() % (e.scale_dims().0 >> 1);
         let mut sum = 0i32;
         for k in 0..512 {
             sum += f[1][2 * k + 1] as i32 + f[0][2 * k] as i32;
@@ -520,6 +560,18 @@ impl JDar {
                 off *= -1.0;
             }
             let th = off + self.angle;
+            if e.hi.is_some() {
+                let (x, y) = (th.cos() * radius + cx as f64 + 0.5, th.sin() * radius + cy as f64 + 0.5);
+                let (bx, by) = (self.pivot.fx as f64 + 0.5, self.pivot.fy as f64 + 0.5);
+                e.hi_arc((fpx, fpy), (x, y), (bx, by), 100, self.color, 0xff, lines, 3);
+                if p[2] == 0.0 {
+                    let (w, h) = (e.w as f64, e.h as f64);
+                    e.hi_arc((w - fpx, h - fpy), (w - x, h - y), (w - bx, h - by), 100, self.color, 0xff, lines, 3);
+                }
+                (fpx, fpy) = (x, y);
+                base -= per as usize;
+                continue;
+            }
             let x = ftol(fcos(th).fmul(radius)) + cx;
             let y = ftol(fsin(th).fmul(radius)) + cy;
             let (bx, by) = (self.pivot.x, self.pivot.y);
@@ -634,8 +686,9 @@ impl Galaxy {
             let (ux, uy) = if len == 0.0 { (0.0, 0.0) } else { (vy / len, -vx / len) };
             let dy = (uy * s + ay) as f32;
             let dx = (ux * s + ax) as f32;
-            b.min = (-e.w, -e.h);
-            b.max = (e.w, e.h);
+            let (sw, sh) = e.scale_dims();
+            b.min = (-sw, -sh);
+            b.max = (sw, sh);
             // 0x4b8c797f.
             b.vx = (dx as f64 + b.vx as f64) as f32;
             b.vy = (dy as f64 + b.vy as f64) as f32;
@@ -645,7 +698,7 @@ impl Galaxy {
         self.rot = if rot > TAU_F { rot - TAU_F } else { rot };
         let n = ftol(p[0]);
         let step = if n > 0 { PI_F / n as f64 } else { 0.5 };
-        let reach = e.h as f64 + p[5];
+        let reach = e.scale_dims().1 as f64 + p[5];
         for i in 0..n.clamp(0, 50) as usize {
             let r = six(i) as f64 * SIX_BINS * reach;
             let wl = levels.waveform[0][i] as f64 * INV_255;
@@ -669,6 +722,16 @@ impl Galaxy {
         let y2 = ftol(s.to_f64() * rw) - ftol(x1 as f64 * q);
         let n = ftol(p[3]);
         let lines = p[4] == 0.0;
+        if e.hi.is_some() {
+            let (c, s) = (angle.cos(), angle.sin());
+            let (x1, y1) = (c * r, s * r);
+            let (x2, y2) = (y1 * q + c * rw, s * rw - x1 * q);
+            let cx = (e.w >> 1) as f64 + self.pivot.fx as f64 + 0.5;
+            let cy = (e.h >> 1) as f64 + self.pivot.fy as f64 + 0.5;
+            e.hi_arc((cx, cy), (cx + x1, cy + y1), (cx + x2, cy + y2), n, 0xff, n as u8, lines, 0);
+            e.hi_arc((cx, cy), (cx - x1, cy - y1), (cx - x2, cy - y2), n, 0xff, n as u8, lines, 0);
+            return;
+        }
         e.arc(cx, cy, cx + x1, cy + y1, cx + x2, cy + y2, n, 0xff, n as u8, lines, 0);
         e.arc(cx, cy, cx - x1, cy - y1, cx - x2, cy - y2, n, 0xff, n as u8, lines, 0);
     }

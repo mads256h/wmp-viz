@@ -26,7 +26,38 @@ regression captures are re-run after each change.
 | Bars and Waves | 384×288 | ✅ layout from the reference-scale window with exact, anti-aliased bar edges; fall speeds, jitter, trail step and peak thickness scaled; scope as one smooth line through all 1024 samples, dots round; first frame not skipped |
 | Spikes | 384×288 | ✅ smooth rays and round dots `k` wide at full precision; rays offset half a step; colour floored at 0; decay stops at the floor; repeated frames floored |
 | Particle | 384×288 | ✅ round points `k` wide at their exact projected positions; centred vertically too; no present-rectangle cropping; repeated time stamps add no row |
-| Plenoptic, Ambience, Battery, Alchemy | — | not yet (original shown) |
+| Battery | the `Resolution` setting's size (384×288 by default) | ✅ see below |
+| Plenoptic, Ambience, Alchemy | — | not yet (original shown) |
+
+### Battery
+
+Battery is a feedback picture: each frame the previous one is moved through the movement's map, effects are
+drawn on it, and a blur fades it. Enhanced, the picture is at the window's native size and everything else stays
+in *logical* pixels (`battery/hi.rs`): a surface of the window's shape that is as large as the chosen resolution
+at that shape, `k` native pixels to a logical one.
+
+- **Movements:** each native pixel's source comes from the class's formula at that pixel's logical position, at
+  full precision, and is sampled between pixels. The original truncates every source position towards zero,
+  which moves everything half a pixel a frame outward from the centre (half of what makes the centred movements
+  stream); its average, `sign(v)·max(|v| − ½, 0)`, is kept. Counts it truncates (rings, tiles, lobes, sectors)
+  stay truncated. Swirl's jitter has the original's mean and variance.
+- **Two sizes:** what the original measures against its surface as a *scale* (a pull's strength, a wave's
+  period, a ring's width, an orbit, a ray's length, the camera of CDotPlane, Randomization's movement timer)
+  uses the reference size; the centre and the edges are the logical surface's. A wide window then shows the
+  original's picture with more of it at the sides, rather than one with weaker movements.
+- **Blur:** a Gaussian with the variance of the original's 5-pixel cross scaled by `k` (0.4·k² per axis), so it
+  spreads as far per frame; rounded down as `sum / 5` is on average, then through the fade ring.
+- **Effects:** lines `k` wide and round dots of a logical pixel's area, anti-aliased in palette indices (the
+  palettes are gradients); CWaveEdge between samples; CEdgeTrace's marks whole logical pixels. Positions at full
+  precision.
+- **Same choices:** enhanced mode makes the original's `rand()` calls at the same moments (Swirl's per pixel of
+  the reference surface, from the shared generator; its jitter values from its own), and builds a queued map over
+  as many frames. Randomization therefore picks the original's movements, effects and palettes for the same seed,
+  whatever the window's shape (test `enhanced_keeps_the_rand_stream`).
+- **Fixed:** the palette lock survives the surfaces being made (so a locked stock preset keeps its palette);
+  `CJDar`'s and `CGalaxy`'s arcs give a vertical offset its real angle.
+- The surfaces are made again (cleared) when the window's size changes. About 17 ms a frame at 1920×1080; a stock
+  preset's map is built when it is chosen (~50–80 ms once).
 
 ## Alchemy (mpvis.dll)
 
@@ -177,11 +208,12 @@ See `docs/re/wmp-battery.md`.
 | **`CCosEdgeGradiant` resets its phase to 0 above 2π** instead of wrapping | a small jump in the colour each cycle | subtract 2π |
 | **`CSpectrumEdge` pairs `freq0[i]` with `freq1[i + 1]`** for every other `i`, and with `dbl3` ≥ 15 its sum reads the history index as a 16th entry | an odd mix of bins; a junk term in the average | average both channels' bins properly |
 | **`CStarburstShift` stores 1 into `dbl3`** when it is 0 in sector mode | the parameter changes under the user | use a local |
-| **A palette lock is lost when the surfaces are created**: the Randomizer's size handler ends a message it never showed and restores its saved lock (0) into the shared palette state | a locked preset chosen before the first frame (or before a re-create) drifts to random palettes after its first fade | restore only what was saved; make the stock handler the only one |
+| **A palette lock is lost when the surfaces are created**: the Randomizer's size handler ends a message it never showed and restores its saved lock (0) into the shared palette state | a locked preset chosen before the first frame (or before a re-create) drifts to random palettes after its first fade | restore only what was saved; make the stock handler the only one (enhanced mode keeps the lock) |
 | **`CJDar` seeds itself before `srand`**: its colour, angle, bouncer position and velocity come from `rand()` in the engine ctor, before FinalConstruct calls `srand(time())` | every session starts `CJDar` identically (from the thread's initial state) | draw them after seeding |
 | **The bouncer's box is a fixed 512×352** (`CJDar`; `CGalaxy` sets ±(w, h) each frame it steers, and with `dbl6` ≥ 2 never moves the point at all) | at 384×288 the pivot wanders off the right and bottom of the picture, and the arcs swing far off-screen | use the surface size |
 | **`CJDar` mixes odd bins**: its total pairs `f0[2j]` with `f1[2j + 1]`, and each ray's share walks pairs down the two channels laid end to end (`bin[q − 0x3ff] + bin[q]`), an odd mix of bins | ray lengths hardly follow the music's bands | sum one band per ray from both channels |
 | **`CJDar` draws a new random length (`rand() % (w/2)`) every frame** | the rays' overall length flickers frame to frame regardless of the music | smooth it, or derive it from the level |
+| **An arc treats a vertical offset as angle 0** (0x4b8c2c43 skips `fpatan` when dx = 0) | an arc that starts or ends straight above or below its pivot turns from the wrong angle | use the angle (enhanced mode does) |
 | **`CJDar`'s arcs stop short**: t runs to (n − 1)/n · π/2 and the angle to a1 − step, so each arc ends a little before the next ray's point, and the colour never reaches c1 | a tiny gap or kink at every ray | include the end point |
 | **New effects test the current movement's +0xac** (never set) before using `rand() % 6` for the pre/post choice, instead of its flags at +0xa8 | the intended "mostly post" rule under some movements never applies: every flags-2 effect is a coin toss | test the flags |
 | **Randomization may queue the movement it is leaving**: the pick only skips the current one, and the new current movement's prepare then frees the queued one every frame | that movement is never built ahead: it arrives as a hard cut, and its whole map is built on the switch frame (a stall) | skip both the current and the outgoing movement |
