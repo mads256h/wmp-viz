@@ -5,8 +5,9 @@
 
 use super::effect::{Effect, EffectBase};
 use super::effects::EffectSpec;
+use super::hi::Place;
 use super::random::{rand_double, safe_mod};
-use super::render_data::RenderData;
+use super::render_data::{RenderData, Target};
 use super::wave::{Color, LineRender, WaveformRender, interpolate_rgb, random_color};
 use crate::Rand;
 use crate::surface::Surface;
@@ -242,17 +243,26 @@ impl Effect for AtomBalls {
 
         if self.wave_frames != 0 {
             let levels = rd.levels.clone();
-            let surface = rd.front_mut();
             let k = rng.rand() % 6 + 1;
             self.wave.setup_color_transition(self.color_a.current, self.color_b.current, k, rng);
-            self.wave.line.setup_render_mode(1, surface);
+            self.wave.line.setup_render_mode(1, rd.front());
             self.wave.setup_levels_mode(500, 50, 0, 2);
-            self.wave.render_waveform(surface, &levels, bx, by, mx, my, rng);
+            self.wave.render_waveform(&mut rd.target(), Place::Spread, &levels, bx, by, mx, my, rng);
             self.wave_frames -= 1;
         }
-        let surface = rd.front_mut();
-        self.draw_ball(surface, bx, by, r1, strength);
-        self.draw_ball(surface, mx, my, r2, strength);
+        match rd.target() {
+            Target::Px(surface) => {
+                self.draw_ball(surface, bx, by, r1, strength);
+                self.draw_ball(surface, mx, my, r2, strength);
+            }
+            Target::Hi(h) => {
+                let color = if self.inverted { 0xffffff - self.color_a.current } else { self.color_a.current };
+                for (x, y, r) in [(bx, by, r1), (mx, my, r2)] {
+                    let (x, y) = h.spread(x as f64 + 0.5, y as f64 + 0.5);
+                    h.ball(x, y, r as f64, strength, color, self.color_b.current);
+                }
+            }
+        }
         self.color_a.advance(rng);
         self.color_b.advance(rng);
     }

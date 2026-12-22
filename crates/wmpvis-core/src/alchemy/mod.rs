@@ -5,6 +5,7 @@ pub mod atomballs;
 pub mod bassbounce;
 pub mod effect;
 pub mod effects;
+pub mod hi;
 pub mod random;
 pub mod render_data;
 pub mod schedule;
@@ -14,8 +15,10 @@ pub mod superstar;
 pub mod wave;
 pub mod wonderwave;
 
+use crate::wmp::hires::Hi;
 use crate::{MsvcRand, PlayState, Rand, Surface, TimedLevel, Visualization};
 use effect::Effect;
+use hi::AlchemyHi;
 use render_data::RenderData;
 use schedule::Schedule;
 
@@ -39,6 +42,8 @@ pub struct Alchemy {
     pub render_data: RenderData,
     pub effects: Vec<Box<dyn Effect>>,
     pub schedule: Schedule,
+    enhanced: bool,
+    window: (usize, usize),
 }
 
 impl Alchemy {
@@ -55,7 +60,30 @@ impl Alchemy {
         let render_data = RenderData::new(width, height);
         let effects = effects::standard_effects(&mut rng);
         rng.srand(seed);
-        Self { rng, render_data, effects, schedule: Schedule::standard() }
+        Self { rng, render_data, effects, schedule: Schedule::standard(), enhanced: false, window: (0, 0) }
+    }
+
+    /// Enhanced: a native picture for the window, Shift's tables for the logical
+    /// surface (the effects get their sizes again next frame); else the original's.
+    fn update_mode(&mut self) {
+        let rd = &mut self.render_data;
+        let (rw, rh) = (rd.width as i32, rd.height as i32);
+        let (ww, wh) = self.window;
+        let want = (self.enhanced && ww > 0 && wh > 0).then(|| Hi::fit(ww as i32, wh as i32, (rw, rh)));
+        if want.map(|w| w.2) == rd.hi.as_ref().map(|h| h.hi) {
+            return;
+        }
+        match want {
+            Some((lw, lh, hi)) => {
+                rd.hi = Some(Box::new(AlchemyHi::new(hi, lw, lh)));
+                rd.shift_size = (lw as usize, lh as usize);
+            }
+            None => {
+                rd.hi = None;
+                rd.shift_size = (rd.width, rd.height);
+            }
+        }
+        rd.size_changed = true;
     }
 
     pub fn rng(&self) -> &MsvcRand {
@@ -70,20 +98,93 @@ impl Visualization for Alchemy {
 
     /// `CToleranceVis::Render` → `RenderEffect`.
     fn render(&mut self, levels: &TimedLevel) {
+        self.update_mode();
         if levels.state != PlayState::Playing {
             return;
         }
         self.render_data.set_levels(levels);
         self.schedule.render(&mut self.effects, &mut self.render_data, &mut self.rng);
         self.render_data.size_changed = false;
+        if let Some(h) = self.render_data.hi.as_deref_mut() {
+            h.present();
+        }
     }
 
     fn frame(&self) -> &Surface {
-        self.render_data.front()
+        match &self.render_data.hi {
+            Some(h) => &h.out,
+            None => self.render_data.front(),
+        }
     }
 
     fn zoom_rect(&self) -> Option<[i32; 4]> {
-        let [l, t, r, b] = self.render_data.zoom_rect;
-        (l < r && t < b).then_some([l, t, r, b])
+        let rd = &self.render_data;
+        let [l, t, r, b] = rd.zoom_rect;
+        if !(l < r && t < b) {
+            return None;
+        }
+        // Enhanced: the same share of the native picture, about its centre.
+        Some(match &rd.hi {
+            Some(h) => {
+                let (sx, sy) = (h.hi.nw as f64 / rd.width as f64, h.hi.nh as f64 / rd.height as f64);
+                let s = sx.min(sy);
+                let (cx, cy) = (h.hi.nw as f64 * 0.5, h.hi.nh as f64 * 0.5);
+                let (hw, hh) = ((r - l) as f64 * 0.5 * s, (b - t) as f64 * 0.5 * s);
+                let (hw, hh) =
+                    (hw * h.hi.nw as f64 / (rd.width as f64 * s), hh * h.hi.nh as f64 / (rd.height as f64 * s));
+                [(cx - hw) as i32, (cy - hh) as i32, (cx + hw) as i32, (cy + hh) as i32]
+            }
+            None => [l, t, r, b],
+        })
+    }
+
+    fn resize(&mut self, width: usize, height: usize) {
+        self.window = (width, height);
+    }
+
+    /// Enhanced Alchemy: see `hi`. The picture is made again (black) when the mode
+    /// or, enhanced, the window's size changes.
+    fn set_enhanced(&mut self, on: bool) -> bool {
+        self.enhanced = on;
+        true
+    }
+
+    fn enhanced(&self) -> bool {
+        self.enhanced
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Enhanced mode makes the original's `rand()` calls frame by frame, so the
+    /// schedule picks the same effects and colours whatever the window's shape (its
+    /// Shift tables, built for a taller surface, complete at the same frames).
+    #[test]
+    fn enhanced_keeps_the_rand_stream() {
+        let mut orig = Alchemy::new(77);
+        let mut enh = [(480, 270), (300, 540)].map(|(w, h)| {
+            let mut a = Alchemy::new(77);
+            a.resize(w, h);
+            a.set_enhanced(true);
+            a
+        });
+        let mut lv = TimedLevel { state: PlayState::Playing, ..Default::default() };
+        let mut r = MsvcRand::with_seed(5);
+        for f in 0..2500 {
+            for c in 0..2 {
+                for i in 0..1024 {
+                    let loud = (f / 40) % 3;
+                    lv.frequency[c][i] = ((r.rand() % 256) as u8 >> (i / 128)) >> (2 - loud.min(2));
+                    lv.waveform[c][i] = (128 + r.rand() % 120 - 60) as u8;
+                }
+            }
+            orig.render(&lv);
+            for a in &mut enh {
+                a.render(&lv);
+                assert_eq!(orig.rng().state(), a.rng().state(), "{:?}, frame {f}", a.window);
+            }
+        }
     }
 }

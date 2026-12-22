@@ -3,6 +3,7 @@
 
 use super::effect::{Effect, EffectBase};
 use super::effects::EffectSpec;
+use super::hi::Place;
 use super::random::rand_double;
 use super::render_data::RenderData;
 use super::wave::{Color, LineRender, WaveformRender};
@@ -106,18 +107,18 @@ impl Effect for SuperStar {
         self.color_b.advance(rng);
         let mut a = self.angle;
         let levels = rd.levels.clone();
-        let surface = rd.front_mut();
         let (from, to) = (self.color_a.current, self.color_b.current);
         self.wave.setup_color_transition(from, to, 3, rng);
         // Mode 3 draws like mode 2 but keeps the previous margin (0).
-        self.wave.line.setup_render_mode(3, surface);
+        self.wave.line.setup_render_mode(3, rd.front());
+        let mut target = rd.target();
         self.wave.line.blend = 0.5;
         self.wave.setup_levels_mode(50, 50, 0, 2);
         for _ in 0..=n {
             a += step;
             let x = ftol(fcos(a).fmul(radius)) + w2;
             let y = ftol(fsin(a).fmul(radius)) + h2;
-            self.wave.render_waveform(surface, &levels, px, py, x, y, rng);
+            self.wave.render_waveform(&mut target, Place::Centred, &levels, px, py, x, y, rng);
             (px, py) = (x, y);
         }
     }

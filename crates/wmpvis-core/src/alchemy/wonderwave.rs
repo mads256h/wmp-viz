@@ -130,9 +130,10 @@ impl Effect for WonderWave {
         let length = if self.length_by_level { (rd.level * diagonal) as f32 } else { diagonal as f32 };
         let (cx, cy) = (self.base.half_width, self.base.half_height);
         let levels = rd.levels.clone();
-        let surface = rd.front_mut();
+        // Enhanced: across the whole surface, as it spans the reference's diagonal.
+        let stretch = rd.hi.as_ref().map_or(1.0, |h| h.diagonal_ratio());
         let angle = (self.angle + HALF_PI_F32) as f32;
-        self.wave.render_waveform_rad(surface, &levels, cx, cy, angle, length, rng);
+        self.wave.render_waveform_rad(&mut rd.target(), stretch, &levels, cx, cy, angle, length, rng);
 
         if self.second {
             let angle = match self.second_mode {
@@ -144,8 +145,7 @@ impl Effect for WonderWave {
                 2 => self.angle,
                 _ => 0.0,
             };
-            let surface = rd.front_mut();
-            self.wave.render_waveform_rad(surface, &levels, cx, cy, angle as f32, length, rng);
+            self.wave.render_waveform_rad(&mut rd.target(), stretch, &levels, cx, cy, angle as f32, length, rng);
         }
 
         match self.rotation {
