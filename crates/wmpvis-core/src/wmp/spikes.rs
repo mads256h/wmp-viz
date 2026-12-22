@@ -5,6 +5,7 @@
 //! (property interface at +0, `IWMPEffects` at +4).
 
 use super::dib::pixel_of;
+use crate::raster;
 use crate::surface::Surface;
 use crate::x87::{fcos, fsin, ftol};
 use crate::{PlayState, TimedLevel, Visualization};
@@ -134,44 +135,6 @@ fn plot(s: &mut Surface, x: i32, y: i32, c: u32) {
     s.row_mut(y as usize)[x as usize] = c;
 }
 
-/// Enhanced mode's pixel: a `t`×`t` square, clipped.
-fn plot_thick(s: &mut Surface, x: i32, y: i32, t: i32, c: u32) {
-    let (w, h) = (s.width() as i32, s.height() as i32);
-    let o = t / 2;
-    for yy in (y - o).max(0)..(y - o + t).min(h) {
-        let row = s.row_mut(yy as usize);
-        for xx in (x - o).max(0)..(x - o + t).min(w) {
-            row[xx as usize] = c;
-        }
-    }
-}
-
-/// Enhanced mode's ray: the original's line from the centre, `t` pixels wide
-/// across its major axis.
-fn ray_thick(s: &mut Surface, x0: i32, y0: i32, x1: i32, y1: i32, t: i32, c: u32) {
-    let (w, h) = (s.width() as i32, s.height() as i32);
-    let x1 = x1.min(w - 1).max(0);
-    let y1 = y1.min(h - 1).max(0);
-    let (dx, dy) = (x1 - x0, y1 - y0);
-    let n = dx.abs().max(dy.abs()).max(1);
-    let o = t / 2;
-    let x_major = dx.abs() >= dy.abs();
-    for i in 0..=n {
-        let x = x0 + (2 * dx * i + n * dx.signum()) / (2 * n);
-        let y = y0 + (2 * dy * i + n * dy.signum()) / (2 * n);
-        if x_major {
-            for yy in (y - o).max(0)..(y - o + t).min(h) {
-                s.row_mut(yy as usize)[x as usize] = c;
-            }
-        } else {
-            let row = s.row_mut(y as usize);
-            for xx in (x - o).max(0)..(x - o + t).min(w) {
-                row[xx as usize] = c;
-            }
-        }
-    }
-}
-
 /// 0x4b8d36d0: a line from the centre, its end clamped to the surface.
 fn ray(s: &mut Surface, x0: i32, y0: i32, x1: i32, y1: i32, c: u32) {
     let (w, h) = (s.width() as i32, s.height() as i32);
@@ -208,14 +171,13 @@ fn ray(s: &mut Surface, x0: i32, y0: i32, x1: i32, y1: i32, c: u32) {
 }
 
 impl Spikes {
-    /// Enhanced mode: rays and dots `k` pixels wide, `k = min(w/384, h/288)`, and
-    /// the rays offset by half a step, so mono draws both horizontal rays and stereo
-    /// leaves no gap.
+    /// Enhanced mode: smooth rays and round dots of the original's weight (`k`
+    /// pixels, `k = min(w/384, h/288)`) at full precision, and the rays offset by
+    /// half a step, so mono draws both horizontal rays and stereo leaves no gap.
     fn render_enhanced(&mut self, levels: &TimedLevel, skip: bool, out: &mut Surface) {
         let (w, h) = (out.width() as i32, out.height() as i32);
-        let (cx, cy, m) = (w / 2, h / 2, w.min(h));
+        let (cx, cy, m) = (w as f64 / 2.0, h as f64 / 2.0, w.min(h) as f64);
         let k = (w as f64 / REFERENCE.0).min(h as f64 / REFERENCE.1);
-        let t = (k.round() as i32).max(1);
         let dots = self.settings.dots;
         let step = std::f64::consts::PI / RAYS as f64;
         for i in 0..RAYS {
@@ -224,15 +186,15 @@ impl Spikes {
             for &(ch, sign) in chans {
                 let v = self.value(levels, skip, i, ch);
                 let c = self.color(v);
-                let r = (m * v) as f64 / 256.0;
-                let x = (a.cos() * r).round() as i32 + cx;
-                let dy = (a.sin() * r).round() as i32;
-                let ys: &[i32] = if self.channels > 1 { &[cy - (sign as i32) * dy] } else { &[cy - dy, cy + dy] };
-                for &y in ys {
+                let r = m * v as f64 / 256.0;
+                let x = a.cos() * r + cx;
+                let dy = a.sin() * r;
+                let ys = if self.channels > 1 { [cy - sign * dy, f64::NAN] } else { [cy - dy, cy + dy] };
+                for y in ys.into_iter().filter(|y| !y.is_nan()) {
                     if dots {
-                        plot_thick(out, x, y, t, c);
+                        raster::disc(out, x, y, k, c);
                     } else {
-                        ray_thick(out, cx, cy, x, y, t, c);
+                        raster::line(out, cx, cy, x, y, k, c);
                     }
                 }
             }

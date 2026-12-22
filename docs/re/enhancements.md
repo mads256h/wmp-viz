@@ -10,20 +10,22 @@ opt-in idea for later, and none of it may change default output.
 F,.. --out DIR` renders a capture that way for inspection). Off, every visualization stays pixel-exact; the
 regression captures are re-run after each change.
 
-- **Native resolution, original proportions.** A visualization draws at the window's size in physical pixels,
+- **High resolution, original proportions.** A visualization draws at the window's size in physical pixels,
   scaled by `k = min(W / refW, H / refH)` against the size it was designed at. Everything measured in pixels
-  is multiplied by `k`, so things take the same share of the screen as in the original. The extra space on
-  the window's longer side is used the way the original used a window of that shape: no stretching, no
-  letterboxing.
+  is multiplied by `k`, so things take the same share of the screen and the same visual weight as in the
+  original. Shapes are drawn as shapes, not enlarged pixels: positions at full precision and anti-aliased
+  edges (`wmpvis_core::raster`: fractional rectangles, lines with round ends, round dots, and a coverage mask
+  for polylines). The extra space on the window's longer side is used the way the original used a window of
+  that shape: no stretching, no letterboxing.
 - **Fixes** for the clear bugs listed below, per visualization. Dormant features and changes of character
   are not part of it.
 - **Audio:** the host passes spectrum A (fixed 21.5 Hz bins, see "Spectrum choice inverted").
 
 | visualization | reference | status |
 |---|---|---|
-| Bars and Waves | 384×288 | ✅ bar and gap widths, fall speeds, jitter, trail step, peak and line thickness scaled; layout from the reference-scale window; first frame not skipped |
-| Spikes | 384×288 | ✅ rays and dots `k` pixels wide; rays offset half a step; colour floored at 0; decay stops at the floor; repeated frames floored |
-| Particle | 384×288 | ✅ points `k` pixels square; centred vertically too; no present-rectangle cropping; repeated time stamps add no row |
+| Bars and Waves | 384×288 | ✅ layout from the reference-scale window with exact, anti-aliased bar edges; fall speeds, jitter, trail step and peak thickness scaled; scope as one smooth line through all 1024 samples, dots round; first frame not skipped |
+| Spikes | 384×288 | ✅ smooth rays and round dots `k` wide at full precision; rays offset half a step; colour floored at 0; decay stops at the floor; repeated frames floored |
+| Particle | 384×288 | ✅ round points `k` wide at their exact projected positions; centred vertically too; no present-rectangle cropping; repeated time stamps add no row |
 | Plenoptic, Ambience, Battery, Alchemy | — | not yet (original shown) |
 
 ## Alchemy (mpvis.dll)

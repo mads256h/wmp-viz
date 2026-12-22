@@ -1,0 +1,259 @@
+//! Anti-aliased drawing for enhanced mode: shapes in continuous coordinates, each
+//! pixel shaded by how much of it the shape covers. Pixel `(x, y)` is the square
+//! `[x, x + 1) × [y, y + 1)`; its centre is at `(x + 0.5, y + 0.5)`.
+//!
+//! Every shape visits a pixel at most once, so a shape blends cleanly over what is
+//! below it. Shapes that overlap each other and should read as one (a polyline's
+//! segments) go through a [`Mask`] instead, which keeps the largest coverage and
+//! blends once.
+
+use crate::surface::Surface;
+
+/// Something to draw on: 0x00RRGGBB pixels, top-down.
+pub trait Canvas {
+    fn size(&self) -> (i32, i32);
+    /// The pixel at `(x, y)`, which is on the canvas.
+    fn pixel_mut(&mut self, x: i32, y: i32) -> &mut u32;
+    /// Pixels `x0..=x1` × `y0..=y1` (on the canvas) are about to change.
+    fn touch(&mut self, _x0: i32, _y0: i32, _x1: i32, _y1: i32) {}
+}
+
+impl Canvas for Surface {
+    fn size(&self) -> (i32, i32) {
+        (self.width() as i32, self.height() as i32)
+    }
+
+    fn pixel_mut(&mut self, x: i32, y: i32) -> &mut u32 {
+        &mut self.row_mut(y as usize)[x as usize]
+    }
+}
+
+/// `dst` moved towards `c` by `a` (0..=1), per channel.
+#[inline]
+pub fn blend(dst: &mut u32, c: u32, a: f32) {
+    if a >= 1.0 {
+        *dst = c & 0xff_ffff;
+        return;
+    }
+    if a <= 0.0 {
+        return;
+    }
+    let mix = |sh: u32| {
+        let d = (*dst >> sh & 0xff) as f32;
+        let s = (c >> sh & 0xff) as f32;
+        ((d + (s - d) * a + 0.5) as u32).min(255) << sh
+    };
+    *dst = mix(16) | mix(8) | mix(0);
+}
+
+/// How much of `[p, p + 1)` lies in `[a, b)`.
+#[inline]
+fn overlap(p: i32, a: f64, b: f64) -> f32 {
+    let (l, r) = (a.max(p as f64), b.min(p as f64 + 1.0));
+    (r - l).clamp(0.0, 1.0) as f32
+}
+
+/// The rectangle `[x0, x1) × [y0, y1)`, edges shaded by the share they cover.
+pub fn fill_rect(cv: &mut impl Canvas, x0: f64, y0: f64, x1: f64, y1: f64, c: u32) {
+    let (w, h) = cv.size();
+    let (xa, xb) = ((x0.floor() as i32).max(0), (x1.ceil() as i32).min(w));
+    let (ya, yb) = ((y0.floor() as i32).max(0), (y1.ceil() as i32).min(h));
+    if xa >= xb || ya >= yb {
+        return;
+    }
+    cv.touch(xa, ya, xb - 1, yb - 1);
+    for y in ya..yb {
+        let cy = overlap(y, y0, y1);
+        for x in xa..xb {
+            blend(cv.pixel_mut(x, y), c, cy * overlap(x, x0, x1));
+        }
+    }
+}
+
+/// Coverage of a pixel whose centre is `d` from the middle of a stroke `width` wide.
+#[inline]
+fn stroke(d: f64, width: f64) -> f32 {
+    let r = width.max(1.0) * 0.5;
+    // Strokes thinner than a pixel are drawn a pixel wide, fainter.
+    ((r + 0.5 - d).clamp(0.0, 1.0) * width.min(1.0)) as f32
+}
+
+/// Distance from `(px, py)` to the segment `(x0, y0)`–`(x1, y1)`.
+#[inline]
+fn segment_distance(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
+    let (dx, dy) = (x1 - x0, y1 - y0);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 { (((px - x0) * dx + (py - y0) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    let (qx, qy) = (x0 + t * dx - px, y0 + t * dy - py);
+    (qx * qx + qy * qy).sqrt()
+}
+
+/// Calls `f(x, y, coverage)` once for every pixel a segment `width` wide with round
+/// ends touches: column by column (or row by row, along the longer axis), over the
+/// span the stroke can reach in that column.
+fn segment_pixels(
+    (w, h): (i32, i32),
+    (x0, y0, x1, y1): (f64, f64, f64, f64),
+    width: f64,
+    mut f: impl FnMut(i32, i32, f32),
+) {
+    let r = width.max(1.0) * 0.5 + 1.0;
+    let (dx, dy) = (x1 - x0, y1 - y0);
+    let x_major = dx.abs() >= dy.abs();
+    // Work in (u, v): u along the major axis, v across it.
+    let (u0, v0, u1, v1, nu, nv) = if x_major { (x0, y0, x1, y1, w, h) } else { (y0, x0, y1, x1, h, w) };
+    let (du, dv) = (u1 - u0, v1 - v0);
+    // How far the stroke reaches across, measured along v.
+    let len = (du * du + dv * dv).sqrt();
+    let reach = if du.abs() > 1e-9 { r * len / du.abs() } else { r };
+    let (ua, ub) = (((u0.min(u1) - r).floor() as i32).max(0), ((u0.max(u1) + r).ceil() as i32).min(nu));
+    for u in ua..ub {
+        let uc = u as f64 + 0.5;
+        let t = if du.abs() > 1e-9 { ((uc - u0) / du).clamp(0.0, 1.0) } else { 0.5 };
+        let vc = v0 + t * dv;
+        let (va, vb) = (((vc - reach).floor() as i32).max(0), ((vc + reach).ceil() as i32).min(nv));
+        for v in va..vb {
+            let (px, py) = if x_major { (u, v) } else { (v, u) };
+            let d = segment_distance(px as f64 + 0.5, py as f64 + 0.5, x0, y0, x1, y1);
+            let a = stroke(d, width);
+            if a > 0.0 {
+                f(px, py, a);
+            }
+        }
+    }
+}
+
+/// A line `width` wide with round ends.
+pub fn line(cv: &mut impl Canvas, x0: f64, y0: f64, x1: f64, y1: f64, width: f64, c: u32) {
+    let size = cv.size();
+    let r = width.max(1.0) * 0.5 + 1.0;
+    let (w, h) = size;
+    let bx0 = ((x0.min(x1) - r).floor() as i32).clamp(0, w - 1);
+    let bx1 = ((x0.max(x1) + r).ceil() as i32).clamp(0, w - 1);
+    let by0 = ((y0.min(y1) - r).floor() as i32).clamp(0, h - 1);
+    let by1 = ((y0.max(y1) + r).ceil() as i32).clamp(0, h - 1);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    cv.touch(bx0, by0, bx1, by1);
+    segment_pixels(size, (x0, y0, x1, y1), width, |x, y, a| blend(cv.pixel_mut(x, y), c, a));
+}
+
+/// Coverage of a pixel whose centre is `d` from the centre of a dot `diameter` wide.
+#[inline]
+fn dot(d: f64, diameter: f64) -> f32 {
+    stroke(d, diameter)
+}
+
+/// A round dot `diameter` wide centred on `(cx, cy)`.
+pub fn disc(cv: &mut impl Canvas, cx: f64, cy: f64, diameter: f64, c: u32) {
+    let (w, h) = cv.size();
+    let r = diameter.max(1.0) * 0.5 + 1.0;
+    let (xa, xb) = (((cx - r).floor() as i32).max(0), ((cx + r).ceil() as i32).min(w));
+    let (ya, yb) = (((cy - r).floor() as i32).max(0), ((cy + r).ceil() as i32).min(h));
+    if xa >= xb || ya >= yb {
+        return;
+    }
+    cv.touch(xa, ya, xb - 1, yb - 1);
+    for y in ya..yb {
+        for x in xa..xb {
+            let (ex, ey) = (x as f64 + 0.5 - cx, y as f64 + 0.5 - cy);
+            blend(cv.pixel_mut(x, y), c, dot((ex * ex + ey * ey).sqrt(), diameter));
+        }
+    }
+}
+
+/// Coverage collected from several shapes that read as one (each pixel keeps its
+/// largest coverage), then blended in one colour.
+pub struct Mask {
+    w: i32,
+    h: i32,
+    a: Vec<f32>,
+    /// Rows touched so far.
+    rows: (i32, i32),
+}
+
+impl Mask {
+    pub fn new(w: i32, h: i32) -> Self {
+        Self { w, h, a: vec![0.0; (w.max(0) * h.max(0)) as usize], rows: (h, -1) }
+    }
+
+    /// A segment `width` wide with round ends (consecutive segments join smoothly).
+    pub fn line(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, width: f64) {
+        let (w, a, rows) = (self.w, &mut self.a, &mut self.rows);
+        segment_pixels((self.w, self.h), (x0, y0, x1, y1), width, |x, y, c| {
+            let p = &mut a[(y * w + x) as usize];
+            *p = p.max(c);
+            rows.0 = rows.0.min(y);
+            rows.1 = rows.1.max(y);
+        });
+    }
+
+    /// Blends `c` into `cv` by the coverage, and clears the mask.
+    pub fn composite(&mut self, cv: &mut impl Canvas, c: u32) {
+        let (r0, r1) = self.rows;
+        if r1 < r0 {
+            return;
+        }
+        cv.touch(0, r0, self.w - 1, r1);
+        for y in r0..=r1 {
+            for x in 0..self.w {
+                let p = &mut self.a[(y * self.w + x) as usize];
+                if *p > 0.0 {
+                    blend(cv.pixel_mut(x, y), c, *p);
+                    *p = 0.0;
+                }
+            }
+        }
+        self.rows = (self.h, -1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rect_edges_are_partial() {
+        let mut s = Surface::new(4, 1);
+        fill_rect(&mut s, 0.5, 0.0, 2.0, 1.0, 0xff_ffff);
+        assert_eq!(s.pixels(), &[0x80_8080, 0xff_ffff, 0, 0]);
+    }
+
+    #[test]
+    fn line_is_symmetric_and_solid_inside() {
+        let mut s = Surface::new(21, 21);
+        line(&mut s, 2.0, 10.5, 18.0, 10.5, 3.0, 0xff_ffff);
+        // Rows 9..=11 are covered, 8 and 12 not.
+        assert_eq!(s.row(10)[10], 0xff_ffff);
+        assert_eq!(s.row(9)[10], 0xff_ffff);
+        assert_eq!(s.row(11)[10], 0xff_ffff);
+        assert_eq!(s.row(8)[10], 0);
+        assert_eq!(s.row(9)[10], s.row(11)[10]);
+    }
+
+    #[test]
+    fn mask_joins_without_doubling() {
+        let mut s = Surface::new(30, 10);
+        let mut m = Mask::new(30, 10);
+        m.line(2.0, 5.0, 15.0, 5.3, 2.0);
+        m.line(15.0, 5.3, 28.0, 5.0, 2.0);
+        m.composite(&mut s, 0x00_ff00);
+        let (mut a, mut b) = (Surface::new(30, 10), Surface::new(30, 10));
+        line(&mut a, 2.0, 5.0, 15.0, 5.3, 2.0, 0x00_ff00);
+        line(&mut b, 15.0, 5.3, 28.0, 5.0, 2.0, 0x00_ff00);
+        // Every pixel has the larger of the two coverages, never their sum.
+        for i in 0..s.pixels().len() {
+            assert_eq!(s.pixels()[i], a.pixels()[i].max(b.pixels()[i]), "pixel {i}");
+        }
+    }
+
+    #[test]
+    fn disc_is_round() {
+        let mut s = Surface::new(11, 11);
+        disc(&mut s, 5.5, 5.5, 6.0, 0xff_ffff);
+        assert_eq!(s.row(5)[5], 0xff_ffff);
+        assert_eq!(s.row(0)[0], 0);
+        assert_eq!(s.row(5)[2], s.row(2)[5]);
+    }
+}
