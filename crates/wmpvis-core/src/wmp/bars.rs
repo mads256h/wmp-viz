@@ -15,6 +15,9 @@ use crate::{PlayState, TimedLevel, Visualization};
 const MAX_BARS: usize = 1024;
 /// Trail history length (+0xb5e0 + 1); it is a ring indexed by +0xb5d8.
 const TRAIL: usize = 16;
+/// Enhanced mode: the window size at which the original's pixel sizes are kept.
+/// Larger windows scale everything by `min(w / 384, h / 288)`.
+const REFERENCE: (f64, f64) = (384.0, 288.0);
 
 /// The settings the property interface exposes (and the presets set).
 #[derive(Clone, Debug, PartialEq)]
@@ -107,6 +110,8 @@ pub struct Bars {
     rng: MsvcRand,
     db: DbTables,
     power: [f32; 256],
+    /// Enhanced mode (see [`Visualization::set_enhanced`]).
+    enhanced: bool,
 }
 
 impl Bars {
@@ -129,7 +134,26 @@ impl Bars {
             rng: MsvcRand::new(),
             db: DbTables::new(),
             power: power_table(),
+            enhanced: false,
         }
+    }
+
+    /// Enhanced mode: pixels per original pixel at the current size; 1 otherwise.
+    fn scale(&self) -> f64 {
+        if !self.enhanced {
+            return 1.0;
+        }
+        let (w, h) = (self.out.width() as f64, self.out.height() as f64);
+        (w / REFERENCE.0).min(h / REFERENCE.1)
+    }
+
+    /// `n` original pixels at the current scale, at least 1 (enhanced) or exactly
+    /// `n` (original).
+    fn px(&self, n: i32) -> i32 {
+        if !self.enhanced {
+            return n;
+        }
+        ((n as f64 * self.scale()).round() as i32).max(1)
     }
 
     /// The `rand()` state, which the original shares with the rest of the process.
@@ -257,23 +281,33 @@ impl Bars {
     /// 0x4b8c9217: a bar rises instantly and falls with growing speed. Returns the
     /// height before this frame's fall.
     fn bar_value(&mut self, v: i32, i: usize) -> i32 {
-        let s = &self.settings;
+        let (speed, accel) = self.speeds(self.settings.bar_speed, self.settings.bar_accel);
         let b = &mut self.bars[i];
         if b.value < v {
             b.value = v;
-            b.speed = s.bar_speed;
+            b.speed = speed;
             v
         } else {
             let old = b.value;
             b.value = old - ftol(b.speed as f64);
-            b.speed = (s.bar_accel as f64 + b.speed as f64) as f32;
+            b.speed = (accel as f64 + b.speed as f64) as f32;
             old.max(0)
         }
     }
 
+    /// A fall speed and acceleration (pixels per frame), scaled in enhanced mode.
+    fn speeds(&self, speed: f32, accel: f32) -> (f32, f32) {
+        if !self.enhanced {
+            return (speed, accel);
+        }
+        let k = self.scale();
+        ((speed as f64 * k) as f32, (accel as f64 * k) as f32)
+    }
+
     /// 0x4b8c92a0: a peak rises instantly, holds, then falls with growing speed.
     fn peak_value(&mut self, v: i32, i: usize) -> i32 {
-        let s = &self.settings;
+        let (speed, accel) = self.speeds(self.settings.peak_speed, self.settings.peak_accel);
+        let hold = self.settings.peak_hold;
         let p = &mut self.peaks[i];
         if p.value < v {
             p.value = v;
@@ -281,14 +315,14 @@ impl Bars {
                 p.speed = 0.0;
             } else {
                 p.held = 0;
-                p.speed = s.peak_speed;
+                p.speed = speed;
             }
             v
         } else {
             let old = p.value;
-            if s.peak_hold < p.held {
+            if hold < p.held {
                 p.value = old - ftol(p.speed as f64);
-                p.speed = (s.peak_accel as f64 + p.speed as f64) as f32;
+                p.speed = (accel as f64 + p.speed as f64) as f32;
                 old.max(0)
             } else {
                 p.held += 1;
@@ -339,9 +373,10 @@ impl Bars {
         let h = dib.height();
         let top = top.max(1);
         let v = if h <= v { -1 } else { v };
+        let thick = self.px(1);
         if !self.trails {
             if top <= v {
-                dib.hline(x0, x1, h - v, ramp[0]);
+                peak_line(dib, x0, x1, h - v, thick, ramp[0]);
             }
             return;
         }
@@ -354,7 +389,7 @@ impl Bars {
                 *slot = -1;
             }
             if c != bg && top <= *slot {
-                dib.hline(x0, x1, h - *slot, c);
+                peak_line(dib, x0, x1, h - *slot, thick, c);
             }
         }
     }
@@ -377,16 +412,21 @@ impl Bars {
     /// 0x4b8c9cad: `n` bars (fewer if they don't fit).
     fn draw_bars(&mut self, dib: &mut Dib, levels: &TimedLevel, n: i32) {
         let (w, h) = (dib.width(), dib.height());
+        // Enhanced: the layout is the original's for a window of the same shape at
+        // the reference scale, `lw` original pixels wide, drawn at `k` pixels each.
+        let k = self.scale();
+        let lw = if self.enhanced { (w as f64 / k) as i32 } else { w };
         let gap = self.settings.gap;
         let mut bw = self.settings.bar_width;
         if bw == 0 {
-            bw = ((w - (n - 1) * gap) / n).max(1);
+            bw = ((lw - (n - 1) * gap) / n).max(1);
         }
-        let count = (w / (bw + gap) + 1).min(n);
-        let margin = (w - (bw + gap) * count).max(0) >> 1;
-        // Compares with the requested count but stores the actual one, so edges are
-        // rebuilt every frame when fewer bars fit.
-        if self.edges_for != n {
+        let count = (lw / (bw + gap) + 1).min(n);
+        let margin = (lw - (bw + gap) * count).max(0) >> 1;
+        // The original compares with the requested count but stores the actual one,
+        // so edges are rebuilt every frame when fewer bars fit (same edges: only
+        // wasted work, so both modes compare like with like).
+        if self.edges_for != count {
             self.make_edges(count);
             self.edges_for = count;
         }
@@ -406,7 +446,8 @@ impl Bars {
             let height = |rng: &mut MsvcRand, b: u8| {
                 let mut v = ftol((b as i32 * h) as f64 * scale * gain);
                 if v > 0 {
-                    v += rng.rand() * 20 / 0x7fff - 10;
+                    let jitter = rng.rand() * 20 / 0x7fff - 10;
+                    v += if k == 1.0 { jitter } else { (jitter as f64 * k).round() as i32 };
                 }
                 v
             };
@@ -415,8 +456,15 @@ impl Bars {
                 v = v.max(height(&mut self.rng, band[1][i]));
             }
             let v = self.bar_value(v, i);
-            let x0 = (gap + bw) * i as i32 + margin;
-            let x1 = (x0 + bw - 1).min(w - 1);
+            let lx0 = (gap + bw) * i as i32 + margin;
+            let (x0, x1) = if self.enhanced {
+                // Edges rounded from the layout, so every bar and gap keeps its share.
+                let a = (lx0 as f64 * k).round() as i32;
+                let b = ((lx0 + bw) as f64 * k).round() as i32 - 1;
+                (a, b.max(a).min(w - 1))
+            } else {
+                (lx0, (lx0 + bw - 1).min(w - 1))
+            };
             let top = self.draw_bar(dib, &ramp_bar, bg, 2 * i, x0, x1, v);
             if self.settings.peaks {
                 let p = self.peak_value(v, i);
@@ -444,7 +492,7 @@ impl Bars {
                 acc = sum as f32;
                 let i = -ftol(sum * -1024.0);
                 let y = y_of(wave[i as usize]);
-                dib.line(x - 1, y_prev, x, y, color);
+                thick_line(dib, x - 1, y_prev, x, y, self.px(1), color);
                 y_prev = y;
             }
         } else {
@@ -453,7 +501,7 @@ impl Bars {
             for (i, &s) in wave.iter().enumerate().skip(1) {
                 let x = ftol(i as f64 * 0.0009765625 * wf);
                 let y = y_of(s);
-                dib.line(x_prev, y_prev, x, y, color);
+                thick_line(dib, x_prev, y_prev, x, y, self.px(1), color);
                 (x_prev, y_prev) = (x, y);
             }
         }
@@ -472,7 +520,12 @@ impl Bars {
             } else if h <= y {
                 y = h - 1;
             }
-            dib.set_pixel(x, y, color);
+            let t = self.px(1);
+            if t == 1 {
+                dib.set_pixel(x, y, color);
+            } else {
+                dib.fill_rect(x - t / 2, y - t / 2, x - t / 2 + t - 1, y - t / 2 + t - 1, color);
+            }
         }
     }
 
@@ -482,7 +535,10 @@ impl Bars {
         let (w, h) = (dib.width(), dib.height());
         if w < h * w && s.fade_step != 0xff && s.fade != 0 {
             match s.fade {
-                1..=3 => self.advance_trails(dib, 1),
+                1..=3 => {
+                    let shift = self.px(1);
+                    self.advance_trails(dib, shift)
+                }
                 4 => self.advance_trails(dib, 0),
                 _ => {}
             }
@@ -541,6 +597,28 @@ impl Visualization for Bars {
         self.set_size(width, height);
     }
 
+    /// Enhanced Bars and Waves: the layout of a window of the same shape at 384×288
+    /// scale (bar and gap widths, fall speeds, trail steps, line and peak thickness,
+    /// jitter), drawn at full resolution; the first frame is not skipped.
+    fn set_enhanced(&mut self, on: bool) -> bool {
+        if self.enhanced != on {
+            self.enhanced = on;
+            // The original skips a first frame stamped 0 ("last time" starts at 0).
+            if on {
+                self.last_time = i64::MIN;
+            }
+            // Heights, trails and peaks are in pixels of the old scale.
+            self.bars.fill(Falling::default());
+            self.peaks.fill(Falling::default());
+            self.reset_trails();
+        }
+        true
+    }
+
+    fn enhanced(&self) -> bool {
+        self.enhanced
+    }
+
     fn preset_names(&self) -> &[&'static str] {
         &PRESETS
     }
@@ -551,6 +629,32 @@ impl Visualization for Bars {
 
     fn select_preset(&mut self, index: usize) -> bool {
         i32::try_from(index).is_ok_and(|i| self.set_preset(i))
+    }
+}
+
+/// Enhanced mode's peak: `thick` rows from `y` down.
+fn peak_line(dib: &mut Dib, x0: i32, x1: i32, y: i32, thick: i32, c: u32) {
+    if thick == 1 {
+        dib.hline(x0, x1, y, c);
+    } else if (0..dib.height()).contains(&y) {
+        dib.fill_rect(x0, y, x1, y + thick - 1, c);
+    }
+}
+
+/// A line `thick` pixels wide: the original's 1-pixel Bresenham line, or squares
+/// stamped along it.
+fn thick_line(dib: &mut Dib, x0: i32, y0: i32, x1: i32, y1: i32, thick: i32, c: u32) {
+    if thick == 1 {
+        dib.line(x0, y0, x1, y1, c);
+        return;
+    }
+    let (dx, dy) = (x1 - x0, y1 - y0);
+    let n = dx.abs().max(dy.abs()).max(1);
+    let o = thick / 2;
+    for i in 0..=n {
+        let x = x0 + (dx * i + n / 2 * dx.signum()) / n;
+        let y = y0 + (dy * i + n / 2 * dy.signum()) / n;
+        dib.fill_rect(x - o, y - o, x - o + thick - 1, y - o + thick - 1, c);
     }
 }
 

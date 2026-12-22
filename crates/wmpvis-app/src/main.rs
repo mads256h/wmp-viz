@@ -40,6 +40,9 @@ usage: wmpvis [options]
                     0 Shift, 3 WonderWave, 4 SuperStar, 5 BassBounce, 6 AtomBalls). A debugging aid
   --bass-bounce     enhancement: zoom in on the bass as Alchemy's BassBounce intended (WMP9 never
                     showed it; see docs/re/alchemy-bassbounce.md)
+  --enhanced        enhanced mode: full window resolution, sizes as in the original, known bugs
+                    fixed (docs/re/enhancements.md); implies --fixed-bins. Visualizations without
+                    one yet stay original
   --fixed-bins      enhancement: spectrum bins 21.5 Hz apart whatever the sample rate (WMP gave
                     every visualization bins of rate/2048 Hz; see docs/re/enhancements.md)
   --fps F           render rate (default 30)
@@ -48,7 +51,7 @@ usage: wmpvis [options]
   --list-devices    list input devices and exit
   --verbose         print audio statistics once per second
 
-keys: V next visualization, P next preset, R next render size (Battery), F / F11 / double click fullscreen, Esc leave fullscreen, Q quit";
+keys: V next visualization, P next preset, R next render size (Battery), E enhanced mode, F / F11 / double click fullscreen, Esc leave fullscreen, Q quit";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VisKind {
@@ -143,6 +146,8 @@ struct Options {
     preset: usize,
     /// Render size, for visualizations that offer a choice.
     resolution: Option<usize>,
+    /// Enhanced mode (`Visualization::set_enhanced`).
+    enhanced: bool,
     /// Enhancement: apply BassBounce's zoom, which the original never showed.
     bass_bounce: bool,
     /// Enhancement: the spectrum at fixed 44.1 kHz bin spacing (the DMO's spectrum
@@ -160,6 +165,7 @@ fn parse_args() -> Result<Option<Options>, String> {
         effects: None,
         preset: 0,
         resolution: None,
+        enhanced: false,
         fixed_bins: false,
         bass_bounce: false,
         fps: 30.0,
@@ -186,6 +192,7 @@ fn parse_args() -> Result<Option<Options>, String> {
             "--seed" => o.seed = Some(value()?.parse().map_err(|_| "bad --seed")?),
             "--bass-bounce" => o.bass_bounce = true,
             "--fixed-bins" => o.fixed_bins = true,
+            "--enhanced" => o.enhanced = true,
             "--preset" => o.preset = value()?.parse().map_err(|_| "bad --preset")?,
             "--resolution" => o.resolution = Some(value()?.parse().ok().filter(|&r| r <= 2).ok_or("bad --resolution")?),
             "--effects" => {
@@ -254,7 +261,7 @@ impl App {
                 eprintln!("capturing {} at {} Hz, {} channel(s)", c.description, c.sample_rate, c.channels);
                 match LiveAnalyzer::new(c.sample_rate, c.channels) {
                     Ok(mut l) => {
-                        l.variable_freq_step = options.fixed_bins;
+                        l.variable_freq_step = options.fixed_bins || options.enhanced;
                         Some(l)
                     }
                     Err(e) => {
@@ -273,6 +280,7 @@ impl App {
         if let Some(r) = options.resolution {
             vis.set_resolution(r);
         }
+        vis.set_enhanced(options.enhanced);
         Self {
             vis,
             kind,
@@ -303,7 +311,12 @@ impl App {
         let preset = self.vis.preset_names().get(self.vis.current_preset()).map(|p| format!(": {p}"));
         let size = self.vis.resolutions().get(self.vis.resolution()).filter(|_| self.vis.resolutions().len() > 1);
         let size = size.map(|(w, h)| format!(" ({w}×{h})")).unwrap_or_default();
-        format!("{}{}{size} — {source}", self.vis.title(), preset.unwrap_or_default())
+        let mode = match (self.options.enhanced, self.vis.enhanced()) {
+            (true, true) => " [enhanced]",
+            (true, false) => " [enhanced: not available, original shown]",
+            _ => "",
+        };
+        format!("{}{}{size}{mode} — {source}", self.vis.title(), preset.unwrap_or_default())
     }
 
     /// One render step at the fixed frame rate.
@@ -360,6 +373,7 @@ impl App {
         let i = VisKind::ALL.iter().position(|&k| k == self.kind).unwrap_or(0);
         self.kind = VisKind::ALL[(i + 1) % VisKind::ALL.len()];
         self.vis = self.kind.create(time_seed(), self.options.effects, 0);
+        self.vis.set_enhanced(self.options.enhanced);
         self.update_title();
     }
 
@@ -370,6 +384,16 @@ impl App {
         if (1..=n).any(|k| self.vis.select_preset((cur + k) % n)) {
             self.update_title();
         }
+    }
+
+    fn toggle_enhanced(&mut self) {
+        let on = !self.options.enhanced;
+        self.options.enhanced = on;
+        self.vis.set_enhanced(on);
+        if let Some(live) = &mut self.live {
+            live.variable_freq_step = self.options.fixed_bins || on;
+        }
+        self.update_title();
     }
 
     fn next_resolution(&mut self) {
@@ -463,6 +487,7 @@ impl ApplicationHandler for App {
                     "v" => self.next_vis(),
                     "p" => self.next_preset(),
                     "r" => self.next_resolution(),
+                    "e" => self.toggle_enhanced(),
                     _ => {}
                 },
                 _ => {}
