@@ -152,7 +152,7 @@ impl Gpu {
         let layout = Layout::new(fw as usize, fh as usize, w as usize, h as usize, zoom);
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         if self.uploaded != Some(step) {
-            match (&self.indexed, scripted) {
+            match (&mut self.indexed, scripted) {
                 (Some(ix), Some(_)) => {
                     ix.colour(&self.device, &mut encoder, &mut self.presenter);
                 }

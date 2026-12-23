@@ -16,6 +16,7 @@ pub mod catalog;
 pub mod debug;
 pub mod gdi;
 pub mod live;
+pub mod plan;
 pub mod present;
 pub mod profile;
 pub mod raster;

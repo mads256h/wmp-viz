@@ -14,5 +14,5 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
     let s = sums[i];
     let q = pic[i];
     let p = min(vec3<u32>(q.x & 0xffffu, q.x >> 16u, q.y & 0xffffu) + min(s.xyz, vec3<u32>(65280u)), vec3<u32>(65280u));
-    pic[i] = vec2<u32>(p.x | p.y << 16u, p.z | (q.y & 0xffff0000u));
+    pic[i] = vec2<u32>(p.x | (p.y << 16u), p.z | (q.y & 0xffff0000u));
 }

@@ -6,11 +6,22 @@ per frame, from the page's `window.wmpvisPerf`.
     web/build.sh
     python3 web/perf.py [--size 1920x1080] [--throttle 1,4,6] [--seconds 6] [--vis battery,...]
                         [--original] [--markdown]
-    python3 web/perf.py --check [--vis ...]
+    python3 web/perf.py --check [--vis ...] [--gpu 0]
+    python3 web/perf.py --gpu-check [--frames 600]
 
---check instead compares the canvas's pixels (the WebGL2 presenter, web/present.js)
-with the module's CPU reference, for every visualization in both modes at a few odd
-window sizes, and exits 1 if any differ.
+--check instead compares the canvas's pixels (the WebGPU presenter, web/gpu.js, or
+with --gpu 0 the WebGL2 one, web/present.js) with the module's CPU reference, for
+every visualization in both modes at a few odd window sizes, and exits 1 if any
+differ. Frames from enhanced passes run on the GPU have no CPU reference there:
+--gpu-check compares those, every preset of the visualizations with GPU passes, the
+page's GPU against its CPU, frame by frame on the synthetic signal.
+
+WebGPU in headless Chromium is SwiftShader (a Vulkan on the CPU). It needs
+--enable-unsafe-webgpu, a secure context (the page is on 127.0.0.1) and, for a WebGPU
+canvas, the full Chromium in new headless mode with --enable-gpu: in the headless
+shell (Playwright's default) a canvas's device is destroyed as soon as it is set up.
+--vulkan gives Chromium the machine's GPU instead, through Vulkan (the loader must be
+on the library path: run inside `nix develop`).
 
 Needs Python Playwright with a Chromium (on NixOS: python3.withPackages (p: [p.playwright])
 with PLAYWRIGHT_BROWSERS_PATH set to playwright-driver.browsers). The page is served from
@@ -36,6 +47,18 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
         pass
 
 
+def where(perf):
+    return "GPU" if perf.get("gpu") else "CPU"
+
+
+VULKAN = []
+
+
+def launch(p, *args):
+    """Headless Chromium, muted, with WebGPU (see above)."""
+    return p.chromium.launch(channel="chromium", args=["--mute-audio", "--enable-unsafe-webgpu", "--enable-gpu", *VULKAN, *args])
+
+
 def serve():
     handler = functools.partial(Quiet, directory=str(WEB))
     httpd = socketserver.TCPServer(("127.0.0.1", 0), handler)
@@ -52,28 +75,36 @@ def main():
     ap.add_argument("--original", action="store_true", help="original mode instead of enhanced")
     ap.add_argument("--markdown", action="store_true")
     ap.add_argument("--check", action="store_true", help="compare the canvas with the CPU reference")
+    ap.add_argument("--gpu", default="1", help="0: no WebGPU (WebGL2 shows the frames)")
+    ap.add_argument("--gpu-check", action="store_true", help="compare the GPU's passes with the CPU's")
+    ap.add_argument("--frames", type=int, default=300, help="for --gpu-check, per preset")
+    ap.add_argument("--vulkan", action="store_true", help="WebGPU on the machine's GPU (not SwiftShader)")
     a = ap.parse_args()
+    if a.vulkan:
+        VULKAN.extend(["--enable-features=Vulkan", "--use-angle=vulkan"])
     if a.check:
-        raise SystemExit(check(a.vis.split(",")))
+        raise SystemExit(check(a.vis.split(","), a.gpu))
+    if a.gpu_check:
+        raise SystemExit(gpu_check(a.frames))
     w, h = (int(v) for v in a.size.split("x"))
     httpd = serve()
     port = httpd.server_address[1]
     rows = []
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            args=[
-                "--mute-audio",
-                "--use-fake-device-for-media-stream",
-                "--use-fake-ui-for-media-stream",
-                "--autoplay-policy=no-user-gesture-required",
-            ]
+        browser = launch(
+            p,
+            "--use-fake-device-for-media-stream",
+            "--use-fake-ui-for-media-stream",
+            "--autoplay-policy=no-user-gesture-required",
         )
         for vis in a.vis.split(","):
             for k in (float(t) for t in a.throttle.split(",")):
                 page = browser.new_page(viewport={"width": w, "height": h})
                 cdp = page.context.new_cdp_session(page)
                 enhanced = "" if a.original else "&enhanced=1"
-                page.goto(f"http://127.0.0.1:{port}/?vis={vis}{enhanced}&scale=1&source=mic&seed=7")
+                page.goto(f"http://127.0.0.1:{port}/?vis={vis}{enhanced}&scale=1&source=mic&seed=7&gpu={a.gpu}")
+                # After the WebGPU self-test (which turns the GPU's passes on).
+                page.wait_for_function("window.wmpvisGpu", timeout=300000)
                 cdp.send("Emulation.setCPUThrottlingRate", {"rate": k})
                 page.wait_for_timeout(a.seconds * 1000)
                 perf = page.evaluate("window.wmpvisPerf")
@@ -83,8 +114,8 @@ def main():
     httpd.shutdown()
     mode = "original" if a.original else "enhanced"
     if a.markdown:
-        print("| visualization | CPU slow-down | frame | fps | render ms | draw ms | worst ms |")
-        print("|---|---|---|---|---|---|---|")
+        print("| visualization | CPU slow-down | frame | passes | fps | render ms | draw ms | worst ms |")
+        print("|---|---|---|---|---|---|---|---|")
     for vis, k, perf in rows:
         if perf is None:
             print(f"{vis}: no frame times (did the page start?)")
@@ -92,12 +123,12 @@ def main():
         f = perf
         if a.markdown:
             print(
-                f"| {vis} ({mode}) | {k:g}× | {f['width']}×{f['height']} | {f['fps']} | "
+                f"| {vis} ({mode}) | {k:g}× | {f['width']}×{f['height']} | {where(f)} | {f['fps']} | "
                 f"{f['renderMs']:.1f} | {f['drawMs']:.1f} | {f['worstMs']:.1f} |"
             )
         else:
             print(
-                f"{vis:<10} {mode:<8} {k:g}× slower: {f['width']}x{f['height']}  {f['fps']:3d} fps  "
+                f"{vis:<10} {mode:<8} {k:g}× slower: {f['width']}x{f['height']} {where(f)}  {f['fps']:3d} fps  "
                 f"render {f['renderMs']:6.1f} ms  draw {f['drawMs']:5.1f} ms  worst {f['worstMs']:6.1f} ms"
             )
 
@@ -109,25 +140,29 @@ CHECK_SIZES = [(1397, 1100), (1000, 319), (1000, 320), (1000, 321), (1000, 347),
                (1920, 1080), (300, 600)]
 
 
-def check(kinds):
+def check(kinds, gpu):
     httpd = serve()
     port = httpd.server_address[1]
     failed = 0
+    want = "webgpu" if gpu != "0" else "webgl2"
     with sync_playwright() as p:
-        browser = p.chromium.launch(args=["--mute-audio", "--use-fake-device-for-media-stream",
-                                          "--use-fake-ui-for-media-stream"])
+        browser = launch(p, "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream")
         for vis in kinds:
             for enhanced in ("", "&enhanced=1&scale=1", "&enhanced=1&scale=0.5"):
                 for w, h in CHECK_SIZES:
                     page = browser.new_page(viewport={"width": w, "height": h})
-                    page.goto(f"http://127.0.0.1:{port}/?vis={vis}{enhanced}&source=mic&seed=7")
-                    page.wait_for_timeout(1500)
+                    page.goto(f"http://127.0.0.1:{port}/?vis={vis}{enhanced}&source=mic&seed=7&gpu={gpu}&selftest=0")
+                    page.wait_for_function("window.wmpvisPerf && window.wmpvisGpu", timeout=120000)
+                    page.wait_for_timeout(500)
                     r = page.evaluate("window.wmpvisCheck()")
                     page.close()
                     mode = enhanced.replace("&", " ").strip() or "original"
-                    if r.get("presenter") != "webgl2":
-                        print(f"{vis} {mode} {w}x{h}: no WebGL2 ({r})")
+                    if r.get("presenter") != want:
+                        print(f"{vis} {mode} {w}x{h}: no {want} ({r})")
                         failed += 1
+                        continue
+                    if r.get("scripted"):
+                        print(f"{vis:<10} {mode:<22} {w}x{h}: the GPU's passes (see --gpu-check)")
                         continue
                     # A smoothly scaled frame has no exact reference.
                     ok = r["smooth"] or r["bad"] == 0
@@ -136,6 +171,34 @@ def check(kinds):
                           f"{r['frame'][0]}x{r['frame'][1]}: "
                           + ("smooth (not compared)" if r["smooth"] else "identical" if ok
                              else f"{r['bad']} pixels differ, first {r['first']}"))
+        browser.close()
+    httpd.shutdown()
+    return 1 if failed else 0
+
+
+# The visualizations whose enhanced passes run on the GPU.
+GPU_KINDS = ["battery", "ambience", "plenoptic", "alchemy"]
+
+
+def gpu_check(frames):
+    httpd = serve()
+    port = httpd.server_address[1]
+    failed = 0
+    with sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_page(viewport={"width": 800, "height": 600})
+        page.on("console", lambda m: m.type in ("warning", "error") and print("page:", m.text))
+        page.goto(f"http://127.0.0.1:{port}/?seed=7")
+        page.wait_for_function("window.wmpvisGpu", timeout=120000)
+        print("page:", page.evaluate("window.wmpvisGpu"))
+        # Odd sizes; one wider than 256 (the blur's rows in workgroups).
+        for (w, h) in [(321, 241), (97, 61)]:
+            for vis in GPU_KINDS:
+                for preset in range(max(1, page.evaluate("v => window.wmpvisPresetCount(v)", vis))):
+                    case = {"vis": vis, "preset": preset, "w": w, "h": h, "frames": frames, "every": 25}
+                    r = page.evaluate("c => window.wmpvisGpuCheck([c])", case)
+                    failed += r is not None
+                    print(f"{vis:<10} preset {preset:2d} {w}x{h}: {r or 'identical'}")
         browser.close()
     httpd.shutdown()
     return 1 if failed else 0

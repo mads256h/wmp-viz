@@ -39,5 +39,5 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
             p = (p * (256u - t) + vec4<u32>(128u)) >> vec4<u32>(8u);
         }
     }
-    pic[px] = vec2<u32>(p.x | p.y << 16u, p.z | p.w << 16u);
+    pic[px] = vec2<u32>(p.x | (p.y << 16u), p.z | (p.w << 16u));
 }
