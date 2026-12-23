@@ -103,7 +103,7 @@ pub fn compare_preset(
 }
 
 /// The visualizations whose enhanced mode runs on the GPU.
-pub const KINDS: [Kind; 1] = [Kind::Battery];
+pub const KINDS: [Kind; 2] = [Kind::Battery, Kind::Ambience];
 
 /// A quick check of this device before a host uses the GPU path: a few presets
 /// that use every pass, at a small size. `Err` says what differed.
@@ -116,6 +116,11 @@ pub fn selftest(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), String
     for p in [0, 1, 7, 14] {
         compare_preset(device, queue, Kind::Battery, p, (200, 150), &levels, 8)
             .map_err(|e| format!("Battery preset {p}: {e}"))?;
+    }
+    // Random (fills, every shape), Swirl, Niagara.
+    for p in [0, 1, 9] {
+        compare_preset(device, queue, Kind::Ambience, p, (200, 150), &levels, 8)
+            .map_err(|e| format!("Ambience preset {p}: {e}"))?;
     }
     Ok(())
 }

@@ -25,8 +25,8 @@
 
 use std::sync::Arc;
 
-use crate::raster::{self, Bytes, Canvas};
-use crate::record::{Kernel, Pass, Rec, Recorder};
+use crate::raster::{Bytes, Canvas};
+use crate::record::{Kernel, Pass, Rec, Recorder, Shape};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Hi {
@@ -427,6 +427,15 @@ impl Pen<'_> {
         }
     }
 
+    /// Draws `s` now, or records it.
+    fn shape(&mut self, s: Shape) {
+        let (w, h) = (self.hi.nw, self.hi.nh);
+        match &mut self.px {
+            Target::Px(px) => s.draw(&mut Bytes { w, h, px }),
+            Target::Rec(rec) => rec.shape(s),
+        }
+    }
+
     /// A point the original truncates to a pixel, in native coordinates.
     fn point(&self, x: f64, y: f64) -> (f64, f64) {
         (x * self.hi.kx, y * self.hi.ky)
@@ -436,14 +445,14 @@ impl Pen<'_> {
     pub fn cell(&mut self, x: i32, y: i32, c: u8) {
         let hi = self.hi;
         let (x0, y0) = (x as f64 * hi.kx, y as f64 * hi.ky);
-        raster::fill_rect(&mut self.bytes(), x0, y0, x0 + hi.kx, y0 + hi.ky, c as u32);
+        self.shape(Shape::Rect { x0, y0, x1: x0 + hi.kx, y1: y0 + hi.ky, c });
     }
 
     /// A dot at a point, as large as a logical pixel (in area).
     pub fn dot(&mut self, x: f64, y: f64, c: u8) {
         let (px, py) = self.point(x, y);
         let d = self.hi.k() * core::f64::consts::FRAC_2_SQRT_PI; // √(4/π)
-        raster::disc(&mut self.bytes(), px, py, d, c as u32);
+        self.shape(Shape::Disc { cx: px, cy: py, diameter: d, c });
     }
 
     /// A line between points, `k` wide; with `clamp` the ends are kept on the
@@ -455,7 +464,7 @@ impl Pen<'_> {
         let (ax, ay) = self.point(cx(x0), cy(y0));
         let (bx, by) = self.point(cx(x1), cy(y1));
         let k = self.hi.k();
-        raster::line(&mut self.bytes(), ax, ay, bx, by, k, c as u32);
+        self.shape(Shape::Line { x0: ax, y0: ay, x1: bx, y1: by, width: k, c });
     }
 
     /// A line between pixel indices (their centres).
@@ -469,15 +478,14 @@ impl Pen<'_> {
     pub fn edges(&mut self, rows: bool, cols: bool, c: u8) {
         let hi = self.hi;
         let (w, h) = (hi.nw as f64, hi.nh as f64);
-        let c = c as u32;
-        let mut b = self.bytes();
+        let mut rect = |x0, y0, x1, y1| self.shape(Shape::Rect { x0, y0, x1, y1, c });
         if rows {
-            raster::fill_rect(&mut b, 0.0, 0.0, w, hi.ky, c);
-            raster::fill_rect(&mut b, 0.0, h - hi.ky, w, h, c);
+            rect(0.0, 0.0, w, hi.ky);
+            rect(0.0, h - hi.ky, w, h);
         }
         if cols {
-            raster::fill_rect(&mut b, 0.0, 0.0, hi.kx, h, c);
-            raster::fill_rect(&mut b, w - hi.kx, 0.0, w, h, c);
+            rect(0.0, 0.0, hi.kx, h);
+            rect(w - hi.kx, 0.0, w, h);
         }
     }
 

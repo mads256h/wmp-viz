@@ -155,8 +155,12 @@ pub struct Ambience {
     window: (usize, usize),
     reference: Geom,
     hi: Option<Hi>,
-    fmaps: [Vec<crate::wmp::hires::Pos>; 2],
+    fmaps: [crate::record::Map; 2],
     blur: Blur,
+    /// Enhanced mode records for the GPU (`record`): asked for, and doing it (the
+    /// surfaces are then empty).
+    record: bool,
+    rec: Option<crate::record::Recorder>,
 }
 
 impl Default for Ambience {
@@ -226,8 +230,10 @@ impl Ambience {
             window: (0, 0),
             reference: Geom::new(w, h),
             hi: None,
-            fmaps: [Vec::new(), Vec::new()],
+            fmaps: Default::default(),
             blur: Blur::default(),
+            record: false,
+            rec: None,
         };
         s.set_uninit_table_byte(UNINIT_TABLE_BYTE);
         // Constructor: palette from entry 0, a gentle fade table.
@@ -747,7 +753,7 @@ impl Ambience {
             1 => {
                 self.pal_choose(13, 0);
                 if self.beat(a) {
-                    self.a.fill(0xfe);
+                    self.fill(0xfe);
                     self.frame(0x7f);
                 }
                 self.warp_swap(0);
@@ -813,7 +819,7 @@ impl Ambience {
                     let was = self.flag;
                     if self.rng.rand() % (if was { 4 } else { 2 }) == 0 {
                         self.flag = !was;
-                        self.a.fill(0xfe);
+                        self.fill(0xfe);
                     }
                 }
                 let c = if self.flag { 0xfe } else { 0x7f };
@@ -859,7 +865,7 @@ impl Ambience {
                 self.pal_choose(13, 13);
                 if self.beat(a) {
                     if !self.fading && self.rng.rand() % 8 == 0 {
-                        self.a.fill(0xfe);
+                        self.fill(0xfe);
                     }
                     self.sparks(0.001);
                 }
@@ -889,7 +895,7 @@ impl Ambience {
                 self.pal_choose(13, 13);
                 if self.beat(a) {
                     if self.rng.rand() % 20 == 0 {
-                        self.a.fill(0xfe);
+                        self.fill(0xfe);
                     }
                     if self.rng.rand() % 5 == 0 {
                         self.flag = !self.flag;
@@ -921,7 +927,7 @@ impl Ambience {
                 self.pal_choose(13, 13);
                 if self.beat(a) {
                     if self.rng.rand() % 15 == 0 {
-                        self.a.fill(0xfe);
+                        self.fill(0xfe);
                     }
                     self.sparks(0.004);
                 }
@@ -989,7 +995,7 @@ impl Ambience {
             if self.fall_stage == 2 {
                 if self.rng.rand() % 16 == 0 {
                     let c = (self.rng.rand() % 127) as u8 + 0x7f;
-                    self.a.fill(c);
+                    self.fill(c);
                 }
                 if self.rng.rand() % 4 == 0 {
                     self.line(0, e, 0, bottom, 0xfe);
@@ -1082,8 +1088,14 @@ impl Ambience {
         };
         self.hi = hi;
         self.g = Geom { sw: r.w, sh: r.h, ..Geom::new(w, h) };
-        self.a = Surf::new(nw, nh);
-        self.b = Surf::new(nw, nh);
+        self.rec = (self.record && hi.is_some()).then(Default::default);
+        if let Some(rec) = &mut self.rec {
+            rec.pass(crate::record::Pass::Reset { w: nw as u32, h: nh as u32 });
+            (self.a, self.b) = (Surf::new(0, 0), Surf::new(0, 0));
+        } else {
+            self.a = Surf::new(nw, nh);
+            self.b = Surf::new(nw, nh);
+        }
         self.out = Surface::new(nw as usize, nh as usize);
     }
 
@@ -1112,14 +1124,17 @@ impl Visualization for Ambience {
     /// `Render` (0x4b724a07).
     fn render(&mut self, levels: &TimedLevel) {
         let want = self.wanted_hi();
-        if !self.created || want != self.hi {
+        let recording = self.record && want.is_some();
+        if !self.created || want != self.hi || recording != self.rec.is_some() {
             // Creating the surfaces (0x4b63b198) fills both with index 1, then
             // initialises the preset again.
             self.created = true;
             if want != self.hi || want.is_some() {
                 self.make_surfaces(want);
             }
-            self.a.fill(1);
+            // (Recorded, only the picture: the scratch surface is always written
+            // whole before it is read.)
+            self.fill(1);
             self.b.fill(1);
             self.init(self.preset);
         }
@@ -1172,6 +1187,17 @@ impl Visualization for Ambience {
 
     fn enhanced(&self) -> bool {
         self.enhanced
+    }
+
+    /// The surfaces are made again (filled with 1, the preset initialised) at the
+    /// next render.
+    fn set_recording(&mut self, on: bool) -> bool {
+        self.record = on;
+        true
+    }
+
+    fn take_script(&mut self) -> Option<crate::record::Script> {
+        self.rec.as_mut().map(|r| r.take())
     }
 
     fn current_preset(&self) -> usize {

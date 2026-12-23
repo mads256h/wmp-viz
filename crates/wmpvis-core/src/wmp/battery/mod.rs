@@ -614,7 +614,7 @@ impl Battery {
         let w = self.e.dims().0 as usize;
         let fill = fill.then_some(lut[1]);
         if let Some(rec) = &mut self.e.rec {
-            return rec.present(crate::record::Present { lut: Box::new(lut), fill });
+            return rec.present(crate::record::Present { lut: Box::new(lut), fill, flip: false });
         }
         crate::wmp::hires::present_indexed(&self.e.a, w, false, &lut, fill, self.out.pixels_mut());
     }

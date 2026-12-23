@@ -48,7 +48,7 @@ fn main() {
             let presets = v.preset_names().len().max(1);
             let mut ix = Indexed::new(&device);
             let (mut cpu, mut all) = (Vec::new(), Vec::new());
-            let mut writes = 0usize;
+            let mut writes = Vec::new();
             wmpvis_core::profile::take();
             for (f, tl) in levels.iter().enumerate() {
                 if f % 120 == 0 {
@@ -57,7 +57,7 @@ fn main() {
                 let t = Instant::now();
                 v.render(tl);
                 let script = v.take_script().expect("recording");
-                writes += script.writes.len();
+                writes.push((script.writes.len(), f / 120 * 5 % presets));
                 let mut encoder = device.create_command_encoder(&Default::default());
                 ix.run(&device, &mut encoder, &script);
                 ix.colour(&device, &mut encoder, &mut presenter);
@@ -78,7 +78,17 @@ fn main() {
             };
             println!("{:10} {w}x{h}  cpu {}", kind.id(), stats(&mut cpu));
             println!("{:10} {w}x{h}  all {}", "", stats(&mut all));
-            println!("{:10} {} pixel writes a frame", "", writes / frames);
+            let total: usize = writes.iter().map(|w| w.0).sum();
+            writes.sort();
+            let (p50, p99, max) =
+                (writes[writes.len() / 2].0, writes[writes.len() * 99 / 100].0, writes[writes.len() - 1]);
+            println!(
+                "{:10} pixel writes a frame: mean {}, p50 {p50}, p99 {p99}, max {} (preset {})",
+                "",
+                total / frames,
+                max.0,
+                max.1
+            );
             for (name, ms, calls) in wmpvis_core::profile::take() {
                 println!("    {name:26} {:6.2} ms/frame ({calls} calls)", ms / frames as f64);
             }
@@ -104,7 +114,8 @@ fn each_pass(device: &wgpu::Device, queue: &wgpu::Queue, sizes: &[(usize, usize)
         let map = Arc::new(
             (0..w * h).map(|i| [((i % w) * 256 + 77) as i32, ((i / w) * 256 + 13) as i32]).collect::<Vec<_>>(),
         );
-        let writes: Vec<[u32; 2]> = (0..200_000u32).map(|i| [(i * 7919) % (w * h), 3 | 30000 << 8]).collect();
+        // Sorted, one a pixel.
+        let writes: Vec<[u32; 2]> = (0..200_000u32).map(|i| [i * 17 % (w * h), 3 | 30000 << 8]).collect();
         let cases: Vec<(&str, Script)> = vec![
             (
                 "blur",
@@ -159,7 +170,12 @@ fn each_pass(device: &wgpu::Device, queue: &wgpu::Queue, sizes: &[(usize, usize)
             ),
             (
                 "200k writes",
-                Script { passes: vec![Pass::Writes(0..writes.len())], writes: writes.clone(), ..Default::default() },
+                Script {
+                    passes: vec![Pass::Writes { writes: 0..writes.len(), runs: 0..writes.len() }],
+                    writes: writes.clone(),
+                    runs: (0..writes.len() as u32).collect(),
+                    ..Default::default()
+                },
             ),
         ];
         println!("{w}x{h} (blur radius {})", kernel(k).len() / 2);
