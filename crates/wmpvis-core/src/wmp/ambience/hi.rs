@@ -230,14 +230,9 @@ impl Ambience {
 
     /// Presents the native picture (bottom-up) through the palette.
     pub(super) fn present_hi(&mut self, fill: bool, hi: Hi) {
-        let (w, h) = (hi.nw as usize, hi.nh as usize);
         let rgb = |e: [u8; 3]| (e[0] as u32) << 16 | (e[1] as u32) << 8 | e[2] as u32;
-        let px1 = rgb(self.pal[1]);
-        for y in 0..h {
-            let src = &self.a.px[(h - 1 - y) * w..][..w];
-            for (d, &s) in self.out.row_mut(y).iter_mut().zip(src) {
-                *d = if fill { px1 } else { rgb(self.pal[s as usize]) };
-            }
-        }
+        let lut: [u32; 256] = core::array::from_fn(|i| rgb(self.pal[i]));
+        let fill = fill.then_some(lut[1]);
+        crate::wmp::hires::present_indexed(&self.a.px, hi.nw as usize, true, &lut, fill, self.out.pixels_mut());
     }
 }

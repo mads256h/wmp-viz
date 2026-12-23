@@ -3,10 +3,10 @@
 //! ones both count.
 //!
 //! ```text
-//! visbench [--levels FILE.raw] [--frames N] [--markdown] [--vis ID] [WxH ...]
+//! visbench [--levels FILE.raw] [--frames N] [--markdown] [--vis ID] [--preset N] [WxH ...]
 //! ```
 //!
-//! The input is `wmpvis_core::synth` (the same everywhere) unless `--levels` gives a
+//! `--preset` keeps one preset instead of cycling. The input is `wmpvis_core::synth` (the same everywhere) unless `--levels` gives a
 //! harness `levels.raw`. With `--features profile` it also prints each stage's time
 //! per frame (`wmpvis_core::profile`; nested stages overlap). `WMPVIS_THREADS` caps
 //! the threads. Timings depend on the machine: compare runs on the same one.
@@ -30,6 +30,7 @@ fn main() {
     let mut frames = 600usize;
     let mut markdown = false;
     let mut only = None;
+    let mut preset = None;
     let mut sizes = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -38,8 +39,9 @@ fn main() {
             "--frames" => frames = args.next().and_then(|v| v.parse().ok()).expect("--frames N"),
             "--markdown" => markdown = true,
             "--vis" => only = args.next(),
+            "--preset" => preset = Some(args.next().and_then(|v| v.parse().ok()).expect("--preset N")),
             "-h" | "--help" => {
-                println!("visbench [--levels FILE.raw] [--frames N] [--markdown] [--vis ID] [WxH ...]");
+                println!("visbench [--levels FILE.raw] [--frames N] [--markdown] [--vis ID] [--preset N] [WxH ...]");
                 return;
             }
             s => {
@@ -66,7 +68,7 @@ fn main() {
     }
     for kind in Kind::ALL.into_iter().filter(|k| *k != Kind::Scope && only.as_deref().is_none_or(|o| o == k.id())) {
         for mode in std::iter::once(None).chain(sizes.iter().map(Some)) {
-            let Some(row) = run(kind, mode.copied(), &levels) else { continue };
+            let Some(row) = run(kind, mode.copied(), &levels, preset) else { continue };
             if markdown {
                 println!(
                     "| {} | {} | {}×{} | {:.2} | {:.2} | {:.2} | {:.2} |",
@@ -89,7 +91,7 @@ fn main() {
     }
 }
 
-fn run(kind: Kind, enhanced: Option<(usize, usize)>, levels: &[TimedLevel]) -> Option<Row> {
+fn run(kind: Kind, enhanced: Option<(usize, usize)>, levels: &[TimedLevel], preset: Option<usize>) -> Option<Row> {
     let mut v = kind.create(7, 0);
     let mode = match enhanced {
         None => {
@@ -109,7 +111,7 @@ fn run(kind: Kind, enhanced: Option<(usize, usize)>, levels: &[TimedLevel]) -> O
     let mut t = Vec::with_capacity(levels.len());
     for (f, tl) in levels.iter().enumerate() {
         if f % 120 == 0 {
-            v.select_preset((f / 120 * 5) % presets);
+            v.select_preset(preset.unwrap_or(f / 120 * 5) % presets);
         }
         let s = Instant::now();
         v.render(tl);

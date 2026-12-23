@@ -161,23 +161,28 @@ impl Geom {
 
     /// Shared skeleton of the polar map builders: `f(dxp, dyp)` gives the angle and
     /// radius to sample from, or `None` for the identity.
-    fn polar(&self, mut f: impl FnMut(i32, i32) -> Option<(f64, f64)>) -> Vec<i32> {
+    fn polar(&self, f: impl Fn(i32, i32) -> Option<(f64, f64)> + Sync) -> Vec<i32> {
         let (w, h) = (self.w, self.h);
         let mut map = vec![0; (w * h) as usize];
-        for x in 0..w {
-            for y in 0..h {
-                let identity = y * w + x;
-                let v = f(self.cx - x, self.cy - y)
-                    .map(|(theta, r)| {
-                        let iy = ftol(fsin(theta).fmul(r));
-                        let ix = ftol(fcos(theta).fmul(r));
-                        (w - ix - self.cx, h - iy - self.cy)
-                    })
-                    .filter(|&(nx, ny)| (0..w).contains(&nx) && (0..h).contains(&ny))
-                    .map_or(identity, |(nx, ny)| ny * w + nx);
-                map[(w * y + x) as usize] = v;
+        // The original walks column by column; every entry is its own, so rows on
+        // threads give the same map.
+        crate::wmp::hires::par_bands_of(&mut map, w as usize, 2, |y0, band| {
+            for (k, row) in band.chunks_mut(w as usize).enumerate() {
+                let y = (y0 + k) as i32;
+                for x in 0..w {
+                    let identity = y * w + x;
+                    let v = f(self.cx - x, self.cy - y)
+                        .map(|(theta, r)| {
+                            let iy = ftol(fsin(theta).fmul(r));
+                            let ix = ftol(fcos(theta).fmul(r));
+                            (w - ix - self.cx, h - iy - self.cy)
+                        })
+                        .filter(|&(nx, ny)| (0..w).contains(&nx) && (0..h).contains(&ny))
+                        .map_or(identity, |(nx, ny)| ny * w + nx);
+                    row[x as usize] = v;
+                }
             }
-        }
+        });
         map
     }
 

@@ -91,8 +91,13 @@ pub(crate) fn threads(h: usize) -> usize {
 /// Runs `f(first_row, band)` over bands of `buf`'s rows (`w` long) on
 /// [`threads`] threads.
 pub(crate) fn par_bands<T: Send>(buf: &mut [T], w: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    par_bands_of(buf, w, 32, f)
+}
+
+/// [`par_bands`] for work heavy enough per row to split it `min_rows` rows a thread.
+pub(crate) fn par_bands_of<T: Send>(buf: &mut [T], w: usize, min_rows: usize, f: impl Fn(usize, &mut [T]) + Sync) {
     let h = buf.len() / w.max(1);
-    let n = threads(h);
+    let n = threads(h * 32 / min_rows.max(1));
     if n <= 1 {
         return f(0, buf);
     }
@@ -101,6 +106,26 @@ pub(crate) fn par_bands<T: Send>(buf: &mut [T], w: usize, f: impl Fn(usize, &mut
         for (k, band) in buf.chunks_mut(per * w).enumerate() {
             let f = &f;
             s.spawn(move || f(k * per, band));
+        }
+    });
+}
+
+/// Indexed pixels (`w` wide) through `lut` into `out`, rows on threads; `flip` reads
+/// them bottom-up; `fill` paints every pixel that colour instead.
+pub(crate) fn present_indexed(src: &[u8], w: usize, flip: bool, lut: &[u32; 256], fill: Option<u32>, out: &mut [u32]) {
+    let h = out.len() / w.max(1);
+    par_bands(out, w, |y0, band| {
+        for (k, row) in band.chunks_mut(w).enumerate() {
+            let y = y0 + k;
+            let sy = if flip { h - 1 - y } else { y };
+            match fill {
+                Some(c) => row.fill(c),
+                None => {
+                    for (d, &s) in row.iter_mut().zip(&src[sy * w..][..w]) {
+                        *d = lut[s as usize];
+                    }
+                }
+            }
         }
     });
 }
@@ -161,45 +186,50 @@ impl Blur {
         let (_, kh, kv) = self.kernels.as_ref().expect("made");
         let (w, h) = (hi.nw as usize, hi.nh as usize);
         self.tmp.resize(w * h, 0.0);
-        let tmp = &mut self.tmp;
-        let edge = |i: isize, n: usize| {
+        let edge = move |i: isize, n: usize| {
             if wrap { i.rem_euclid(n as isize) as usize } else { i.clamp(0, n as isize - 1) as usize }
         };
-        // Across, a tap at a time over the whole row.
+        // Across, a tap at a time over the whole row (row bands on threads: each row
+        // is its own, so the result does not depend on the split).
         let rh = kh.len() / 2;
-        let mut row = vec![0f32; w + 2 * rh];
-        for y in 0..h {
-            let s = &src[y * w..][..w];
-            for (r, &v) in row[rh..rh + w].iter_mut().zip(s) {
-                *r = v as f32;
-            }
-            for i in 0..rh {
-                row[i] = s[edge(i as isize - rh as isize, w)] as f32;
-                row[rh + w + i] = s[edge((w + i) as isize, w)] as f32;
-            }
-            let t = &mut tmp[y * w..][..w];
-            t.fill(0.0);
-            for (j, &k) in kh.iter().enumerate() {
-                for (a, &v) in t.iter_mut().zip(&row[j..][..w]) {
-                    *a += k * v;
+        par_bands(&mut self.tmp, w, |y0, band| {
+            let mut row = vec![0f32; w + 2 * rh];
+            for (k, t) in band.chunks_mut(w).enumerate() {
+                let s = &src[(y0 + k) * w..][..w];
+                for (r, &v) in row[rh..rh + w].iter_mut().zip(s) {
+                    *r = v as f32;
+                }
+                for i in 0..rh {
+                    row[i] = s[edge(i as isize - rh as isize, w)] as f32;
+                    row[rh + w + i] = s[edge((w + i) as isize, w)] as f32;
+                }
+                t.fill(0.0);
+                for (j, &k) in kh.iter().enumerate() {
+                    for (a, &v) in t.iter_mut().zip(&row[j..][..w]) {
+                        *a += k * v;
+                    }
                 }
             }
-        }
+        });
         // Down.
         let rv = kv.len() / 2;
-        let mut acc = vec![0f32; w];
-        for y in 0..h {
-            acc.fill(0.1);
-            for (j, &k) in kv.iter().enumerate() {
-                let yy = edge(y as isize + j as isize - rv as isize, h);
-                for (a, &t) in acc.iter_mut().zip(&tmp[yy * w..][..w]) {
-                    *a += k * t;
+        let tmp = &self.tmp;
+        par_bands(dst, w, |y0, band| {
+            let mut acc = vec![0f32; w];
+            for (k, d) in band.chunks_mut(w).enumerate() {
+                let y = y0 + k;
+                acc.fill(0.1);
+                for (j, &k) in kv.iter().enumerate() {
+                    let yy = edge(y as isize + j as isize - rv as isize, h);
+                    for (a, &t) in acc.iter_mut().zip(&tmp[yy * w..][..w]) {
+                        *a += k * t;
+                    }
+                }
+                for (d, &a) in d.iter_mut().zip(&acc) {
+                    *d = ring[(a as usize).min(255) * 5];
                 }
             }
-            for (d, &a) in dst[y * w..][..w].iter_mut().zip(&acc) {
-                *d = ring[(a as usize).min(255) * 5];
-            }
-        }
+        });
     }
 }
 
@@ -210,7 +240,26 @@ pub(crate) fn remap(hi: Hi, src: &[u8], dst: &mut [u8], map: &[[f32; 2]], old: O
     let _t = crate::profile::span("remap");
     let (w, h) = (hi.nw as usize, hi.nh as usize);
     let (mx, my) = ((w - 1) as f32, (h - 1) as f32);
-    for (i, d) in dst.iter_mut().enumerate() {
+    par_bands(dst, w, |y0, band| {
+        for (k, d) in band.iter_mut().enumerate() {
+            remap_px(src, w, h, (mx, my), y0 * w + k, d, map, old);
+        }
+    });
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn remap_px(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    (mx, my): (f32, f32),
+    i: usize,
+    d: &mut u8,
+    map: &[[f32; 2]],
+    old: Option<(&[[f32; 2]], f32)>,
+) {
+    {
         let [mut x, mut y] = map[i];
         if let Some((o, t)) = old {
             let [ox, oy] = o[i];
@@ -250,27 +299,30 @@ pub(crate) fn upsample(hi: Hi, w: i32, h: i32, map: &[i32]) -> Vec<[f32; 2]> {
         (i, (i + 1).min(n as usize - 1), (p - i as f64) as f32)
     };
     let mut out = vec![[0.0f32; 2]; (hi.nw * hi.nh) as usize];
-    for ny in 0..hi.nh {
-        let y = hi.ly(ny);
-        let (y0, y1, fy) = cell(y, h);
-        for nx in 0..hi.nw {
-            let x = hi.lx(nx);
-            let (x0, x1, fx) = cell(x, w);
-            let q = [at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1)];
-            let spread = |c: usize| {
-                let (lo, hi) = q.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(v[c]), h.max(v[c])));
-                hi - lo
-            };
-            let [dx, dy] = if spread(0).max(spread(1)) > 1.5 {
-                // A seam (a map's edge, the identity's border): no blending across it.
-                q[(fx >= 0.5) as usize + 2 * (fy >= 0.5) as usize]
-            } else {
-                let lerp = |a: [f32; 2], b: [f32; 2], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
-                lerp(lerp(q[0], q[1], fx), lerp(q[2], q[3], fx), fy)
-            };
-            out[(ny * hi.nw + nx) as usize] = hi.native(x + dx as f64, y + dy as f64);
+    par_bands(&mut out, hi.nw as usize, |r0, band| {
+        for (k, row) in band.chunks_mut(hi.nw as usize).enumerate() {
+            let ny = (r0 + k) as i32;
+            let y = hi.ly(ny);
+            let (y0, y1, fy) = cell(y, h);
+            for nx in 0..hi.nw {
+                let x = hi.lx(nx);
+                let (x0, x1, fx) = cell(x, w);
+                let q = [at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1)];
+                let spread = |c: usize| {
+                    let (lo, hi) = q.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(v[c]), h.max(v[c])));
+                    hi - lo
+                };
+                let [dx, dy] = if spread(0).max(spread(1)) > 1.5 {
+                    // A seam (a map's edge, the identity's border): no blending across it.
+                    q[(fx >= 0.5) as usize + 2 * (fy >= 0.5) as usize]
+                } else {
+                    let lerp = |a: [f32; 2], b: [f32; 2], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                    lerp(lerp(q[0], q[1], fx), lerp(q[2], q[3], fx), fy)
+                };
+                row[nx as usize] = hi.native(x + dx as f64, y + dy as f64);
+            }
         }
-    }
+    });
     out
 }
 
