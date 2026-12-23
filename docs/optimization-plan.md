@@ -1,7 +1,26 @@
 # Optimization plan: 144 fps, on the GPU where it stays exact
 
 Goal: every visualization at 144 fps (6.9 ms a frame, presentation included) at 1440p, natively and in the
-browser, with original mode still pixel-perfect and enhanced mode exactly reproducible.
+browser, **on ordinary hardware**, with original mode still pixel-perfect and enhanced mode exactly
+reproducible.
+
+## Target hardware
+
+The development machine is among the fastest CPUs on the market, in single-core speed too, so its timings
+flatter every other machine: capping threads does not make its cores slower. The targets are therefore:
+- **Reference machine:** a 4-core laptop with an integrated GPU (Intel UHD 620 / Iris Xe, Apple M1, Ryzen
+  APU class), a core roughly 3–4× slower than the development machine's.
+- **CPU budget:** the per-frame CPU work must fit in **1.5 ms on the development machine** (≈ 5–6 ms on the
+  reference), presentation included. Only original mode and enhanced mode's geometry are CPU work then; the
+  full-frame passes are GPU work.
+- **GPU budget:** the passes sized for an integrated GPU: a few full-frame passes at 1440p (3.7 M pixels each)
+  in ≈ 3 ms.
+- **Measured, not assumed,** on slower machines too:
+  - GitHub Actions runners (a few server vCPUs, much slower per core): `visbench` in CI, its table in the job
+    summary, plus `gpudiff` on a software Vulkan (lavapipe).
+  - The web build under Chrome's CPU throttling (CDP `Emulation.setCPUThrottlingRate`, 4× and 6×) in the
+    Playwright test, with the page's frame times read back.
+  - Any slower machine at hand, with the app's frame-time overlay.
 
 ## Where we are
 
@@ -9,15 +28,18 @@ browser, with original mode still pixel-perfect and enhanced mode exactly reprod
 cycling presets. Measured on a 32-thread desktop (the native build caps at 12 threads); the browser build is
 single-threaded, like the `WMPVIS_THREADS=1` column.
 
-| | original | enhanced 1440p, threads | enhanced 1440p, 1 thread (≈ browser) | spikes (max) |
-|---|---|---|---|---|
-| Alchemy | 0.4 ms | 14.3 ms | 76 ms | 32 ms |
-| Bars | 0.03 | 2.1 | 2.1 | 11 |
-| Spikes | 0.12 | 7.7 | 7.6 | 19 |
-| Particle | 0.03 | 0.6 | 0.6 | 0.6 |
-| Plenoptic | 0.33 | 12.9 | 49 | 35 / 113 |
-| Ambience | 0.18 | 37.5 | 37.2 | 155 |
-| Battery | 1.05 | 32.9 | 32.7 | 196 |
+| | original | enhanced 1440p, 12 threads | 4 cores (p99) | 1 thread (≈ browser) | spikes (max) |
+|---|---|---|---|---|---|
+| Alchemy | 0.4 ms | 14.3 ms | 43 ms | 76 ms | 32 ms |
+| Bars | 0.03 | 2.1 | 10 | 2.1 | 11 |
+| Spikes | 0.12 | 7.7 | 19 | 7.6 | 19 |
+| Particle | 0.03 | 0.6 | 0.6 | 0.6 | 0.6 |
+| Plenoptic | 0.33 | 12.9 | 56 | 49 | 35 / 113 |
+| Ambience | 0.18 | 37.5 | 43 | 37.2 | 155 |
+| Battery | 1.05 | 32.9 | 36 | 32.7 | 196 |
+
+Even the development machine misses 144 fps in enhanced mode by up to 8×; the reference machine would miss it
+by 25× or more.
 
 What this says:
 - **Original mode is already fast enough** (≤ 1 ms). Its cost is presentation: converting and scaling the
@@ -26,8 +48,9 @@ What this says:
   threads change nothing for them. Spikes and Bars likewise.
 - **The spikes are map rebuilds**: a new movement or warp builds the original's map and upsamples it to native
   size (`hires::upsample`) inside one frame: 100–200 ms.
-- **The browser has one thread**, so Alchemy and Plenoptic cost 4–5× more there. The GPU is the way to 144 fps
-  in the browser.
+- **The browser has one thread**, so Alchemy and Plenoptic cost 4–5× more there.
+- **So the GPU is the main path everywhere,** natively too: no CPU tuning gets 3.7 M pixels through several
+  passes 144 times a second on a laptop core. The CPU work (phase 1) is the fallback, and removes the spikes.
 
 ## What 144 fps means for these visualizations
 
@@ -63,6 +86,7 @@ Rendering the original at 144 calls a second would run them about 5× too fast, 
 
 **0. Measure and pin down (first).**
 - `visbench` (done) plus per-stage timers behind a feature, and a frame-time overlay in the app.
+- `visbench` in CI on the runners, and a throttled-CPU run of the web page (see "Target hardware").
 - **Enhanced goldens:** frame hashes of every visualization and preset in enhanced mode at a few sizes. Phases
   1–2 must keep them; phase 3 changes them once, on purpose.
 
@@ -71,7 +95,8 @@ Rendering the original at 144 calls a second would run them about 5× too fast, 
   (`par_bands`). Each pixel is independent, so the output stays identical.
 - Build movement maps ahead of time: the map a preset or movement will need, made on a worker thread as soon
   as it is chosen (or computed in parallel and cached per preset and size). No more 100–200 ms frames.
-- Expected native 1440p: Battery and Ambience from 33–37 ms to about 4–6 ms; Spikes under 2 ms.
+- Expected on the development machine at 1440p: Battery and Ambience from 33–37 ms to about 4–6 ms; Spikes under
+  2 ms. That is the fallback's level, not the target: on the reference machine it would still be 15–25 ms.
 
 **2. Display separated from steps, GPU presentation (wgpu, native and web).**
 - Steps at the original rate on their own clock; presentation at the display's rate with vsync (FIFO or
@@ -104,13 +129,16 @@ CPU (16-bit lanes).
 per-step behaviour as a function of the time step; analyser frames interpolated (or made at a shorter hop) so
 the levels change smoothly. Opt-in, recorded in `docs/re/enhancements.md`; original mode untouched.
 
-## Expected outcome
+## Expected outcome (on the reference machine)
 
-| | native 1440p (12 threads) | browser 1440p |
+| | native 1440p | browser 1440p |
 |---|---|---|
-| Original mode, any | < 1 ms + GPU present | < 1 ms + GPU present |
-| Enhanced after phase 1 | ~2–7 ms (Battery, Ambience, Alchemy, Plenoptic) | unchanged (one thread) |
-| Enhanced after phase 4 | ~1–2 ms CPU geometry + GPU passes | same, via WebGPU |
+| Original mode, any | ~1–3 ms CPU + GPU present: 144 fps | same |
+| Enhanced after phase 1 (CPU fallback) | ~15–25 ms: about 50 fps | unchanged (one thread) |
+| Enhanced after phase 4 | ~3–5 ms CPU geometry + ~3 ms GPU: 144 fps | same, via WebGPU |
+
+Geometry-heavy presets (Alchemy's many-point effects, Plenoptic's particle presets) are the ones to watch:
+their CPU part is measured per preset in phase 0, and moves to the GPU too if it does not fit the CPU budget.
 
 ## Risks
 
