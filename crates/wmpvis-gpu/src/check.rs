@@ -103,7 +103,7 @@ pub fn compare_preset(
 }
 
 /// The visualizations whose enhanced mode runs on the GPU.
-pub const KINDS: [Kind; 3] = [Kind::Battery, Kind::Ambience, Kind::Plenoptic];
+pub const KINDS: [Kind; 4] = [Kind::Battery, Kind::Ambience, Kind::Plenoptic, Kind::Alchemy];
 
 /// A quick check of this device before a host uses the GPU path: a few presets
 /// that use every pass, at a small size. `Err` says what differed.
@@ -128,5 +128,7 @@ pub fn selftest(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), String
         compare_preset(device, queue, Kind::Plenoptic, p, (200, 150), &levels, 8)
             .map_err(|e| format!("Plenoptic preset {p}: {e}"))?;
     }
+    // Alchemy: the shift (a remap, the wrapped blur rounded down), strokes, balls.
+    compare_preset(device, queue, Kind::Alchemy, 0, (200, 150), &levels, 8).map_err(|e| format!("Alchemy: {e}"))?;
     Ok(())
 }

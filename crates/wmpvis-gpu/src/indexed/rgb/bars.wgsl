@@ -4,10 +4,11 @@
 @group(0) @binding(0) var<storage, read> data: array<u32>;
 @group(0) @binding(1) var<storage, read_write> pic: array<vec2<u32>>;
 
-// record::blend16: `p` moved `t` (1/65536) of the way to `v`.
-fn blend16(p: u32, v: u32, t: u32) -> u32 {
+// record::blend16: `p` moved `t` (1/65536, signed) of the way to `v`, kept within
+// 0–255 levels.
+fn blend16(p: u32, v: u32, t: i32) -> u32 {
     let d = i32(v) - i32(p);
-    return u32(i32(p) + ((d * i32(t >> 8u) + ((d * i32(t & 255u)) >> 8u) + 128) >> 8u));
+    return u32(clamp(i32(p) + ((d * (t >> 8u) + ((d * (t & 255)) >> 8u) + 128) >> 8u), 0, 65280));
 }
 
 @compute @workgroup_size(256)
@@ -33,7 +34,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
     let c1 = vec3<i32>(i32(data[5]), i32(data[6]), i32(data[7]));
     let col = vec3<u32>(c0 * 256 + (c1 - c0) * t);
     let q = pic[i];
-    let a = cov * 128u;
+    let a = i32(cov * 128u);
     let p = vec3<u32>(blend16(q.x & 0xffffu, col.x, a), blend16(q.x >> 16u, col.y, a), blend16(q.y & 0xffffu, col.z, a));
     pic[i] = vec2<u32>(p.x | p.y << 16u, p.z | (q.y & 0xffff0000u));
 }

@@ -235,8 +235,8 @@ for the division, and an `f64` division was worse still (65 ms). Not done: SSE2,
 packed 32-bit multiply, so the integer bilinear and kernel passes run partly scalar. A `target-cpu` build or
 runtime dispatch would vectorise them, but phase 4 moves them to the GPU anyway.
 
-**4. GPU compute for the full-frame passes.** 🔶 Battery, Ambience and Plenoptic done (native); Alchemy and
-the browser (WebGPU) to come.
+**4. GPU compute for the full-frame passes.** 🔶 All four done natively (Battery, Ambience, Plenoptic,
+Alchemy); the browser (WebGPU) to come.
 - Surfaces live on the GPU between steps. WGSL compute shaders for the phase 3 passes, one dispatch each.
 - CPU geometry is recorded as pixel writes (pixel, coverage, colour, operation), sorted by pixel (stable),
   applied one thread per pixel in recorded order.
@@ -266,6 +266,11 @@ How it is built:
   squared, added with atomics on the GPU; each bar's ends and its colour ramp in 1/256. Fountain went
   from 35 to 1 ms a frame (one thread). Enhanced Plenoptic changed by rounding (goldens re-blessed, only
   Plenoptic's).
+- Alchemy: the shift is a colour remap through its map (shared like Battery's, uploaded when the table
+  changes) and the wrapped blur rounded down to levels; strokes and balls are painters. A ball's
+  `color + (p − color)·k` passes 1 when the level does, so blends take a signed weight and clamp
+  (the same as before for weights from 0 to 1). Enhanced Alchemy changed by rounding (goldens re-blessed,
+  only Alchemy's).
   Maps and kernels are shared (`Arc`), so the GPU keeps one as long as the visualization does and uploads
   it once.
 - Shape blending on 8-bit pictures is integer arithmetic now (`raster::blend8`, coverage in 1/65536) on the
@@ -283,11 +288,15 @@ How it is built:
   frame. `tests/passes.rs` covers every preset at an odd size, playing, paused and stopped (the fade and
   the fill); CI runs it on lavapipe. `colour_blurs_match_the_cpu` takes the colour blur where no preset
   does (stages dividing early, wrapping more than once, rounding down to levels; it found the CPU's
-  wrapped blur failing when it reaches past the whole picture, fixed). The app runs `check::selftest` (10
-  presets, 200×150, about 0.5 s) on its adapter before recording, and keeps the CPU path if it fails.
-  Identical on the RTX 4070, RADV (Raphael iGPU) and lavapipe: Battery's 26 presets, Ambience's 14 and
-  Plenoptic's 7, 300 frames at 643×361 and 200 at 1921×1081 (Plenoptic also at 4K and 1100×2400). A
-  one-unit change in any pass is caught.
+  wrapped blur failing when it reaches past the whole picture, fixed). `colour_remap_matches_the_cpu`
+  and `colour_writes_match_the_cpu` compare raw 16-bit pictures, where frames cannot show it: the
+  remap's rounding (Alchemy's blur rounds down after it) and blends past either end (balls above level
+  1, which the synthetic signal never reaches). The app runs `check::selftest` (11 runs, 200×150,
+  about 0.5 s) on its adapter before recording, and keeps the CPU path if it fails. Identical on the
+  RTX 4070, RADV (Raphael iGPU) and lavapipe: Battery's 26 presets, Ambience's 14 and Plenoptic's 7,
+  300 frames at 643×361 and 200 at 1921×1081 (Plenoptic also at 4K and 1100×2400); Alchemy 4000
+  frames at 1921×1081 (12,790 strokes, 2,832 balls, a shift every frame and 89 new maps in 2000), 1500
+  at 4K, 3000 at 700×1500. A one-unit change in any pass is caught, by frames or the raw tests.
 
 Results at 1440p (`gpubench`, `visbench`; ms per frame, mean / p99; the GPU path on the RTX 4070, its
 CPU part and the whole frame waited for):
@@ -303,16 +312,20 @@ CPU part and the whole frame waited for):
 | Plenoptic, 1 thread | 44.1 / 80.8 | 4.9 / 45.2 | 7.5 / 47.6 |
 | Plenoptic, 4 threads | 16.2 / 34.3 | 2.4 / 17.5 | 4.9 / 19.8 |
 | Plenoptic, 12 threads | 8.6 / 19.6 | 1.7 / 11.8 | 4.2 / 14.3 |
+| Alchemy, 1 thread | 63.6 / 87.8 | 7.7 / 28.9 | 10.9 / 32.1 |
+| Alchemy, 4 threads | 20.9 / 35.0 | 3.3 / 13.2 | 5.3 / 15.5 |
+| Alchemy, 12 threads | 10.6 / 17.7 | 1.9 / 8.9 | 3.8 / 11.1 |
 
 Plenoptic per preset, GPU path's CPU part, one thread / 12: Smokey Circles 11.5 / 4.0, Smokey Lines (in
 Random) 10.0 / 2.7, Vox, Flame, Fountain, Spyro about 1 / 0.6. The CPU path's Plenoptic row is the mean of
 its four main presets (Circles, Vox, Fountain, Spyro; visbench per preset) and their worst p99.
 
-The GPU's own work is under 1 ms (Plenoptic about 2.5 ms) on the RTX 4070 and about 10 ms (Battery) to
+The GPU's own work is under 1 ms (Plenoptic and Alchemy about 2–3 ms) on the RTX 4070 and about 10 ms (Battery) to
 15 ms (Ambience) on the Ryzen's display-only 2-CU iGPU. What stays on the CPU: drawing the shapes (Battery
 about 125k pixel writes a frame on average, Ambience 350k; Swirl's spokes and Battery's busiest presets up
-to 1.5 million), Plenoptic's anti-aliased waveform lines (up to 1.3 million writes when loud) and the
-maps, built when a movement changes. Those are the p99s.
+to 1.5 million), Plenoptic's anti-aliased waveform lines (up to 1.3 million writes when loud), Alchemy's
+strokes and balls (140k a frame on average, up to 1.2 million) and the maps, built when a movement (or
+Alchemy's shift table) changes. Those are the p99s.
 
 **5. The browser's CPU fallback.**
 - wasm threads need cross-origin isolation: GitHub Pages can't send COOP/COEP headers, but a service worker

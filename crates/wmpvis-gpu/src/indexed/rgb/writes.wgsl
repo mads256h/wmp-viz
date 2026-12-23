@@ -6,10 +6,11 @@
 @group(0) @binding(2) var<storage, read> runs: array<u32>;
 @group(0) @binding(3) var<storage, read_write> pic: array<vec2<u32>>;
 
-// record::blend16: `p` moved `t` (1/65536) of the way to `v`.
-fn blend16(p: u32, v: u32, t: u32) -> u32 {
+// record::blend16: `p` moved `t` (1/65536, signed) of the way to `v`, kept within
+// 0–255 levels.
+fn blend16(p: u32, v: u32, t: i32) -> u32 {
     let d = i32(v) - i32(p);
-    return u32(i32(p) + ((d * i32(t >> 8u) + ((d * i32(t & 255u)) >> 8u) + 128) >> 8u));
+    return u32(clamp(i32(p) + ((d * (t >> 8u) + ((d * (t & 255)) >> 8u) + 128) >> 8u), 0, 65280));
 }
 
 @compute @workgroup_size(256)
@@ -32,7 +33,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
         if op == 0u {
             p = vec4<u32>(min(p.xyz + v.xyz, vec3<u32>(65280u)), p.w);
         } else if op == 1u {
-            p = vec4<u32>(blend16(p.x, v.x, t), blend16(p.y, v.y, t), blend16(p.z, v.z, t), p.w);
+            let ts = i32(wr.y) >> 8u;
+            p = vec4<u32>(blend16(p.x, v.x, ts), blend16(p.y, v.y, ts), blend16(p.z, v.z, ts), p.w);
         } else {
             p = (p * (256u - t) + vec4<u32>(128u)) >> vec4<u32>(8u);
         }

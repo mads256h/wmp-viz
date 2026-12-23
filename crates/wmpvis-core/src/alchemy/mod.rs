@@ -44,6 +44,8 @@ pub struct Alchemy {
     pub schedule: Schedule,
     enhanced: bool,
     window: (usize, usize),
+    /// Enhanced mode records its passes for the GPU (`record`).
+    record: bool,
 }
 
 impl Alchemy {
@@ -60,7 +62,15 @@ impl Alchemy {
         let render_data = RenderData::new(width, height);
         let effects = effects::standard_effects(&mut rng);
         rng.srand(seed);
-        Self { rng, render_data, effects, schedule: Schedule::standard(), enhanced: false, window: (0, 0) }
+        Self {
+            rng,
+            render_data,
+            effects,
+            schedule: Schedule::standard(),
+            enhanced: false,
+            window: (0, 0),
+            record: false,
+        }
     }
 
     /// Enhanced: a native picture for the window, Shift's tables for the logical
@@ -70,12 +80,13 @@ impl Alchemy {
         let (rw, rh) = (rd.width as i32, rd.height as i32);
         let (ww, wh) = self.window;
         let want = (self.enhanced && ww > 0 && wh > 0).then(|| Hi::fit(ww as i32, wh as i32, (rw, rh)));
-        if want.map(|w| w.2) == rd.hi.as_ref().map(|h| h.hi) {
+        let have = rd.hi.as_ref().map(|h| (h.hi, h.rec.is_some()));
+        if want.map(|w| (w.2, self.record)) == have {
             return;
         }
         match want {
             Some((lw, lh, hi)) => {
-                rd.hi = Some(Box::new(AlchemyHi::new(hi, lw, lh)));
+                rd.hi = Some(Box::new(AlchemyHi::new(hi, lw, lh, self.record)));
                 rd.shift_size = (lw as usize, lh as usize);
             }
             None => {
@@ -108,6 +119,15 @@ impl Visualization for Alchemy {
         if let Some(h) = self.render_data.hi.as_deref_mut() {
             h.present();
         }
+    }
+
+    fn set_recording(&mut self, on: bool) -> bool {
+        self.record = on;
+        true
+    }
+
+    fn take_script(&mut self) -> Option<crate::record::Script> {
+        self.render_data.hi.as_mut().and_then(|h| h.rec.as_mut()).map(|r| r.take())
     }
 
     fn frame(&self) -> &Surface {

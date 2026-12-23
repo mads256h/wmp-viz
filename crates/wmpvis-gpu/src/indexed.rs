@@ -121,6 +121,12 @@ impl Indexed {
                         c.run(device, encoder, &self.rgb, pass);
                     }
                 }
+                Pass::CRemap { src, dst, map, top, top_rows } => {
+                    let Some([w, h]) = self.cpics.as_ref().map(|c| [c.w, c.h]) else { continue };
+                    let buf = self.map(device, map, (w * h) as usize);
+                    let c = self.cpics.as_ref().expect("checked");
+                    c.remap(device, encoder, &self.rgb, (*src, *dst), &buf, *top, *top_rows);
+                }
                 Pass::CWrites { pic, writes, runs } => {
                     let Some(c) = &self.cpics else { continue };
                     if writes.is_empty() {
