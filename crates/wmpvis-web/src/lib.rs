@@ -15,13 +15,21 @@
 //!    WebGL2, `wmpvis_shown_rgba` lays the frame out on the CPU (the same pixels; the
 //!    page's test compares the two) and `wmpvis_frame_rgba` gives it as it is.
 //!
+//! With WebGPU (`web/gpu.js`), enhanced passes run on the GPU:
+//! `wmpvis_gpu_start(h, max_binding)` makes the visualization record them; after
+//! each render `wmpvis_gpu_plan(h)` encodes what to run (see [`Gpu::encode`]), the
+//! shaders from `wmpvis_shader`. `wmpvis_render_synth` renders the synthetic
+//! signal's frames, for the page's check of its GPU against the CPU.
+//!
 //! Text (titles, preset names) is returned as a length, the UTF-8 bytes at
 //! `wmpvis_text_ptr(h)`. Any call may grow the memory: views of it must be made
 //! afresh after each.
 
 use wmpvis_core::catalog::Kind;
 use wmpvis_core::live::LiveAnalyzer;
+use wmpvis_core::plan::{Bind, Cmd, Pipe, Plan, Planner, Res, Shown};
 use wmpvis_core::present::{Layout, blit};
+use wmpvis_core::record::Script;
 use wmpvis_core::{PlayState, TimedLevel, Visualization};
 
 pub struct Session {
@@ -37,6 +45,117 @@ pub struct Session {
     rgba: Vec<u8>,
     layout: [u32; 12],
     text: Vec<u8>,
+    /// Enhanced passes on the GPU, once the page has one.
+    gpu: Option<Gpu>,
+}
+
+/// What runs on the page's GPU.
+pub struct Gpu {
+    max_binding: u64,
+    planner: Planner,
+    plan: Plan,
+    /// The last frame's script (its writes are read from here) and what it showed.
+    script: Script,
+    shown: Option<Shown>,
+    /// The words for the page.
+    enc: Vec<u32>,
+    /// Everything the GPU held is to go (a new visualization).
+    fresh: bool,
+    /// The last frame was recorded.
+    scripted: bool,
+}
+
+/// The page's names for buffers.
+fn res_code(r: Res) -> u32 {
+    match r {
+        Res::Pic8(i) => i as u32,
+        Res::Tmp8 => 2,
+        Res::Out8 => 3,
+        Res::S1 => 8,
+        Res::Acc(i) => 10 + i as u32,
+        Res::OutC => 12,
+        Res::CPic(i) => 16 + i as u32,
+        Res::Map(id) => 0x1000_0000 | id,
+    }
+}
+
+impl Gpu {
+    fn new(max_binding: u64) -> Self {
+        Self {
+            max_binding,
+            planner: Planner::new(max_binding),
+            plan: Plan::default(),
+            script: Script::default(),
+            shown: None,
+            enc: Vec::new(),
+            fresh: true,
+            scripted: false,
+        }
+    }
+
+    /// The commands as words (addresses are of this module's memory; all valid
+    /// until the next render):
+    ///
+    /// - 1 `res bytes`: a new zeroed buffer (storage, copy source and destination)
+    /// - 2 `id address bytes`: a map uploaded (buffer `0x1000_0000 | id`)
+    /// - 3 `id`: the map dropped
+    /// - 4 `res bytes`: cleared
+    /// - 5 `pipe gx gy n` then `n` bindings of three words: `0 res 0` a buffer,
+    ///   `1 address bytes` storage made of these bytes, `2 address bytes` a uniform
+    ///   buffer of them
+    /// - 6 `res stride w h`: the frame to show (rows `stride` bytes apart)
+    /// - 7: drop every buffer (before the rest)
+    ///
+    /// Buffers: 0–1 the 8-bit pictures, 2 their blur's sums, 3 their frame; 8 the
+    /// colour blur's rows, 10–11 its sums, 12 the colour frame, 16 on the colour
+    /// pictures.
+    fn encode(&mut self) {
+        let e = &mut self.enc;
+        e.clear();
+        if std::mem::take(&mut self.fresh) {
+            e.push(7);
+        }
+        let addr = |p: *const u32| p as usize as u32;
+        let words = |r: &std::ops::Range<usize>| [addr(self.plan.words[r.start..].as_ptr()), (r.len() * 4) as u32];
+        for c in &self.plan.cmds {
+            match c {
+                Cmd::Alloc { res, bytes } => e.extend([1, res_code(*res), *bytes as u32]),
+                Cmd::Upload { id, map } => {
+                    e.extend([2, *id, addr(map.as_ptr().cast()), (map.len() * 8) as u32]);
+                }
+                Cmd::Forget { id } => e.extend([3, *id]),
+                Cmd::Clear { res, bytes } => e.extend([4, res_code(*res), *bytes as u32]),
+                Cmd::Dispatch { pipe, binds, groups } => {
+                    e.extend([5, pipe.index() as u32, groups[0], groups[1], binds.len() as u32]);
+                    for b in binds {
+                        let w = match b {
+                            Bind::Res(r) => [0, res_code(*r), 0],
+                            Bind::Words(r) => {
+                                let [a, n] = words(r);
+                                [1, a, n]
+                            }
+                            Bind::Uniform(r) => {
+                                let [a, n] = words(r);
+                                [2, a, n]
+                            }
+                            Bind::Writes(r) => {
+                                let w = &self.script.writes[r.clone()];
+                                [1, addr(w.as_ptr().cast()), (w.len() * 8) as u32]
+                            }
+                            Bind::CWrites(r) => {
+                                let w = &self.script.cwrites[r.clone()];
+                                [1, addr(w.as_ptr().cast()), (w.len() * 16) as u32]
+                            }
+                        };
+                        e.extend(w);
+                    }
+                }
+            }
+        }
+        if let Some(sh) = self.shown {
+            e.extend([6, res_code(sh.res), sh.stride, sh.size[0], sh.size[1]]);
+        }
+    }
 }
 
 impl Default for Session {
@@ -57,6 +176,7 @@ impl Session {
             rgba: Vec::new(),
             layout: [0; 12],
             text: Vec::new(),
+            gpu: None,
         }
     }
 
@@ -65,6 +185,10 @@ impl Session {
         self.vis = k.create(seed, preset);
         self.vis.resize(self.size.0, self.size.1);
         self.vis.set_enhanced(self.enhanced);
+        if let Some(g) = &mut self.gpu {
+            *g = Gpu::new(g.max_binding);
+            self.vis.set_recording(true);
+        }
         true
     }
 
@@ -99,8 +223,27 @@ impl Session {
             Some(l) => l.levels(state),
             None => TimedLevel { state, ..TimedLevel::default() },
         };
-        self.vis.render(&levels);
+        self.render_levels(&levels);
+    }
+
+    fn render_levels(&mut self, levels: &TimedLevel) {
+        self.vis.render(levels);
         self.vis.idle();
+        let Some(g) = &mut self.gpu else { return };
+        g.plan.clear();
+        g.scripted = false;
+        if let Some(script) = self.vis.take_script() {
+            g.script = script;
+            if g.planner.plan(&g.script, &mut g.plan).is_err() {
+                // Too large for this GPU: this one draws on the CPU.
+                self.vis.set_recording(false);
+                g.shown = None;
+            } else {
+                g.shown = g.planner.colour(&mut g.plan);
+                g.scripted = true;
+            }
+        }
+        g.encode();
     }
 
     /// Where the frame goes in a `ww`×`wh` window: original frames as the original put
@@ -108,7 +251,10 @@ impl Session {
     /// its size, or made smaller to save time and then scaled up smoothly).
     pub fn layout(&self, ww: usize, wh: usize) -> (Layout, bool) {
         let f = self.vis.frame();
-        let (fw, fh) = (f.width(), f.height());
+        let (fw, fh) = match self.gpu.as_ref().filter(|g| g.scripted).and_then(|g| g.shown) {
+            Some(sh) => (sh.size[0] as usize, sh.size[1] as usize),
+            None => (f.width(), f.height()),
+        };
         let mut l = Layout::new(fw, fh, ww, wh, None);
         let smooth = self.vis.enhanced() && (fw, fh) != (ww, wh);
         if self.vis.enhanced() {
@@ -407,6 +553,78 @@ pub unsafe extern "C" fn wmpvis_frame_rgba(h: *mut Session) -> *const u8 {
     s.rgba.as_ptr()
 }
 
+/// Enhanced passes on the page's GPU from now on (`max_binding`: the largest
+/// storage binding it takes, in bytes).
+/// # Safety
+/// As for [`wmpvis_text_ptr`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wmpvis_gpu_start(h: *mut Session, max_binding: u32) {
+    let s = unsafe { session(h) };
+    s.gpu = Some(Gpu::new(max_binding as u64));
+    s.vis.set_recording(true);
+}
+
+/// The last render's commands for the GPU (see [`Gpu::encode`]): their number of
+/// words, at `wmpvis_gpu_plan_ptr`. Without a frame to show from them (none, the
+/// 6), the page shows the CPU's.
+/// # Safety
+/// As for [`wmpvis_text_ptr`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wmpvis_gpu_plan(h: *mut Session) -> u32 {
+    unsafe { session(h) }.gpu.as_ref().map_or(0, |g| g.enc.len() as u32)
+}
+
+/// # Safety
+/// As for [`wmpvis_text_ptr`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wmpvis_gpu_plan_ptr(h: *mut Session) -> *const u32 {
+    unsafe { session(h) }.gpu.as_ref().map_or(std::ptr::null(), |g| g.enc.as_ptr())
+}
+
+/// The number of compute pipelines (`wmpvis_shader` 0 to this − 1; this one is the
+/// presenting render pipeline's).
+#[unsafe(no_mangle)]
+pub extern "C" fn wmpvis_pipe_count() -> u32 {
+    Pipe::ALL.len() as u32
+}
+
+/// Shader `i`'s WGSL, as text.
+/// # Safety
+/// As for [`wmpvis_text_ptr`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wmpvis_shader(h: *mut Session, i: u32) -> u32 {
+    let s = unsafe { session(h) };
+    let src = match Pipe::ALL.get(i as usize) {
+        Some(p) => p.source(),
+        None => wmpvis_core::plan::PRESENT.to_string(),
+    };
+    s.set_text(&src)
+}
+
+/// Renders frame `i` of the synthetic signal (`synth::levels`), playing.
+/// # Safety
+/// As for [`wmpvis_text_ptr`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wmpvis_render_synth(h: *mut Session, i: u32) {
+    use std::cell::RefCell;
+    thread_local!(static LEVELS: RefCell<Vec<TimedLevel>> = const { RefCell::new(Vec::new()) });
+    let levels = LEVELS.with_borrow_mut(|l| {
+        if l.len() <= i as usize {
+            *l = wmpvis_core::synth::levels((i as usize + 1).max(64));
+        }
+        l[i as usize].clone()
+    });
+    unsafe { session(h) }.render_levels(&levels);
+}
+
+/// Frees a session.
+/// # Safety
+/// As for [`wmpvis_text_ptr`]; `h` is not used again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wmpvis_free(h: *mut Session) {
+    drop(unsafe { Box::from_raw(h) });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,6 +652,48 @@ mod tests {
                 s.shown_rgba(320 + 40 * i, 200);
                 assert_eq!(s.rgba.len(), (320 + 40 * i) * 200 * 4);
             }
+        }
+    }
+
+    /// With the GPU on, enhanced visualizations encode well-formed plans that show
+    /// a frame of the window's size; the others encode nothing to show.
+    #[test]
+    fn gpu_plans_are_well_formed() {
+        for (k, kind) in Kind::ALL.iter().enumerate() {
+            let mut s = Session::new();
+            s.resize(203, 117);
+            s.set_enhanced(true);
+            s.gpu = Some(Gpu::new(1 << 30));
+            assert!(s.set_vis(k, 7, 0));
+            let mut shown = 0;
+            for f in 0..30 {
+                s.render_levels(&wmpvis_core::synth::levels(30)[f]);
+                let e = &s.gpu.as_ref().unwrap().enc;
+                let mut i = 0;
+                while i < e.len() {
+                    i += match e[i] {
+                        1 | 4 => 3,
+                        2 => 4,
+                        3 => 2,
+                        5 => {
+                            assert!((e[i + 1] as usize) < Pipe::ALL.len());
+                            assert!(e[i + 2] > 0 && e[i + 3] > 0);
+                            5 + 3 * e[i + 4] as usize
+                        }
+                        6 => {
+                            assert_eq!(e[i + 3..i + 5], [203, 117]);
+                            shown += 1;
+                            5
+                        }
+                        7 => 1,
+                        c => panic!("command {c} at {i}"),
+                    };
+                }
+                assert_eq!(i, e.len());
+            }
+            let gpu = matches!(kind, Kind::Battery | Kind::Ambience | Kind::Plenoptic | Kind::Alchemy);
+            // (Alchemy makes its enhanced canvas in its first render: that one is the CPU's.)
+            assert!(if gpu { shown >= 29 } else { shown == 0 }, "{kind:?}: {shown}");
         }
     }
 }

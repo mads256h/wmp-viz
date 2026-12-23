@@ -47,5 +47,5 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
     } else {
         v = sample(map[i], w, h);
     }
-    dst[i] = vec2<u32>(v.x | v.y << 16u, v.z | v.w << 16u);
+    dst[i] = vec2<u32>(v.x | (v.y << 16u), v.z | (v.w << 16u));
 }

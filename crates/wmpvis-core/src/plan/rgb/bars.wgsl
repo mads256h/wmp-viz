@@ -36,5 +36,5 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
     let q = pic[i];
     let a = i32(cov * 128u);
     let p = vec3<u32>(blend16(q.x & 0xffffu, col.x, a), blend16(q.x >> 16u, col.y, a), blend16(q.y & 0xffffu, col.z, a));
-    pic[i] = vec2<u32>(p.x | p.y << 16u, p.z | (q.y & 0xffff0000u));
+    pic[i] = vec2<u32>(p.x | (p.y << 16u), p.z | (q.y & 0xffff0000u));
 }

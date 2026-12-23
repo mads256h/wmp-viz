@@ -24,5 +24,5 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
     let b = min(((q.x & 0xffffu) + 128u) >> 8u, 255u);
     let g = min(((q.x >> 16u) + 128u) >> 8u, 255u);
     let r = min(((q.y & 0xffffu) + 128u) >> 8u, 255u);
-    out[o] = r << 16u | g << 8u | b;
+    out[o] = (r << 16u) | (g << 8u) | b;
 }

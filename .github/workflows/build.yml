@@ -143,13 +143,16 @@ jobs:
         with:
           key: wasm
       - run: web/build.sh
-      # The page's WebGL2 presenter against the module's CPU reference, in headless
-      # Chromium (WebGL by SwiftShader).
+      # The page's presenters (WebGPU, then WebGL2) against the module's CPU reference,
+      # and enhanced passes on WebGPU against the CPU's, in headless Chromium (both
+      # by SwiftShader).
       - name: Check the page's pixels
         run: |
           python3 -m pip install --user playwright
           python3 -m playwright install --with-deps chromium
           python3 web/perf.py --check
+          python3 web/perf.py --check --gpu 0
+          python3 web/perf.py --gpu-check --frames 60
       - name: Collect the page
         run: |
           mkdir -p dist

@@ -33,5 +33,5 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<
     let top = a * (256u - fx) + b * fx;
     let bot = c * (256u - fx) + d * fx;
     let v = (top * (256u - fy) + bot * fy + vec4<u32>(32768u)) >> vec4<u32>(16u);
-    dst[i] = vec2<u32>(v.x | v.y << 16u, v.z | v.w << 16u);
+    dst[i] = vec2<u32>(v.x | (v.y << 16u), v.z | (v.w << 16u));
 }

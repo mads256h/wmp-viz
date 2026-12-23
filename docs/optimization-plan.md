@@ -235,8 +235,8 @@ for the division, and an `f64` division was worse still (65 ms). Not done: SSE2,
 packed 32-bit multiply, so the integer bilinear and kernel passes run partly scalar. A `target-cpu` build or
 runtime dispatch would vectorise them, but phase 4 moves them to the GPU anyway.
 
-**4. GPU compute for the full-frame passes.** 🔶 All four done natively (Battery, Ambience, Plenoptic,
-Alchemy); the browser (WebGPU) to come.
+**4. GPU compute for the full-frame passes.** ✅ All four (Battery, Ambience, Plenoptic, Alchemy), natively
+and in the browser (WebGPU).
 - Surfaces live on the GPU between steps. WGSL compute shaders for the phase 3 passes, one dispatch each.
 - CPU geometry is recorded as pixel writes (pixel, coverage, colour, operation), sorted by pixel (stable),
   applied one thread per pixel in recorded order.
@@ -277,12 +277,15 @@ How it is built:
   CPU too, so the GPU repeats it. That changed enhanced Battery and Ambience once more, by rounding only:
   at most 0.07% of a frame's pixels, nearly all by 6 levels or less. The goldens were re-blessed (only those
   two).
-- `wmpvis_gpu::Indexed` runs scripts. Pictures are one `u32` a pixel. The passes are `indexed/*.wgsl`. The
+- `wmpvis_core::plan` turns scripts into what a GPU runs, for any API: buffers to make, maps to upload,
+  compute dispatches (a pipeline, its bindings, its grid). `wmpvis_gpu::Indexed` replays plans with wgpu, the
+  page with WebGPU (below), so what runs is decided, and tested, in one place. Pictures are one `u32` a
+  pixel. The passes are `plan/*.wgsl`. The
   blur works on tiles in workgroup memory, pairs the symmetric kernel's taps, and has no integer remainder:
   on the Ryzen's 2-CU iGPU a 1440p blur went from 60 to 7 ms. Writes are applied one invocation per pixel,
   in order. A fill is the table pass with one value. The palette pass writes the frame's pixels, and a
   buffer-to-texture copy gives them to phase 2's presenter. Colour pictures are two words a pixel
-  (`indexed/rgb/*.wgsl`). Each blur stage is a dispatch (sums between stages: 16 bytes a pixel, so 4K fits
+  (`plan/rgb/*.wgsl`). Each blur stage is a dispatch (sums between stages: 16 bytes a pixel, so 4K fits
   a 128 MiB binding; larger pictures than the device holds make the app draw that one on the CPU).
 - `wmpvis_gpu::check` / `gpudiff`: two copies of a visualization, one on each path, compared frame by
   frame. `tests/passes.rs` covers every preset at an odd size, playing, paused and stopped (the fade and
@@ -297,6 +300,21 @@ How it is built:
   300 frames at 643×361 and 200 at 1921×1081 (Plenoptic also at 4K and 1100×2400); Alchemy 4000
   frames at 1921×1081 (12,790 strokes, 2,832 balls, a shift every frame and 89 new maps in 2000), 1500
   at 4K, 3000 at 700×1500. A one-unit change in any pass is caught, by frames or the raw tests.
+
+- The page (`web/gpu.js`): with WebGPU, the wasm module plans (`wmpvis_gpu_start`, then after each render
+  `wmpvis_gpu_plan`: the commands as words, with addresses into its memory for the data, writes and maps) and
+  the page replays the plan; the shaders come from the module (`wmpvis_shader`), the same text as natively.
+  WebGPU then also presents (`plan/present.wgsl`, the native shader), the GPU's frame copied to a texture
+  without leaving the GPU. The page starts at once, on the CPU, and runs the native self-test's cases on the
+  synthetic signal (`wmpvis_render_synth`), CPU against GPU, beside it (0.85 s on the RTX 4070); only if all
+  are identical do the passes move to the GPU, and an enhanced visualization starts again recording. Without
+  WebGPU (or `?gpu=0`) WebGL2 presents and the passes stay on the CPU. Chrome's WGSL compiler (Tint) wants
+  parentheses that naga does not (`a | b << 16`).
+- `web/perf.py --gpu-check` compares every preset of the four, the page's GPU against its CPU, 300 frames at
+  321×241 and 97×61: identical in Chromium on SwiftShader (its Vulkan on the CPU, also in CI with fewer
+  frames) and on the RTX 4070 (`--vulkan`, inside `nix develop`). `--check` covers the WebGPU presenter as it
+  did WebGL2's (both identical). Headless Chromium needs the full browser in new headless mode with
+  `--enable-gpu` for a WebGPU canvas: in Playwright's headless shell the device is destroyed at once.
 
 Results at 1440p (`gpubench`, `visbench`; ms per frame, mean / p99; the GPU path on the RTX 4070, its
 CPU part and the whole frame waited for):
@@ -327,6 +345,19 @@ to 1.5 million), Plenoptic's anti-aliased waveform lines (up to 1.3 million writ
 strokes and balls (140k a frame on average, up to 1.2 million) and the maps, built when a movement (or
 Alchemy's shift table) changes. Those are the p99s.
 
+The page at 1080p (1920×1048 stage) in headless Chromium on the RTX 4070 with Chrome's CPU throttling
+(`web/perf.py --vulkan`; render ms: the wasm's part, now recording and planning; the GPU's replay is in draw):
+
+| | CPU slow-down | passes on the CPU: fps, render ms | passes on WebGPU: fps, render + draw ms (worst) |
+|---|---|---|---|
+| Battery | 1× / 4× / 6× | 30, 12.3 / 17, 48.1 / 11, 73.5 | 30, 1.0 + 0.2 / 30, 2.7 + 0.9 / 30, 4.9 + 1.1 (22) |
+| Ambience | 1× / 4× / 6× | 30, 14.8 / 15, 56.5 / 10, 88.1 | 30, 1.2 + 0.3 / 30, 3.1 + 0.8 / 30, 4.8 + 1.5 (8) |
+| Plenoptic | 1× / 4× / 6× | 23, 35.2 / 7, 139.5 / 5, 210.7 | 30, 2.9 + 0.5 / 31, 10.4 + 2.0 / 30, 15.1 + 2.8 (27) |
+| Alchemy | 1× / 4× / 6× | 19, 45.9 / 6, 185.2 / 4, 282.0 | 30, 1.0 + 0.2 / 30, 2.7 + 0.6 / 30, 3.7 + 0.8 (25) |
+
+The worst frames are map builds and loud drawing, as natively. The wasm grew from 556 to 613 KB (planner,
+shaders, the synthetic signal for the self-test); wgpu is not in it.
+
 **5. The browser's CPU fallback.**
 - wasm threads need cross-origin isolation: GitHub Pages can't send COOP/COEP headers, but a service worker
   can add them. Then the phase 1 bands run on web workers.
@@ -349,7 +380,7 @@ their CPU part is measured per preset in phase 0, and moves to the GPU too if it
 
 ## Risks
 
-- **wasm size:** wgpu adds to the wasm (WebGPU itself is the browser's).
+- **wasm size:** wgpu would add to the wasm; the page replays plans itself instead (+57 KB in all).
 - **Backend quirks:** exact integer behaviour must hold on every backend. `gpudiff` per backend, and the CPU
   fallback, cover it.
 - **Pixel-write ordering:** the per-pixel ordered apply must match the CPU's sequential drawing exactly.
