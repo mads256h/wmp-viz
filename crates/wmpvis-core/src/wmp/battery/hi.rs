@@ -4,7 +4,7 @@
 use super::engine::Engine;
 use crate::raster::Canvas;
 pub(super) use crate::wmp::hires::Hi;
-use crate::wmp::hires::{Pen, remap};
+use crate::wmp::hires::{Pen, Pos, remap};
 
 impl Engine {
     fn hi(&self) -> Hi {
@@ -140,7 +140,7 @@ impl Engine {
     }
 
     /// The movement at native size (see `hires::remap`).
-    pub fn hi_remap(&mut self, map: &[[f32; 2]], old: Option<(&[[f32; 2]], f32)>) {
+    pub fn hi_remap(&mut self, map: &[Pos], old: Option<(&[Pos], u32)>) {
         core::mem::swap(&mut self.a, &mut self.b);
         remap(self.hi(), &self.b, &mut self.a, map, old);
     }

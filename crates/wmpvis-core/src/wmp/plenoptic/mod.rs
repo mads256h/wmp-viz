@@ -456,7 +456,7 @@ impl Plenoptic {
                 for (r, row) in band.chunks_mut(w).enumerate() {
                     let src = &hc.t[(h - 1 - y0 - r) * w..][..w];
                     for (d, s) in row.iter_mut().zip(src) {
-                        let b = |v: f32| (v + 0.5).min(255.0) as u32;
+                        let b = |v: u16| ((v as u32 + 128) >> 8).min(255);
                         *d = if black { 0 } else { b(s[2]) << 16 | b(s[1]) << 8 | b(s[0]) };
                     }
                 }

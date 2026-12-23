@@ -1,5 +1,6 @@
-//! Alchemy's enhanced mode: the picture at the window's native size, in floating
-//! point (see `wmp::hires` for the logical/native scheme).
+//! Alchemy's enhanced mode: the picture at the window's native size, each channel
+//! in 1/256 of a level (see `wmp::hires` for the logical/native scheme, and
+//! `wmp::fblur`).
 //!
 //! The effects run as in the original, on the 384×288 reference geometry, so they
 //! make the same `rand()` calls and choices; only their drawing comes here, mapped
@@ -10,7 +11,9 @@
 //! - the displacement of the logical pixels round each native pixel, interpolated
 //!   (not across seams), as Ambience does; the MMX path's two-row drift (the shifted
 //!   image lands two rows down) and its top rows, filled from the table's first two
-//!   pixels, are kept: they are what everyone saw;
+//!   pixels, are kept: they are what everyone saw. The resulting native map (in
+//!   1/256 pixel) is made when the table changes; each frame samples through it in
+//!   integer arithmetic (`hires::bilerp`);
 //! - the blur `(3·avg4 + c) / 4` as a Gaussian of its variance, 0.375 per axis,
 //!   wrapping round the edges as the MMX code does, and rounded down to whole levels
 //!   like its integer sums: flat areas keep their colour (the dim backgrounds that
@@ -20,12 +23,21 @@
 //!   at full precision.
 
 use crate::Surface;
-use crate::wmp::fblur::{FBlur, Finish, Px};
-use crate::wmp::hires::{Hi, par_bands, threads};
+use crate::wmp::fblur::{FBlur, Finish, Px, levels, px};
+use crate::wmp::hires::{Hi, Pos, bilerp, cell as fcell, par_bands, threads};
 use crate::x87::fcos;
 
-fn lanes(c: u32) -> Px {
+fn lanes(c: u32) -> [f32; 4] {
     [0, 8, 16, 24].map(|s| ((c >> s) & 0xff) as f32)
+}
+
+/// `src` (`w`×`h`) at a position, between pixels.
+#[inline(always)]
+fn sample(src: &[Px], w: usize, h: usize, [x, y]: Pos) -> Px {
+    let (x0, x1, fx) = fcell(x, w);
+    let (y0, y1, fy) = fcell(y, h);
+    let (a, b, c, d) = (src[y0 * w + x0], src[y0 * w + x1], src[y1 * w + x0], src[y1 * w + x1]);
+    core::array::from_fn(|k| bilerp(a[k] as u32, b[k] as u32, c[k] as u32, d[k] as u32, fx, fy) as u16)
 }
 
 /// How an effect's reference coordinates map onto the logical surface.
@@ -61,6 +73,11 @@ pub struct AlchemyHi {
     disp: Vec<[f32; 2]>,
     seam: Vec<bool>,
     cols: Vec<(f64, usize, usize, f32)>,
+    /// The shift's native map, the table it was made from, and the top rows' two
+    /// source positions and count.
+    map: Vec<Pos>,
+    table: Vec<u32>,
+    top: ([Pos; 2], usize),
     pub out: Surface,
 }
 
@@ -71,9 +88,9 @@ impl AlchemyHi {
             hi,
             lw,
             lh,
-            cur: vec![[0.0; 4]; n],
-            stage: vec![[0.0; 4]; n],
-            s1: vec![[0.0; 4]; n],
+            cur: vec![[0; 4]; n],
+            stage: vec![[0; 4]; n],
+            s1: vec![[0; 4]; n],
             // The MMX blur wraps round: the top row's upper neighbour is the bottom
             // row, the first column's left one the row before's last pixel.
             blur: FBlur::new(0.375 * hi.kx * hi.kx, 0.375 * hi.ky * hi.ky, true),
@@ -81,6 +98,9 @@ impl AlchemyHi {
             disp: Vec::new(),
             seam: Vec::new(),
             cols: Vec::new(),
+            map: Vec::new(),
+            table: Vec::new(),
+            top: ([[0; 2]; 2], 0),
             col: vec![0; n],
             out: Surface::new(hi.nw as usize, hi.nh as usize),
         }
@@ -123,6 +143,39 @@ impl AlchemyHi {
         if table.len() != lw * lh {
             return;
         }
+        if self.table != table {
+            self.build_map(table);
+            self.table.clear();
+            self.table.extend_from_slice(table);
+        }
+        let ([p, q], top_rows) = self.top;
+        let (src, map) = (&self.cur, &self.map);
+        // Staging rows 0–1: the table's first two pixels, alternating (the first
+        // loop's pointer never advances).
+        let (a, b) = (sample(src, w, h, p), sample(src, w, h, q));
+        let top: Px = core::array::from_fn(|k| ((a[k] as u32 + b[k] as u32 + 1) >> 1) as u16);
+        par_bands(&mut self.stage, w, |y0, band| {
+            for (r, row) in band.chunks_mut(w).enumerate() {
+                let y = y0 + r;
+                if y < top_rows {
+                    row.fill(top);
+                    continue;
+                }
+                for (d, &m) in row.iter_mut().zip(&map[y * w..][..w]) {
+                    *d = sample(src, w, h, m);
+                }
+            }
+        });
+        self.blur.across(&self.stage, &mut self.s1, w);
+        self.blur.down(&self.s1, &mut self.cur, w, h, Finish::Floor);
+    }
+
+    /// The shift's native map for `table`: each native pixel's source position.
+    fn build_map(&mut self, table: &[u32]) {
+        let _t = crate::profile::span("shift map");
+        let hi = self.hi;
+        let (lw, lh) = (self.lw as usize, self.lh as usize);
+        let w = hi.nw as usize;
         let cell = |p: f64, n: usize| {
             let p = p.clamp(0.0, (n - 1) as f64);
             let i = (p as usize).min(n - 1);
@@ -155,33 +208,14 @@ impl AlchemyHi {
             (lx, xa, xb, fx)
         }));
         let cols = &self.cols;
-        let src = &self.cur;
-        let sample = |x: f64, y: f64| -> Px {
-            let [nx, ny] = hi.native(x, y);
-            let (x0, x1, fx) = cell(nx as f64, w);
-            let (y0, y1, fy) = cell(ny as f64, h);
-            let (a, b, c, d) = (src[y0 * w + x0], src[y0 * w + x1], src[y1 * w + x0], src[y1 * w + x1]);
-            let mut o = [0.0; 4];
-            for k in 0..4 {
-                let top = a[k] + (b[k] - a[k]) * fx;
-                let bot = c[k] + (d[k] - c[k]) * fx;
-                o[k] = top + (bot - top) * fy;
-            }
-            o
-        };
-        // Staging rows 0–1: the table's first two pixels, alternating (the first
-        // loop's pointer never advances).
-        let point = |t: u32| ((t as usize % lw) as f64, (t as usize / lw) as f64);
-        let top = {
-            let (p, q) = (point(table[0]), point(table[1]));
-            let (a, b) = (sample(p.0, p.1), sample(q.0, q.1));
-            [0, 1, 2, 3].map(|k| (a[k] + b[k]) * 0.5)
-        };
-        par_bands(&mut self.stage, w, |y0, band| {
+        let point = |t: u32| hi.native((t as usize % lw) as f64, (t as usize / lw) as f64);
+        let top_rows = (0..hi.nh).take_while(|&y| hi.ly(y) - 2.0 < -0.5).count();
+        self.top = ([point(table[0]), point(table[1])], top_rows);
+        self.map.resize(w * hi.nh as usize, [0; 2]);
+        par_bands(&mut self.map, w, |y0, band| {
             for (r, row) in band.chunks_mut(w).enumerate() {
                 let ly = hi.ly((y0 + r) as i32) - 2.0;
                 if ly < -0.5 {
-                    row.fill(top);
                     continue;
                 }
                 let (ya, yb, fy) = cell(ly, lh);
@@ -196,12 +230,10 @@ impl AlchemyHi {
                             |a: [f32; 2], b: [f32; 2], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
                         lerp(lerp(q[0], q[1], fx), lerp(q[2], q[3], fx), fy)
                     };
-                    *d = sample(lx + dx as f64, ly + dy as f64);
+                    *d = hi.native(lx + dx as f64, ly + dy as f64);
                 }
             }
         });
-        self.blur.across(&self.stage, &mut self.s1, w);
-        self.blur.down(&self.s1, &mut self.cur, w, h, Finish::Floor);
     }
 
     /// Adds a segment (logical points) to the stroke being gathered.
@@ -260,10 +292,11 @@ impl AlchemyHi {
                     // Coverage of the core (a logical pixel wide) and of the whole (3).
                     let c1 = (0.5 * k + 0.5 - d).clamp(0.0, 1.0);
                     let c3 = (1.5 * k + 0.5 - d).clamp(0.0, 1.0);
-                    let a = (core as f64 * c1 + side as f64 * (c3 - c1)) as f32;
+                    // Coverage in 1/65535, gathered in the unused alpha lane.
+                    let a = ((core as f64 * c1 + side as f64 * (c3 - c1)) * 65535.0 + 0.5) as u16;
                     let i = y as usize * w + x as usize;
                     let p = &mut band[i][3];
-                    if *p == 0.0 && a > 0.0 {
+                    if *p == 0 && a > 0 {
                         touched.push(i);
                     }
                     if a > *p {
@@ -273,12 +306,13 @@ impl AlchemyHi {
                 });
             }
             for i in touched {
-                let p = &mut band[i];
-                let a = std::mem::take(&mut p[3]);
+                let a = std::mem::take(&mut band[i][3]) as f32 / 65535.0;
+                let mut v = levels(band[i]);
                 let c = lanes(cb[i]);
                 for k in 0..3 {
-                    p[k] += a * (c[k] - p[k]);
+                    v[k] += a * (c[k] - v[k]);
                 }
+                band[i] = px(v);
             }
         };
         #[cfg(not(target_arch = "wasm32"))]
@@ -322,7 +356,12 @@ impl AlchemyHi {
                     }
                     let (dx, dy) = (x - cx, y - cy);
                     let mut t = (r * r - (dx * dx + dy * dy)) / r;
-                    let p = &mut band[(ny as usize - y0) * w + nx as usize];
+                    let touched = t >= 1.0 || (t > -3.140000104904175 && t < 3.140000104904175);
+                    if !touched {
+                        continue;
+                    }
+                    let q = &mut band[(ny as usize - y0) * w + nx as usize];
+                    let mut p = levels(*q);
                     if t >= 1.0 {
                         let a = t / r;
                         let k = fcos(a * a * 1.5707963705062866).fmul(strength as f64) as f32;
@@ -338,6 +377,7 @@ impl AlchemyHi {
                             p[c] += (rim[c] - p[c]) * k;
                         }
                     }
+                    *q = px(p);
                 }
             }
         });
@@ -350,7 +390,7 @@ impl AlchemyHi {
         let cur = &self.cur;
         par_bands(self.out.pixels_mut(), w, |y0, band| {
             for (d, s) in band.iter_mut().zip(&cur[y0 * w..]) {
-                let b = |v: f32| (v + 0.5).clamp(0.0, 255.0) as u32;
+                let b = |v: u16| ((v as u32 + 128) >> 8).min(255);
                 *d = b(s[2]) << 16 | b(s[1]) << 8 | b(s[0]);
             }
         });

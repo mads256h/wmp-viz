@@ -1,5 +1,6 @@
 //! Plenoptic's enhanced mode: the canvas at the window's native size (see
-//! `wmp::hires` for the logical/native scheme), in floating point.
+//! `wmp::hires` for the logical/native scheme), each channel in 1/256 of a level
+//! (`wmp::fblur`); the full-frame passes (blur, zoom, frame) in integer arithmetic.
 //!
 //! - The blur is the original's 4-neighbour average scaled by `k`: a Gaussian with
 //!   its variance per axis (0.5 per pass copying into a layer's canvas, 1.0 in place,
@@ -19,11 +20,11 @@
 use super::Audio;
 use super::particles::Particles;
 use crate::raster;
-use crate::wmp::fblur::{FBlur, Finish, Px};
-use crate::wmp::hires::{Hi, par_bands};
+use crate::wmp::fblur::{FBlur, Finish, Px, levels, px};
+use crate::wmp::hires::{Hi, bilerp, cell, fix, par_bands};
 use crate::x87::{fcos, fsin, ftol};
 
-fn lanes(c: u32) -> Px {
+fn lanes(c: u32) -> [f32; 4] {
     [0, 8, 16, 24].map(|s| ((c >> s) & 0xff) as f32)
 }
 
@@ -57,7 +58,7 @@ impl HiCanvas {
     pub fn new(hi: Hi, lw: i32, lh: i32) -> Self {
         let n = (hi.nw * hi.nh) as usize;
         let k2 = |v: f64| FBlur::new(v * hi.kx * hi.kx, v * hi.ky * hi.ky, false);
-        Self { hi, lw, lh, t: vec![[0.0; 4]; n], c: Vec::new(), s1: vec![[0.0; 4]; n], passes: [k2(0.5), k2(1.0)] }
+        Self { hi, lw, lh, t: vec![[0; 4]; n], c: Vec::new(), s1: vec![[0; 4]; n], passes: [k2(0.5), k2(1.0)] }
     }
 
     /// The reference box's corner on the logical surface (it is centred).
@@ -71,8 +72,9 @@ impl HiCanvas {
         let _t = crate::profile::span("blur (plenoptic)");
         let (w, h) = (self.hi.nw as usize, self.hi.nh as usize);
         let loss = if in_place { 2.0 * fade as f32 + 0.75 } else { fade as f32 + 0.375 };
+        let loss = (loss * 256.0).round().min(65280.0) as u16;
         if !in_place && self.c.len() != w * h {
-            self.c = vec![[0.0; 4]; w * h];
+            self.c = vec![[0; 4]; w * h];
         }
         let blur = &self.passes[in_place as usize];
         blur.across(&self.t, &mut self.s1, w);
@@ -85,27 +87,23 @@ impl HiCanvas {
     pub fn zoom(&mut self, zoom: f64) {
         let _t = crate::profile::span("zoom");
         let (w, h) = (self.hi.nw as usize, self.hi.nh as usize);
-        let [cx, cy] = self.hi.native((self.lw / 2) as f64, (self.lh / 2) as f64);
-        let (cx, cy, inv) = (cx as f64, cy as f64, 1.0 / zoom);
+        let hi = self.hi;
+        let cx = ((self.lw / 2) as f64 + 0.5) * hi.kx - 0.5;
+        let cy = ((self.lh / 2) as f64 + 0.5) * hi.ky - 0.5;
+        let inv = 1.0 / zoom;
         let src = &self.c;
-        let xs: Vec<(usize, usize, f32)> = (0..w)
-            .map(|x| {
-                let s = (cx + (x as f64 - cx) * inv).clamp(0.0, (w - 1) as f64);
-                let i = (s as usize).min(w - 1);
-                (i, (i + 1).min(w - 1), (s - i as f64) as f32)
-            })
-            .collect();
+        // Each column's and row's source (1/256), made here; the pass is integer.
+        let xs: Vec<(usize, usize, u32)> = (0..w).map(|x| cell(fix(cx + (x as f64 - cx) * inv), w)).collect();
+        let ys: Vec<(usize, usize, u32)> = (0..h).map(|y| cell(fix(cy + (y as f64 - cy) * inv), h)).collect();
         par_bands(&mut self.t, w, |y0, band| {
             for (r, row) in band.chunks_mut(w).enumerate() {
-                let s = (cy + ((y0 + r) as f64 - cy) * inv).clamp(0.0, (h - 1) as f64);
-                let i = (s as usize).min(h - 1);
-                let (r0, r1, fy) = (&src[i * w..][..w], &src[(i + 1).min(h - 1) * w..][..w], (s - i as f64) as f32);
+                let (i0, i1, fy) = ys[y0 + r];
+                let (r0, r1) = (&src[i0 * w..][..w], &src[i1 * w..][..w]);
                 for (d, &(x0, x1, fx)) in row.iter_mut().zip(&xs) {
-                    for c in 0..4 {
-                        let top = r0[x0][c] + (r0[x1][c] - r0[x0][c]) * fx;
-                        let bot = r1[x0][c] + (r1[x1][c] - r1[x0][c]) * fx;
-                        d[c] = top + (bot - top) * fy;
-                    }
+                    let (a, b, c, e) = (r0[x0], r0[x1], r1[x0], r1[x1]);
+                    *d = core::array::from_fn(|k| {
+                        bilerp(a[k] as u32, b[k] as u32, c[k] as u32, e[k] as u32, fx, fy) as u16
+                    });
                 }
             }
         });
@@ -132,23 +130,38 @@ impl HiCanvas {
                 }
                 let rows = (y0 as i32, (y0 + bh) as i32);
                 raster::segment_pixels((w as i32, self.hi.nh), rows, (x0, sy0, x1, sy1), k, |x, y, a| {
+                    // Coverage in 1/65535, gathered in the unused alpha lane.
+                    let a = (a * 65535.0 + 0.5) as u16;
+                    if a == 0 {
+                        return;
+                    }
                     let i = (y as usize - y0) * w + x as usize;
                     let p = &mut band[i][3];
-                    if *p == 0.0 {
+                    if *p == 0 {
                         touched.push(i);
                     }
-                    *p = p.max(a);
+                    *p = (*p).max(a);
                 });
             }
             for i in touched {
-                let p = &mut band[i];
-                let a = std::mem::take(&mut p[3]);
-                for k in 0..3 {
-                    p[k] = match op {
-                        Op::Add(n) => (p[k] + a * n * c[k]).min(255.0),
-                        Op::Average(s) => p[k] + a * s * (c[k] - p[k]),
-                    };
-                }
+                let a = std::mem::take(&mut band[i][3]) as f32 / 65535.0;
+                band[i] = match op {
+                    // In 1/256, saturating at 255.
+                    Op::Add(n) => {
+                        let p = band[i];
+                        core::array::from_fn(|k| {
+                            let add = (a * n * c[k] * 256.0 + 0.5) as u32;
+                            if k == 3 { 0 } else { (p[k] as u32 + add).min(65280) as u16 }
+                        })
+                    }
+                    Op::Average(s) => {
+                        let mut p = levels(band[i]);
+                        for k in 0..3 {
+                            p[k] += a * s * (c[k] - p[k]);
+                        }
+                        px(p)
+                    }
+                };
             }
         });
     }
@@ -224,11 +237,13 @@ impl HiCanvas {
                 for ny in na..nb {
                     let cov = ((y1.min(ny as f64 + 1.0) - y0.max(ny as f64)).clamp(0.0, 1.0) * 0.5) as f32;
                     let t = (((ny as f64 + 0.5) / hi.ky - ym).abs() / v).min(1.0) as f32;
-                    let p = &mut band[(ny as usize - b0) * w + nx as usize];
+                    let q = &mut band[(ny as usize - b0) * w + nx as usize];
+                    let mut p = levels(*q);
                     for c in 0..3 {
                         let col = c0[c] + (c1[c] - c0[c]) * t;
                         p[c] += cov * (col - p[c]);
                     }
+                    *q = px(p);
                 }
             }
         });
@@ -246,7 +261,7 @@ impl HiCanvas {
         let w = hi.nw as usize;
         // The corner is truncated; the cone's centre is the pixel half the size in,
         // at `corner + size/2` on average.
-        let sprites: Vec<(f64, f64, Px, bool)> = (0..p.len())
+        let sprites: Vec<(f64, f64, [f32; 4], bool)> = (0..p.len())
             .rev()
             .flat_map(|i| p.sprites(i))
             .map(|(x, y, tint, mirror)| (ox + rw * x + size * 0.5, oy + rh * y + size * 0.5, lanes(tint), mirror))
@@ -275,9 +290,10 @@ impl HiCanvas {
                             let o = g * (255.0 / 256.0);
                             [0.0, o * 0.5, o, 0.0]
                         };
-                        let d = &mut band[(ny as usize - b0) * w + nx as usize];
+                        // Added in 1/256 (`tint·s/256` levels), saturating at 255.
+                        let q = &mut band[(ny as usize - b0) * w + nx as usize];
                         for c in 0..3 {
-                            d[c] = (d[c] + tint[c] * s[c] * (1.0 / 256.0)).min(255.0);
+                            q[c] = (q[c] as u32 + (tint[c] * s[c] + 0.5) as u32).min(65280) as u16;
                         }
                     }
                 }
@@ -290,12 +306,13 @@ impl HiCanvas {
         let _t = crate::profile::span("present");
         let hi = self.hi;
         let w = hi.nw as usize;
-        // How much of native pixel n lies in the first or last logical pixel.
+        // How much of native pixel n lies in the first or last logical pixel, in
+        // 1/256.
         let edge = |n: i32, size: i32, k: f64| {
             let (a, b) = (n as f64, n as f64 + 1.0);
             let near = (k.min(b) - a).clamp(0.0, 1.0);
             let far = (b - (size as f64 - k).max(a)).clamp(0.0, 1.0);
-            near.max(far) as f32
+            (near.max(far) * 256.0 + 0.5) as u32
         };
         let bx = hi.kx.ceil() as i32;
         for ny in 0..hi.nh {
@@ -303,9 +320,9 @@ impl HiCanvas {
             let mut dim = |nx: i32| {
                 let e = ey.max(edge(nx, hi.nw, hi.kx));
                 let p = &mut self.t[ny as usize * w + nx as usize];
-                *p = p.map(|v| v * (1.0 - e));
+                *p = p.map(|v| ((v as u32 * (256 - e) + 128) >> 8) as u16);
             };
-            if ey > 0.0 {
+            if ey > 0 {
                 (0..hi.nw).for_each(&mut dim);
             } else {
                 (0..bx.min(hi.nw)).chain((hi.nw - bx).max(0)..hi.nw).for_each(&mut dim);
@@ -319,20 +336,28 @@ mod tests {
     use super::*;
 
     /// The blur spreads a point as far as the variance says and keeps its mass (away
-    /// from the edges).
+    /// from the edges): once copying, twice in place.
     #[test]
     fn blur_spreads_by_the_variance() {
         for (nw, nh) in [(300, 220), (1920, 1080)] {
             let (lw, lh, hi) = Hi::fit(nw, nh, (256, 192));
             for in_place in [false, true] {
                 let mut h = HiCanvas::new(hi, lw, lh);
-                let (cx, cy) = (nw as usize / 2, nh as usize / 2);
-                h.t[cy * nw as usize + cx] = [1e6; 4];
-                h.blur(0, in_place);
-                h.blur(0, in_place);
-                let out = if in_place { &h.t } else { &h.c };
+                let (w, hh) = (nw as usize, nh as usize);
+                let (cx, cy) = (w / 2, hh / 2);
+                h.t[cy * w + cx] = [65280; 4];
+                // The pass without its loss (which would eat a point's spread-out mass).
+                let mut out = vec![[0u16; 4]; w * hh];
+                let b = &h.passes[in_place as usize];
+                b.across(&h.t, &mut h.s1, w);
+                b.down(&h.s1, &mut out, w, hh, Finish::Loss(0));
+                if in_place {
+                    b.across(&out, &mut h.s1, w);
+                    b.down(&h.s1, &mut out, w, hh, Finish::Loss(0));
+                }
                 let (mut m, mut vx, mut vy) = (0.0, 0.0, 0.0);
                 for (i, p) in out.iter().enumerate() {
+                    let p = levels(*p);
                     let v = p[0] as f64;
                     let (x, y) = ((i % nw as usize) as f64 - cx as f64, (i / nw as usize) as f64 - cy as f64);
                     m += v;
@@ -340,10 +365,8 @@ mod tests {
                     vy += v * y * y;
                 }
                 let want = if in_place { 1.0 } else { 0.5 };
-                // One pass of `h.blur` only (the second ran on the copy's source).
                 let passes = if in_place { 2.0 } else { 1.0 };
-                // Less the loss per pixel the point has reached.
-                assert!((m / 1e6 - 1.0).abs() < 0.005, "{nw} in place {in_place}: mass {m}");
+                assert!((m / 255.0 - 1.0).abs() < 0.01, "{nw} in place {in_place}: mass {m}");
                 assert!((vx / m / (want * passes * hi.kx * hi.kx) - 1.0).abs() < 0.05, "{nw}: x {}", vx / m);
                 assert!((vy / m / (want * passes * hi.ky * hi.ky) - 1.0).abs() < 0.05, "{nw}: y {}", vy / m);
             }

@@ -194,12 +194,46 @@ Results:
   0.15 ms to the integrated GPU: the mapped memory sits behind a PCIe link that the driver slows down while the
   GPU is nearly idle. Phase 4 removes this upload (surfaces stay on the GPU).
 
-**3. Fixed-point full-frame passes (CPU).** Prerequisite for exact GPU passes; also faster with SIMD on the
-CPU (16-bit lanes).
-- Blur (separable, integer kernel weights, one rounding at the end), bilinear remap (8-bit fractions), the
-  transition blend, the fades, Alchemy's warp and blur (`fblur`), Plenoptic's full-frame passes.
-- This changes enhanced output slightly, once. Side-by-side review that visual weight is unchanged, then new
-  goldens.
+**3. Fixed-point full-frame passes (CPU). ✅ Done.** Every full-frame pass of enhanced mode is integer
+arithmetic on integer tables, so a GPU can repeat it exactly; the tables (maps, kernels, zoom rows and
+columns) are made on the CPU, in floating point, as before. Shapes are still drawn in floating point onto the
+fixed-point pictures (phase 4 records them as pixel writes).
+- Positions are in 1/256 pixel (`hires::Pos`, `fix`). Bilinear sampling uses 8-bit weights and one rounding,
+  and every product fits 32 bits (`hires::bilerp`). Battery's transition mixes the old and new maps with `t` in
+  1/65536, in two halves so 32 bits suffice (`hires::mix`).
+- Battery and Ambience (8-bit indexed): the blur's kernel is quantised to 1/4096 per axis, symmetric and summing
+  to exactly 4096 (`kernel_fixed`). The across sums stay unrounded (1/4096), the down sums are in 1/2²⁴ plus
+  the original's 0.1 bias, and the index is taken by a shift.
+- Alchemy and Plenoptic (colour): each channel is a `u16` in 1/256 of a level (`fblur::Px`), half the memory of
+  four `f32`. In the blur (`fblur`), each axis keeps unnormalised sums through its stages (box sums, kernel sums)
+  and divides once at the end, rounding to the nearest, by exact division (a multiply by a 32-bit reciprocal
+  with a proven bound; a GPU's `/` gives the same result). A flat field stays exactly flat, which Alchemy's
+  rounding down to whole levels relies on. A stage divides early only if the sums could reach 2³¹ (past about
+  4K). The box's running sum is two passes, the per-pixel change and then the sum, because in one pass LLVM
+  reassociates the integer sum into a two-operation dependency chain. Alchemy's shift builds its native map
+  when the table changes (38 times in 600 frames) instead of every frame. Plenoptic's zoom samples through
+  per-row and per-column tables, and its frame darkens by 8-bit weights.
+- `snaps` (refdiff) saves enhanced frames of every visualization and preset for comparison by eye.
+
+The output changed once, by rounding only. Over 112 frames of every preset at 960×540, the largest mean
+difference is 0.31 of a level (Battery preset 14), no pixel moves by more than 24, and mean brightness is the
+same to 0.1. Side by side the frames look identical. Bars, Spikes and Particle are untouched. The new goldens
+(180 of 270 lines changed) are the same with 1, 3, 7 and 12 threads, and all 182 captures still match the DLLs.
+
+Results, enhanced at 1440p (mean ms), natively:
+
+| | before | after, all threads | before, 4 threads | after, 4 threads |
+|---|---|---|---|---|
+| Alchemy | 14.5 | 10.3 | 27.3 | 20.1 |
+| Plenoptic | 11.3 | 8.5 | 17.0 | 16.7 |
+| Ambience | 6.2 | 6.0 | 12.2 | 11.9 |
+| Battery | 4.9 | 4.6 | 10.1 | 9.2 |
+
+In the browser (1080p, wasm with SIMD, one thread): Battery 27 → 13 ms and Ambience 30 → 15 ms (both now 30 fps
+at 1×). Alchemy 41 → 45 ms and Plenoptic 30 → 35 ms are slower: wasm has no packed 32 × 32 → 64-bit multiply
+for the division, and an `f64` division was worse still (65 ms). Not done: SSE2, the native baseline, has no
+packed 32-bit multiply, so the integer bilinear and kernel passes run partly scalar. A `target-cpu` build or
+runtime dispatch would vectorise them, but phase 4 moves them to the GPU anyway.
 
 **4. GPU compute for the full-frame passes.**
 - Surfaces live on the GPU between steps. WGSL compute shaders for the phase 3 passes, one dispatch each.

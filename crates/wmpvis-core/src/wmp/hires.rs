@@ -17,6 +17,11 @@
 //! Logical coordinates come in two kinds. Pixel indices (integers, as the map
 //! formulas and edge lines use them) name a pixel whose centre is at `(x + 0.5)·k`.
 //! Positions the original truncates to a pixel (`ftol`) are points, at `x·k`.
+//!
+//! The full-frame passes are integer arithmetic on integer tables (so a GPU can
+//! repeat them exactly): positions in 1/256 pixel ([`Pos`]), the blur's weights in
+//! 1/4096 ([`kernel_fixed`]), bilinear weights in 1/256 ([`bilerp`]). The tables
+//! (maps, kernels) are made on the CPU, in floating point.
 
 use crate::raster::{self, Bytes};
 
@@ -63,9 +68,47 @@ impl Hi {
     }
 
     /// A native source position for a logical one (both pixel indices).
-    pub fn native(&self, x: f64, y: f64) -> [f32; 2] {
-        [((x + 0.5) * self.kx - 0.5) as f32, ((y + 0.5) * self.ky - 0.5) as f32]
+    pub fn native(&self, x: f64, y: f64) -> Pos {
+        [fix((x + 0.5) * self.kx - 0.5), fix((y + 0.5) * self.ky - 0.5)]
     }
+}
+
+/// A position in 1/256 pixel.
+pub(crate) type Pos = [i32; 2];
+
+/// `v` in 1/256, rounded (halves up). Without `round`/`floor`, which are library
+/// calls on baseline x86-64: offset to positive, then truncated.
+#[inline(always)]
+pub(crate) fn fix(v: f64) -> i32 {
+    const OFF: f64 = (1u64 << 31) as f64;
+    ((v * 256.0 + 0.5 + OFF) as i64 - (1i64 << 31)) as i32
+}
+
+/// `t` (0 to 1) of the way from `a` to `b`, `t` in 1/65536 (0 to 65536), in two
+/// halves so 32 bits hold every product: `a + (d·t_hi + (d·t_lo >> 8)) >> 8`.
+#[inline(always)]
+pub(crate) fn mix(a: i32, b: i32, t: u32) -> i32 {
+    let d = b - a;
+    a + ((d * (t >> 8) as i32 + ((d * (t & 255) as i32) >> 8)) >> 8)
+}
+
+/// The pixels round a position `p` (1/256) in a picture `n` wide (or high): the
+/// first, the second (the edge repeats) and the weight of the second (0–255),
+/// `p` kept on the picture.
+#[inline(always)]
+pub(crate) fn cell(p: i32, n: usize) -> (usize, usize, u32) {
+    let p = p.clamp(0, (n as i32 - 1) * 256);
+    let i = (p >> 8) as usize;
+    (i, (i + 1).min(n - 1), (p & 255) as u32)
+}
+
+/// Bilinear between `a b` (top) and `c d` (bottom), values up to 65280, weights in
+/// 1/256; rounded. Every product fits 32 bits.
+#[inline(always)]
+pub(crate) fn bilerp(a: u32, b: u32, c: u32, d: u32, fx: u32, fy: u32) -> u32 {
+    let top = a * (256 - fx) + b * fx;
+    let bot = c * (256 - fx) + d * fx;
+    (top * (256 - fy) + bot * fy + 32768) >> 16
 }
 
 /// How many threads to split `h` rows over: up to 12, at least 32 rows each; one
@@ -164,13 +207,27 @@ pub(crate) fn kernel(var: f64) -> Vec<f32> {
     make(0.5 * (lo + hi)).into_iter().map(|v| v as f32).collect()
 }
 
+/// [`kernel`] in whole 1/4096ths: each weight rounded, the centre taking what makes
+/// the sum exactly 4096 (so a flat field stays flat), symmetric.
+pub(crate) fn kernel_fixed(var: f64) -> Vec<u32> {
+    let k = kernel(var);
+    let r = k.len() / 2;
+    let mut q: Vec<u32> = k.iter().map(|&v| (v as f64 * 4096.0).round() as u32).collect();
+    for i in 0..r {
+        q[k.len() - 1 - i] = q[i];
+    }
+    let rest: u32 = q.iter().enumerate().filter(|&(i, _)| i != r).map(|(_, &v)| v).sum();
+    q[r] = 4096 - rest;
+    q
+}
+
 /// The blur at native size, and what it keeps between frames.
 #[derive(Default)]
 pub(crate) struct Blur {
-    /// Horizontal and vertical kernels, and the size they were made for.
-    kernels: Option<(Hi, Vec<f32>, Vec<f32>)>,
-    /// The intermediate rows.
-    tmp: Vec<f32>,
+    /// Horizontal and vertical kernels (1/4096), and the size they were made for.
+    kernels: Option<(Hi, Vec<u32>, Vec<u32>)>,
+    /// The intermediate rows, in 1/4096.
+    tmp: Vec<u32>,
 }
 
 impl Blur {
@@ -181,11 +238,11 @@ impl Blur {
     pub fn run(&mut self, hi: Hi, src: &[u8], dst: &mut [u8], ring: &[u8; 0x500], wrap: bool) {
         let _t = crate::profile::span("blur (hires)");
         if self.kernels.as_ref().is_none_or(|(k, _, _)| *k != hi) {
-            self.kernels = Some((hi, kernel(0.4 * hi.kx * hi.kx), kernel(0.4 * hi.ky * hi.ky)));
+            self.kernels = Some((hi, kernel_fixed(0.4 * hi.kx * hi.kx), kernel_fixed(0.4 * hi.ky * hi.ky)));
         }
         let (_, kh, kv) = self.kernels.as_ref().expect("made");
         let (w, h) = (hi.nw as usize, hi.nh as usize);
-        self.tmp.resize(w * h, 0.0);
+        self.tmp.resize(w * h, 0);
         let edge = move |i: isize, n: usize| {
             if wrap { i.rem_euclid(n as isize) as usize } else { i.clamp(0, n as isize - 1) as usize }
         };
@@ -193,17 +250,17 @@ impl Blur {
         // is its own, so the result does not depend on the split).
         let rh = kh.len() / 2;
         par_bands(&mut self.tmp, w, |y0, band| {
-            let mut row = vec![0f32; w + 2 * rh];
+            let mut row = vec![0u32; w + 2 * rh];
             for (k, t) in band.chunks_mut(w).enumerate() {
                 let s = &src[(y0 + k) * w..][..w];
                 for (r, &v) in row[rh..rh + w].iter_mut().zip(s) {
-                    *r = v as f32;
+                    *r = v as u32;
                 }
                 for i in 0..rh {
-                    row[i] = s[edge(i as isize - rh as isize, w)] as f32;
-                    row[rh + w + i] = s[edge((w + i) as isize, w)] as f32;
+                    row[i] = s[edge(i as isize - rh as isize, w)] as u32;
+                    row[rh + w + i] = s[edge((w + i) as isize, w)] as u32;
                 }
-                t.fill(0.0);
+                t.fill(0);
                 for (j, &k) in kh.iter().enumerate() {
                     for (a, &v) in t.iter_mut().zip(&row[j..][..w]) {
                         *a += k * v;
@@ -211,14 +268,15 @@ impl Blur {
                 }
             }
         });
-        // Down.
+        // Down, in 1/4096² (at most 255·2²⁴ plus the bias: 32 bits hold it); the
+        // index is the sum plus 0.1, rounded down.
         let rv = kv.len() / 2;
         let tmp = &self.tmp;
         par_bands(dst, w, |y0, band| {
-            let mut acc = vec![0f32; w];
+            let mut acc = vec![0u32; w];
             for (k, d) in band.chunks_mut(w).enumerate() {
                 let y = y0 + k;
-                acc.fill(0.1);
+                acc.fill(1_677_722); // 0.1 · 2²⁴
                 for (j, &k) in kv.iter().enumerate() {
                     let yy = edge(y as isize + j as isize - rv as isize, h);
                     for (a, &t) in acc.iter_mut().zip(&tmp[yy * w..][..w]) {
@@ -226,7 +284,7 @@ impl Blur {
                     }
                 }
                 for (d, &a) in d.iter_mut().zip(&acc) {
-                    *d = ring[(a as usize).min(255) * 5];
+                    *d = ring[((a >> 24) as usize).min(255) * 5];
                 }
             }
         });
@@ -234,47 +292,26 @@ impl Blur {
 }
 
 /// A movement at native size: every pixel of `dst` from its source position in
-/// `src`, between pixels; during a transition, `t` of the way from the old map's
-/// position to the new one's.
-pub(crate) fn remap(hi: Hi, src: &[u8], dst: &mut [u8], map: &[[f32; 2]], old: Option<(&[[f32; 2]], f32)>) {
+/// `src`, between pixels; during a transition, `t` (1/65536) of the way from the old
+/// map's position to the new one's.
+pub(crate) fn remap(hi: Hi, src: &[u8], dst: &mut [u8], map: &[Pos], old: Option<(&[Pos], u32)>) {
     let _t = crate::profile::span("remap");
     let (w, h) = (hi.nw as usize, hi.nh as usize);
-    let (mx, my) = ((w - 1) as f32, (h - 1) as f32);
     par_bands(dst, w, |y0, band| {
         for (k, d) in band.iter_mut().enumerate() {
-            remap_px(src, w, h, (mx, my), y0 * w + k, d, map, old);
+            let i = y0 * w + k;
+            let [mut x, mut y] = map[i];
+            if let Some((o, t)) = old {
+                let [ox, oy] = o[i];
+                x = mix(ox, x, t);
+                y = mix(oy, y, t);
+            }
+            let (x0, x1, fx) = cell(x, w);
+            let (y0, y1, fy) = cell(y, h);
+            let p = |x: usize, y: usize| src[y * w + x] as u32;
+            *d = bilerp(p(x0, y0), p(x1, y0), p(x0, y1), p(x1, y1), fx, fy) as u8;
         }
     });
-}
-
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn remap_px(
-    src: &[u8],
-    w: usize,
-    h: usize,
-    (mx, my): (f32, f32),
-    i: usize,
-    d: &mut u8,
-    map: &[[f32; 2]],
-    old: Option<(&[[f32; 2]], f32)>,
-) {
-    {
-        let [mut x, mut y] = map[i];
-        if let Some((o, t)) = old {
-            let [ox, oy] = o[i];
-            x = ox + (x - ox) * t;
-            y = oy + (y - oy) * t;
-        }
-        let (x, y) = (x.clamp(0.0, mx), y.clamp(0.0, my));
-        let (x0, y0) = (x as usize, y as usize);
-        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
-        let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
-        let p = |x: usize, y: usize| src[y * w + x] as f32;
-        let top = p(x0, y0) + (p(x1, y0) - p(x0, y0)) * fx;
-        let bot = p(x0, y1) + (p(x1, y1) - p(x0, y1)) * fx;
-        *d = (top + (bot - top) * fy + 0.5) as u8;
-    }
 }
 
 /// A native map from the original's integer map on the `w`×`h` logical surface
@@ -282,7 +319,7 @@ fn remap_px(
 /// of the logical pixels round it, interpolated between their centres (not across
 /// seams). The truncations' coherent part (whole regions moving a pixel more, which
 /// shapes some movements) stays; their pixel-to-pixel noise averages out.
-pub(crate) fn upsample(hi: Hi, w: i32, h: i32, map: &[i32]) -> Vec<[f32; 2]> {
+pub(crate) fn upsample(hi: Hi, w: i32, h: i32, map: &[i32]) -> Vec<Pos> {
     let _t = crate::profile::span("map upsample");
     let d: Vec<[f32; 2]> = map
         .iter()
@@ -298,7 +335,7 @@ pub(crate) fn upsample(hi: Hi, w: i32, h: i32, map: &[i32]) -> Vec<[f32; 2]> {
         let i = (p as usize).min(n as usize - 1);
         (i, (i + 1).min(n as usize - 1), (p - i as f64) as f32)
     };
-    let mut out = vec![[0.0f32; 2]; (hi.nw * hi.nh) as usize];
+    let mut out = vec![[0; 2]; (hi.nw * hi.nh) as usize];
     par_bands(&mut out, hi.nw as usize, |r0, band| {
         for (k, row) in band.chunks_mut(hi.nw as usize).enumerate() {
             let ny = (r0 + k) as i32;
@@ -435,6 +472,26 @@ mod tests {
         assert_eq!((w, h), (384, 424));
         let (w, h, _) = Hi::fit(1920, 1080, (256, 192));
         assert_eq!((w, h), (342, 192));
+    }
+
+    #[test]
+    fn fixed_kernel_sums_to_one() {
+        for var in [0.4, 1.6, 6.4, 14.4, 40.0] {
+            let k = kernel_fixed(var);
+            assert_eq!(k.iter().sum::<u32>(), 4096);
+            assert!(k.iter().zip(k.iter().rev()).all(|(a, b)| a == b));
+        }
+    }
+
+    #[test]
+    fn mix_and_bilerp_stay_in_range() {
+        assert_eq!(mix(-1000, 3000, 0), -1000);
+        assert_eq!(mix(-1000, 3000, 65536), 3000);
+        assert_eq!(mix(0, 4096, 32768), 2048);
+        let big = 3840 * 256;
+        assert_eq!(mix(-big, big, 65536), big);
+        assert_eq!(bilerp(65280, 65280, 65280, 65280, 255, 255), 65280);
+        assert_eq!(bilerp(0, 255, 0, 255, 128, 77), 128);
     }
 
     #[test]
