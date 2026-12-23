@@ -287,6 +287,8 @@ pub struct Battery {
     /// Enhanced mode (see `hi`), and the window's size in pixels for it.
     enhanced: bool,
     window: (usize, usize),
+    /// Enhanced mode records for the GPU (`record`).
+    record: bool,
     /// The machine's physical memory, total and available, in bytes, for the
     /// transitions default (see `transitions`); `None`: plenty.
     memory: Option<(u64, u64)>,
@@ -338,6 +340,7 @@ impl Battery {
             out: Surface::new(w as usize, h as usize),
             enhanced: false,
             window: (0, 0),
+            record: false,
             memory: None,
         }
     }
@@ -362,6 +365,7 @@ impl Battery {
             (w, h, self.e.hi) = (lw, lh, Some(hi));
         }
         (self.e.w, self.e.h) = (w, h);
+        self.e.rec = (self.record && self.e.hi.is_some()).then(Default::default);
         self.e.create_surfaces();
         let (nw, nh) = self.e.dims();
         self.out = Surface::new(nw as usize, nh as usize);
@@ -383,7 +387,7 @@ impl Battery {
         } else {
             None
         };
-        self.created && want != self.e.hi
+        self.created && (want != self.e.hi || (self.record && want.is_some()) != self.e.rec.is_some())
     }
 
     /// Whether every component of preset `index` is ported.
@@ -609,6 +613,9 @@ impl Battery {
         let lut: [u32; 256] = core::array::from_fn(|i| rgb(pal[i]));
         let w = self.e.dims().0 as usize;
         let fill = fill.then_some(lut[1]);
+        if let Some(rec) = &mut self.e.rec {
+            return rec.present(crate::record::Present { lut: Box::new(lut), fill });
+        }
         crate::wmp::hires::present_indexed(&self.e.a, w, false, &lut, fill, self.out.pixels_mut());
     }
 }
@@ -714,6 +721,16 @@ impl Visualization for Battery {
 
     fn enhanced(&self) -> bool {
         self.enhanced
+    }
+
+    /// The surfaces are made again (cleared) at the next render.
+    fn set_recording(&mut self, on: bool) -> bool {
+        self.record = on;
+        true
+    }
+
+    fn take_script(&mut self) -> Option<crate::record::Script> {
+        self.e.rec.as_mut().map(|r| r.take())
     }
 
     fn current_preset(&self) -> usize {

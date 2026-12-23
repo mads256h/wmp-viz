@@ -235,13 +235,48 @@ for the division, and an `f64` division was worse still (65 ms). Not done: SSE2,
 packed 32-bit multiply, so the integer bilinear and kernel passes run partly scalar. A `target-cpu` build or
 runtime dispatch would vectorise them, but phase 4 moves them to the GPU anyway.
 
-**4. GPU compute for the full-frame passes.**
+**4. GPU compute for the full-frame passes.** 🔶 Battery done (native); Ambience, Plenoptic, Alchemy and the
+browser (WebGPU) to come.
 - Surfaces live on the GPU between steps. WGSL compute shaders for the phase 3 passes, one dispatch each.
 - CPU geometry is recorded as pixel writes (pixel, coverage, colour, operation), sorted by pixel (stable),
   applied one thread per pixel in recorded order.
 - The palette or RGB conversion and scaling end in the present pass; no per-frame readback.
 - `gpudiff` must pass before a visualization uses the GPU path. Without a GPU, or if a backend fails the
   check, the CPU path runs.
+
+How it is built:
+- `wmpvis_core::record`: in recording mode (`Visualization::set_recording`) an enhanced render does not
+  touch its picture. It records a `Script` instead: passes (reset, pixel writes, remap, blur, the edge
+  strips' table) and how to present. Shapes draw on a `Rec` canvas, where each covered pixel becomes a
+  write (pixel, colour, coverage in 1/65536). Maps and kernels are shared (`Arc`), so the GPU keeps one as
+  long as the visualization does and uploads it once.
+- Shape blending on 8-bit pictures is integer arithmetic now (`raster::blend8`, coverage in 1/65536) on the
+  CPU too, so the GPU repeats it. That changed enhanced Battery and Ambience once more, by rounding only:
+  at most 0.07% of a frame's pixels, nearly all by 6 levels or less. The goldens were re-blessed (only those
+  two).
+- `wmpvis_gpu::Indexed` runs scripts. Pictures are one `u32` a pixel. The passes are `indexed/*.wgsl`. The
+  blur works on tiles in workgroup memory, pairs the symmetric kernel's taps, and has no integer remainder:
+  on the Ryzen's 2-CU iGPU a 1440p blur went from 60 to 7 ms. Writes are sorted on the CPU (counting sort
+  by column, then row) and applied one invocation per pixel, in order. The palette pass writes the frame's
+  pixels, and a buffer-to-texture copy gives them to phase 2's presenter.
+- `wmpvis_gpu::check` / `gpudiff`: two copies of a visualization, one on each path, compared frame by
+  frame. `tests/battery.rs` covers every preset at an odd size, playing, paused and stopped (the fade and
+  the fill); CI runs it on lavapipe. The app runs `check::selftest` (4 presets, 200×150, about 0.2 s) on
+  its adapter before recording, and keeps the CPU path if it fails. Identical on the RTX 4070, RADV
+  (Raphael iGPU) and lavapipe, 26 presets, 300 frames, at 643×361 and 1921×1081. A one-unit change in
+  any pass is caught.
+
+Results, enhanced Battery at 1440p (`gpubench`, `visbench`; mean ms per frame):
+
+| | CPU path | GPU path: CPU part | GPU path: whole frame (waited for) |
+|---|---|---|---|
+| 1 thread (RTX 4070) | 27.7 | 3.6 | 4.5 |
+| 4 threads (RTX 4070) | 9.1 | 2.8 | 3.7 |
+| all threads (RTX 4070) | 4.6 | 2.6 | 3.5 |
+
+The GPU's own work is under 1 ms on the RTX 4070 and about 10 ms on the Ryzen's display-only 2-CU iGPU.
+What stays on the CPU: drawing the shapes (about 125k pixel writes a frame at 1440p), sorting them (0.7 ms),
+and the maps, built when a movement changes (the p99 spikes; on threads since phase 1).
 
 **5. The browser's CPU fallback.**
 - wasm threads need cross-origin isolation: GitHub Pages can't send COOP/COEP headers, but a service worker

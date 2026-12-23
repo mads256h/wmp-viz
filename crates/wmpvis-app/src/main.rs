@@ -52,6 +52,7 @@ usage: wmpvis [options]
   --list-devices    list input devices and exit
   --cpu-present     draw the window on the CPU (softbuffer) instead of the GPU (WGPU_POWER_PREF=low
                     picks an integrated GPU, WGPU_BACKEND a backend: vulkan, metal, dx12, gl)
+  --cpu-passes      enhanced mode's full-frame passes on the CPU even where the GPU can run them
   --verbose         print audio statistics once per second
 
 keys: V next visualization, P next preset, R next render size (Battery), E enhanced mode, F / F11 / double click fullscreen, Esc leave fullscreen, Q quit";
@@ -92,6 +93,7 @@ struct Options {
     source: Source,
     verbose: bool,
     cpu_present: bool,
+    cpu_passes: bool,
 }
 
 fn parse_args() -> Result<Option<Options>, String> {
@@ -108,6 +110,7 @@ fn parse_args() -> Result<Option<Options>, String> {
         source: Source::Playback,
         verbose: false,
         cpu_present: false,
+        cpu_passes: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -135,6 +138,7 @@ fn parse_args() -> Result<Option<Options>, String> {
             "--mic" => o.source = Source::DefaultInput,
             "--verbose" => o.verbose = true,
             "--cpu-present" => o.cpu_present = true,
+            "--cpu-passes" => o.cpu_passes = true,
             "--device" => o.source = Source::Named(value()?),
             "--list-devices" => {
                 capture::list_devices()?;
@@ -190,6 +194,8 @@ struct App {
     present_ms: Timing,
     /// The last second's, as shown.
     timing: String,
+    /// Whether the last step's enhanced passes ran on the GPU.
+    scripted: bool,
 }
 
 /// Frame times collected over a second: mean and worst.
@@ -261,6 +267,7 @@ impl App {
             render_ms: Timing::default(),
             present_ms: Timing::default(),
             timing: String::new(),
+            scripted: false,
             options,
         }
     }
@@ -277,6 +284,7 @@ impl App {
         let size = self.vis.resolutions().get(self.vis.resolution()).filter(|_| self.vis.resolutions().len() > 1);
         let size = size.map(|(w, h)| format!(" ({w}×{h})")).unwrap_or_default();
         let mode = match (self.options.enhanced, self.vis.enhanced()) {
+            (true, true) if self.scripted => " [enhanced, GPU]",
             (true, true) => " [enhanced]",
             (true, false) => " [enhanced: not available, original shown]",
             _ => "",
@@ -314,6 +322,15 @@ impl App {
         }
         let t0 = Instant::now();
         self.vis.render(&self.levels);
+        let script = self.vis.take_script();
+        let scripted = script.is_some();
+        if let Some(Gfx { screen: Screen::Gpu(gpu), .. }) = &mut self.gfx {
+            gpu.run(script);
+        }
+        if scripted != self.scripted {
+            self.scripted = scripted;
+            self.update_title();
+        }
         self.render_ms.add(t0);
         self.vis.idle();
         self.frame += 1;
@@ -341,6 +358,7 @@ impl App {
         self.kind = Kind::ALL[(i + 1) % Kind::ALL.len()];
         self.vis = create(self.kind, time_seed(), self.options.effects, 0);
         self.vis.set_enhanced(self.options.enhanced);
+        self.set_recording();
         self.update_title();
     }
 
@@ -368,6 +386,12 @@ impl App {
         if n > 1 && self.vis.set_resolution((self.vis.resolution() + 1) % n) {
             self.update_title();
         }
+    }
+
+    /// Enhanced passes recorded for the GPU where it runs them.
+    fn set_recording(&mut self) {
+        let on = matches!(&self.gfx, Some(Gfx { screen: Screen::Gpu(g), .. }) if g.runs_passes());
+        self.vis.set_recording(on);
     }
 
     fn update_title(&self) {
@@ -433,10 +457,15 @@ impl ApplicationHandler for App {
             }
         };
         if !self.options.cpu_present {
-            match gpu::Gpu::new(event_loop, window.clone()) {
+            match gpu::Gpu::new(event_loop, window.clone(), !self.options.cpu_passes) {
                 Ok(g) => {
                     eprintln!("drawing with the GPU: {}", g.adapter);
+                    match &g.passes {
+                        Ok(()) => eprintln!("enhanced passes on the GPU (self-test passed)"),
+                        Err(e) => eprintln!("enhanced passes on the CPU: {e}"),
+                    }
                     self.gfx = Some(Gfx { window, screen: Screen::Gpu(Box::new(g)) });
+                    self.set_recording();
                     self.next_tick = Instant::now();
                     return;
                 }

@@ -10,6 +10,10 @@
 use wmpvis_core::Surface;
 use wmpvis_core::present::Layout;
 
+pub mod check;
+pub mod indexed;
+pub use indexed::Indexed;
+
 /// Draws frames; one per target format.
 pub struct Presenter {
     pipeline: wgpu::RenderPipeline,
@@ -112,6 +116,50 @@ impl Presenter {
         if size[0] == 0 || size[1] == 0 {
             return;
         }
+        let texture = self.texture(device, size).clone();
+        // Rows padded to the copy alignment.
+        let row = size[0] as usize * 4;
+        let stride = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
+        let bytes = (stride * size[1] as usize) as u64;
+        let slice = self.belt.allocate(
+            wgpu::BufferSize::new(bytes).expect("non-empty"),
+            wgpu::BufferSize::new(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64).expect("non-zero"),
+        );
+        let (buffer, offset) = (slice.buffer().clone(), slice.offset());
+        {
+            let mut view = slice.get_mapped_range_mut().expect("the belt maps its buffers");
+            let src: &[u8] = bytemuck::cast_slice(frame.pixels());
+            if stride == row {
+                view.copy_from_slice(src);
+            } else {
+                for (y, s) in src.chunks_exact(row).enumerate() {
+                    view.slice(y * stride..y * stride + row).copy_from_slice(s);
+                }
+            }
+        }
+        copy_rows(encoder, &buffer, offset, stride as u32, &texture, size);
+        self.belt.finish_and_recall_on_submit(encoder);
+    }
+
+    /// The frame from a buffer already on the GPU: `size` pixels (0x00RRGGBB words),
+    /// rows `stride` bytes apart (a multiple of 256).
+    pub fn copy_frame(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        buffer: &wgpu::Buffer,
+        stride: u32,
+        size: [u32; 2],
+    ) {
+        if size[0] == 0 || size[1] == 0 {
+            return;
+        }
+        let texture = self.texture(device, size).clone();
+        copy_rows(encoder, buffer, 0, stride, &texture, size);
+    }
+
+    /// The frame's texture, made for `size` if it is not that size.
+    fn texture(&mut self, device: &wgpu::Device, size: [u32; 2]) -> &wgpu::Texture {
         if self.frame.as_ref().is_none_or(|f| f.2 != size) {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("frame"),
@@ -136,45 +184,7 @@ impl Presenter {
             });
             self.frame = Some((texture, group, size));
         }
-        let (texture, _, _) = self.frame.as_ref().expect("made");
-        // Rows padded to the copy alignment.
-        let row = size[0] as usize * 4;
-        let stride = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
-        let bytes = (stride * size[1] as usize) as u64;
-        let slice = self.belt.allocate(
-            wgpu::BufferSize::new(bytes).expect("non-empty"),
-            wgpu::BufferSize::new(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64).expect("non-zero"),
-        );
-        let (buffer, offset) = (slice.buffer().clone(), slice.offset());
-        {
-            let mut view = slice.get_mapped_range_mut().expect("the belt maps its buffers");
-            let src: &[u8] = bytemuck::cast_slice(frame.pixels());
-            if stride == row {
-                view.copy_from_slice(src);
-            } else {
-                for (y, s) in src.chunks_exact(row).enumerate() {
-                    view.slice(y * stride..y * stride + row).copy_from_slice(s);
-                }
-            }
-        }
-        encoder.copy_buffer_to_texture(
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset,
-                    bytes_per_row: Some(stride as u32),
-                    rows_per_image: Some(size[1]),
-                },
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
-        );
-        self.belt.finish_and_recall_on_submit(encoder);
+        &self.frame.as_ref().expect("made").0
     }
 
     /// Draws the uploaded frame into `view` (the whole target, `layout.window` in
@@ -227,6 +237,30 @@ impl Presenter {
     }
 }
 
+/// Rows of pixels from a buffer into a texture.
+fn copy_rows(
+    encoder: &mut wgpu::CommandEncoder,
+    buffer: &wgpu::Buffer,
+    offset: u64,
+    stride: u32,
+    texture: &wgpu::Texture,
+    size: [u32; 2],
+) {
+    encoder.copy_buffer_to_texture(
+        wgpu::TexelCopyBufferInfo {
+            buffer,
+            layout: wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(stride), rows_per_image: Some(size[1]) },
+        },
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+    );
+}
+
 /// A device without a window, for tests and tools: the default adapter (`WGPU_BACKEND`
 /// and `WGPU_ADAPTER_NAME` choose another), or none.
 pub fn headless() -> Option<(wgpu::Device, wgpu::Queue, wgpu::AdapterInfo)> {
@@ -238,11 +272,26 @@ pub fn headless() -> Option<(wgpu::Device, wgpu::Queue, wgpu::AdapterInfo)> {
     let info = adapter.get_info();
     let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("wmpvis headless"),
-        required_limits: wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
+        required_limits: limits(&adapter),
         ..Default::default()
     }))
     .ok()?;
     Some((device, queue, info))
+}
+
+/// The limits to ask `adapter` for: enough for [`Indexed`] where it can run them
+/// ([`indexed::supported`]), else WebGL 2's (presentation only).
+pub fn limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
+    let have = adapter.limits();
+    if indexed::supported(adapter) {
+        wgpu::Limits {
+            max_storage_buffer_binding_size: have.max_storage_buffer_binding_size,
+            max_buffer_size: have.max_buffer_size,
+            ..wgpu::Limits::downlevel_defaults().using_resolution(have)
+        }
+    } else {
+        wgpu::Limits::downlevel_webgl2_defaults().using_resolution(have)
+    }
 }
 
 /// Draws `frame` as laid out into an offscreen `Rgba8Unorm` target and reads it back:

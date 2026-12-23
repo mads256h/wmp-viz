@@ -2,6 +2,11 @@
 //! rendered, laid out and picked exactly as the CPU path (`present.rs`) does, shown
 //! with mailbox presentation where the driver has it (vsync otherwise). Fails (and
 //! the app falls back to the CPU path) without a usable adapter.
+//!
+//! Enhanced mode's passes run here too (`wmpvis_gpu::Indexed`) for visualizations
+//! that record them, once `wmpvis_gpu::check::selftest` has shown that this adapter
+//! gives the CPU's pixels; their frames are then coloured on the GPU, never
+//! uploaded.
 
 use std::sync::Arc;
 
@@ -9,7 +14,8 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
 use wmpvis_core::Surface;
 use wmpvis_core::present::Layout;
-use wmpvis_gpu::{Presenter, block_on};
+use wmpvis_core::record::Script;
+use wmpvis_gpu::{Indexed, Presenter, block_on};
 
 pub struct Gpu {
     surface: wgpu::Surface<'static>,
@@ -20,13 +26,19 @@ pub struct Gpu {
     /// unchanged.
     view_format: wgpu::TextureFormat,
     presenter: Presenter,
-    /// The step whose frame is uploaded.
+    /// The step whose frame is in the presenter.
     uploaded: Option<u64>,
     pub adapter: String,
+    /// Enhanced passes (if this adapter passed the self-test), and whether the
+    /// last step's frame is theirs.
+    indexed: Option<Indexed>,
+    scripted: bool,
+    /// Whether the passes run here, or why not.
+    pub passes: Result<(), String>,
 }
 
 impl Gpu {
-    pub fn new(event_loop: &ActiveEventLoop, window: Arc<Window>) -> Result<Self, String> {
+    pub fn new(event_loop: &ActiveEventLoop, window: Arc<Window>, passes: bool) -> Result<Self, String> {
         let mut desc = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(event_loop.owned_display_handle()));
         desc.backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY);
         desc.flags = wgpu::InstanceFlags::from_env_or_default();
@@ -44,7 +56,7 @@ impl Gpu {
         let info = adapter.get_info();
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("wmpvis"),
-            required_limits: wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
+            required_limits: wmpvis_gpu::limits(&adapter),
             ..Default::default()
         }))
         .map_err(|e| e.to_string())?;
@@ -68,11 +80,47 @@ impl Gpu {
         config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &config);
         let presenter = Presenter::new(&device, view_format);
+        let passes = if !passes {
+            Err("--cpu-passes".into())
+        } else if !wmpvis_gpu::indexed::supported(&adapter) {
+            Err("the adapter has no compute shaders".into())
+        } else {
+            wmpvis_gpu::check::selftest(&device, &queue).map_err(|e| format!("the self-test failed: {e}"))
+        };
+        let indexed = passes.is_ok().then(|| Indexed::new(&device));
         let adapter = format!("{} ({:?}, {:?})", info.name, info.backend, config.present_mode);
-        Ok(Self { surface, device, queue, config, view_format, presenter, uploaded: None, adapter })
+        Ok(Self {
+            surface,
+            device,
+            queue,
+            config,
+            view_format,
+            presenter,
+            uploaded: None,
+            adapter,
+            indexed,
+            scripted: false,
+            passes,
+        })
     }
 
-    /// Shows `frame` (rendered at step `step`) in the window, `zoom` the part shown.
+    /// Whether enhanced passes can run here.
+    pub fn runs_passes(&self) -> bool {
+        self.indexed.is_some()
+    }
+
+    /// After each step: runs what it recorded (`None` if it drew on the CPU).
+    pub fn run(&mut self, script: Option<Script>) {
+        self.scripted = false;
+        let (Some(ix), Some(script)) = (&mut self.indexed, script) else { return };
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("passes") });
+        ix.run(&self.device, &mut encoder, &script);
+        self.queue.submit([encoder.finish()]);
+        self.scripted = true;
+    }
+
+    /// Shows the frame of step `step` (`frame`, unless the step's passes ran here) in
+    /// the window, `zoom` the part shown.
     pub fn draw(&mut self, frame: &Surface, step: u64, (w, h): (u32, u32), zoom: Option<[i32; 4]>) {
         if w == 0 || h == 0 {
             return;
@@ -94,10 +142,17 @@ impl Gpu {
         let view = texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor { format: Some(self.view_format), ..Default::default() });
-        let layout = Layout::new(frame.width(), frame.height(), w as usize, h as usize, zoom);
+        let scripted = self.scripted.then(|| self.indexed.as_ref().and_then(|ix| ix.size())).flatten();
+        let [fw, fh] = scripted.unwrap_or([frame.width() as u32, frame.height() as u32]);
+        let layout = Layout::new(fw as usize, fh as usize, w as usize, h as usize, zoom);
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         if self.uploaded != Some(step) {
-            self.presenter.upload(&self.device, &mut encoder, frame);
+            match (&self.indexed, scripted) {
+                (Some(ix), Some(_)) => {
+                    ix.colour(&self.device, &mut encoder, &mut self.presenter);
+                }
+                _ => self.presenter.upload(&self.device, &mut encoder, frame),
+            }
             self.uploaded = Some(step);
         }
         self.presenter.draw(&self.queue, &mut encoder, &view, &layout, false);
