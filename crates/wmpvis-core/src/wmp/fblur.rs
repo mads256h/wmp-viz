@@ -25,19 +25,10 @@ type Acc = [u32; 4];
 /// The largest value a channel holds.
 const TOP: u64 = 65280;
 
-/// A whole level in [`Px`] units.
-pub(crate) const LEVEL: f32 = 256.0;
-
-/// A pixel's channels as levels (0–255, with fractions).
-#[inline(always)]
+/// A pixel's channels as levels (0–255, with fractions; for checks).
+#[cfg(test)]
 pub(crate) fn levels(p: Px) -> [f32; 4] {
-    p.map(|v| v as f32 * (1.0 / LEVEL))
-}
-
-/// Levels back into a pixel: rounded to 1/256, kept within 0–255.
-#[inline(always)]
-pub(crate) fn px(v: [f32; 4]) -> Px {
-    v.map(|v| (v * LEVEL + 0.5).clamp(0.0, TOP as f32) as u16)
+    p.map(|v| v as f32 / 256.0)
 }
 
 /// Division by `n` (at most 32 896), rounded to the nearest (halves up), for sums

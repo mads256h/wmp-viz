@@ -62,6 +62,10 @@ pub enum Pass {
     CSprites { pic: u8, sprites: Arc<Sprites> },
     /// Vertical bars blended onto picture `pic` (Vox's spectrum; [`Bars`]).
     CBars { pic: u8, bars: Arc<Bars> },
+    /// Picture `dst` from `src` at each pixel's map position (1/256 pixel), between
+    /// pixels (as [`Pass::CSample`]); the first `top_rows` rows instead the average
+    /// of `src` at the two `top` positions (Alchemy's shift).
+    CRemap { src: u8, dst: u8, map: Map, top: [[i32; 2]; 2], top_rows: u32 },
 }
 
 /// A bar a column, blended by its coverage of each pixel, in a colour from `c0`
@@ -172,26 +176,28 @@ pub enum Finish {
     Floor,
 }
 
-/// A colour write: `[pixel, op | t << 8, v0 | v1 << 16, v2 | v3 << 16]`, applied by
-/// [`apply16`].
+/// A colour write: `[pixel, op | t << 8, v0 | v1 << 16, v2 | v3 << 16]` (`t` in 24
+/// bits, signed for a blend), applied by [`apply16`].
 pub type CWrite = [u32; 4];
 
 /// The colour write ops.
 pub mod op {
     /// Each of the first three channels plus `v`, at most 255 levels.
     pub const ADD: u32 = 0;
-    /// The first three channels `t` (1/65536) of the way to `v` ([`super::blend16`]).
+    /// The first three channels `t` (1/65536, signed) of the way to `v`
+    /// ([`super::blend16`]).
     pub const BLEND: u32 = 1;
     /// Every channel times `1 − t/256`, rounded.
     pub const SCALE: u32 = 2;
 }
 
-/// A channel `p` moved `t` (1/65536, at most 65536) of the way to `v`, rounded:
-/// in two halves, so 32-bit products hold it (as `hires::mix`).
+/// A channel `p` moved `t` (1/65536) of the way to `v`, rounded: in two halves, so
+/// 32-bit products hold it (as `hires::mix`). Beyond 0–65536 it overshoots (or
+/// moves away), kept within 0–255 levels.
 #[inline]
-pub fn blend16(p: u16, v: u16, t: u32) -> u16 {
+pub fn blend16(p: u16, v: u16, t: i32) -> u16 {
     let d = v as i32 - p as i32;
-    (p as i32 + ((d * (t >> 8) as i32 + ((d * (t & 255) as i32) >> 8) + 128) >> 8)) as u16
+    (p as i32 + ((d * (t >> 8) + ((d * (t & 255)) >> 8) + 128) >> 8)).clamp(0, 65280) as u16
 }
 
 /// A colour write on pixel `p`.
@@ -206,6 +212,8 @@ pub fn apply16(p: &mut [u16; 4], w: CWrite) {
             }
         }
         op::BLEND => {
+            // Signed (24 bits).
+            let t = w[1] as i32 >> 8;
             for c in 0..3 {
                 p[c] = blend16(p[c], v[c] as u16, t);
             }
@@ -218,7 +226,8 @@ pub fn apply16(p: &mut [u16; 4], w: CWrite) {
     }
 }
 
-/// A colour write of `op` on pixel `i`.
+/// A colour write of `op` on pixel `i` (`t` as the op takes it; a blend's may be
+/// negative, as `t as u32`).
 #[inline]
 pub fn cwrite(i: u32, op: u32, t: u32, v: [u32; 4]) -> CWrite {
     [i, op | t << 8, v[0] | v[1] << 16, v[2] | v[3] << 16]
@@ -236,6 +245,8 @@ pub type Painter = Arc<dyn Fn((i32, i32), &mut Scratch) + Send + Sync>;
 pub struct Scratch {
     pub writes: Vec<CWrite>,
     pub cov: Vec<u16>,
+    /// A value per pixel beside `cov` (it need not be cleared).
+    pub tag: Vec<u32>,
     pub touched: Vec<u32>,
     sums: Vec<[u32; 3]>,
 }
@@ -632,6 +643,16 @@ impl Canvas for Rec<'_> {
     fn blend(&mut self, x: i32, y: i32, c: u32, a: f32) {
         self.rec.shape(Shape::Pixel { x, y, c: c as u8, a });
     }
+}
+
+/// For checks: `pic` (`w`×`h`) remapped now as [`Pass::CRemap`] says (pictures 0
+/// into 1).
+#[doc(hidden)]
+pub fn remap_now(pic: &[[u16; 4]], w: usize, h: usize, pass: &Pass) -> Vec<[u16; 4]> {
+    let Pass::CRemap { map, top, top_rows, .. } = pass else { panic!("a remap") };
+    let mut out = vec![[0; 4]; w * h];
+    crate::alchemy::hi::remap(pic, &mut out, w, h, map, *top, *top_rows as usize);
+    out
 }
 
 /// For checks: `pic` (`w`×`h`) blurred now by `wmp::fblur` with these variances,

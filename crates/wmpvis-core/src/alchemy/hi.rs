@@ -22,14 +22,18 @@
 //!   gives (measured: `wave.rs`, test `line_profiles`), the balls' discs and rims
 //!   at full precision.
 
+use std::sync::{Arc, Mutex};
+
 use crate::Surface;
-use crate::wmp::fblur::{FBlur, Finish, Px, levels, px};
-use crate::wmp::hires::{Hi, Pos, bilerp, cell as fcell, par_bands, threads};
+use crate::raster;
+use crate::record::{Map, Painter, Pass, Present, Recorder, Scratch, cwrite, op, paint_now};
+use crate::wmp::fblur::{FBlur, Finish, Px};
+use crate::wmp::hires::{Hi, Pos, bilerp, cell as fcell, par_bands};
 use crate::x87::fcos;
 
-fn lanes(c: u32) -> [f32; 4] {
-    [0, 8, 16, 24].map(|s| ((c >> s) & 0xff) as f32)
-}
+/// The pictures' numbers in a recording: the picture and the shift's staging one.
+const CUR: u8 = 0;
+const STAGE: u8 = 1;
 
 /// `src` (`w`×`h`) at a position, between pixels.
 #[inline(always)]
@@ -64,9 +68,6 @@ pub struct AlchemyHi {
     blur: FBlur,
     /// The stroke being gathered: segments (logical points) and their colours.
     segs: Vec<([f64; 4], u32)>,
-    /// Per native pixel, the colour of the segment that covers it most (the
-    /// coverage goes in the alpha lane).
-    col: Vec<u32>,
     /// The shift's working data, kept between frames: each logical pixel's
     /// displacement, whether its cell straddles a seam, and each native column's
     /// logical cell.
@@ -75,15 +76,24 @@ pub struct AlchemyHi {
     cols: Vec<(f64, usize, usize, f32)>,
     /// The shift's native map, the table it was made from, and the top rows' two
     /// source positions and count.
-    map: Vec<Pos>,
+    map: Map,
     table: Vec<u32>,
     top: ([Pos; 2], usize),
     pub out: Surface,
+    /// Recording for the GPU (`record`): the pictures stay empty.
+    pub rec: Option<Recorder>,
+    /// The painters' scratch, drawing now.
+    pool: Mutex<Vec<Scratch>>,
 }
 
 impl AlchemyHi {
-    pub(crate) fn new(hi: Hi, lw: i32, lh: i32) -> Self {
-        let n = (hi.nw * hi.nh) as usize;
+    pub(crate) fn new(hi: Hi, lw: i32, lh: i32, record: bool) -> Self {
+        let n = if record { 0 } else { (hi.nw * hi.nh) as usize };
+        let rec = record.then(|| {
+            let mut r = Recorder::default();
+            r.pass(Pass::CReset { w: hi.nw as u32, h: hi.nh as u32, n: 2 });
+            r
+        });
         Self {
             hi,
             lw,
@@ -98,11 +108,12 @@ impl AlchemyHi {
             disp: Vec::new(),
             seam: Vec::new(),
             cols: Vec::new(),
-            map: Vec::new(),
+            map: Map::default(),
             table: Vec::new(),
             top: ([[0; 2]; 2], 0),
-            col: vec![0; n],
             out: Surface::new(hi.nw as usize, hi.nh as usize),
+            rec,
+            pool: Mutex::default(),
         }
     }
 
@@ -149,23 +160,12 @@ impl AlchemyHi {
             self.table.extend_from_slice(table);
         }
         let ([p, q], top_rows) = self.top;
-        let (src, map) = (&self.cur, &self.map);
-        // Staging rows 0–1: the table's first two pixels, alternating (the first
-        // loop's pointer never advances).
-        let (a, b) = (sample(src, w, h, p), sample(src, w, h, q));
-        let top: Px = core::array::from_fn(|k| ((a[k] as u32 + b[k] as u32 + 1) >> 1) as u16);
-        par_bands(&mut self.stage, w, |y0, band| {
-            for (r, row) in band.chunks_mut(w).enumerate() {
-                let y = y0 + r;
-                if y < top_rows {
-                    row.fill(top);
-                    continue;
-                }
-                for (d, &m) in row.iter_mut().zip(&map[y * w..][..w]) {
-                    *d = sample(src, w, h, m);
-                }
-            }
-        });
+        if let Some(rec) = &mut self.rec {
+            let map = self.map.clone();
+            rec.pass(Pass::CRemap { src: CUR, dst: STAGE, map, top: [p, q], top_rows: top_rows as u32 });
+            return rec.pass(self.blur.pass(STAGE, CUR, Finish::Floor));
+        }
+        remap(&self.cur, &mut self.stage, w, h, &self.map, [p, q], top_rows);
         self.blur.across(&self.stage, &mut self.s1, w);
         self.blur.down(&self.s1, &mut self.cur, w, h, Finish::Floor);
     }
@@ -211,8 +211,9 @@ impl AlchemyHi {
         let point = |t: u32| hi.native((t as usize % lw) as f64, (t as usize / lw) as f64);
         let top_rows = (0..hi.nh).take_while(|&y| hi.ly(y) - 2.0 < -0.5).count();
         self.top = ([point(table[0]), point(table[1])], top_rows);
-        self.map.resize(w * hi.nh as usize, [0; 2]);
-        par_bands(&mut self.map, w, |y0, band| {
+        let map = Map::make_mut(&mut self.map);
+        map.resize(w * hi.nh as usize, [0; 2]);
+        par_bands(map, w, |y0, band| {
             for (r, row) in band.chunks_mut(w).enumerate() {
                 let ly = hi.ly((y0 + r) as i32) - 2.0;
                 if ly < -0.5 {
@@ -264,27 +265,20 @@ impl AlchemyHi {
         let segs: Vec<([f64; 4], u32)> =
             self.segs.drain(..).map(|(s, c)| ([s[0] * kx, s[1] * ky, s[2] * kx, s[3] * ky], c)).collect();
         let reach = 1.5 * k + 1.0;
-        let col = &mut self.col;
-        // Bands of the colour buffer and the picture, together.
-        let cur = &mut self.cur;
-        let bands: Vec<(usize, &mut [Px], &mut [u32])> = {
-            let h = hi.nh as usize;
-            let n = threads(h);
-            let per = h.div_ceil(n) * w;
-            cur.chunks_mut(per).zip(col.chunks_mut(per)).enumerate().map(|(i, (p, c))| (i * per / w, p, c)).collect()
-        };
-        let work = |(y0, band, cb): (usize, &mut [Px], &mut [u32])| {
-            let bh = band.len() / w;
-            let (top, bottom) = (y0 as f64 - reach, (y0 + bh) as f64 + reach);
-            let mut touched = Vec::new();
+        self.paint(Arc::new(move |(y0, y1), s: &mut Scratch| {
+            let n = (y1 - y0) as usize * w;
+            if s.cov.len() < n {
+                s.cov.resize(n, 0);
+                s.tag.resize(n, 0);
+            }
+            s.touched.clear();
+            let (top, bottom) = (y0 as f64 - reach, y1 as f64 + reach);
             for &([x0, sy0, x1, sy1], c) in &segs {
                 if sy0.max(sy1) < top || sy0.min(sy1) > bottom {
                     continue;
                 }
-                let rows = (y0 as i32, (y0 + bh) as i32);
-                crate::raster::segment_pixels((w as i32, hi.nh), rows, (x0, sy0, x1, sy1), 3.0 * k, |x, y, _| {
+                crate::raster::segment_pixels((w as i32, hi.nh), (y0, y1), (x0, sy0, x1, sy1), 3.0 * k, |x, y, _| {
                     let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
-                    let y = y - y0 as i32;
                     if px < x_lo || px >= x_hi || py < y_lo || py >= y_hi {
                         return;
                     }
@@ -292,38 +286,26 @@ impl AlchemyHi {
                     // Coverage of the core (a logical pixel wide) and of the whole (3).
                     let c1 = (0.5 * k + 0.5 - d).clamp(0.0, 1.0);
                     let c3 = (1.5 * k + 0.5 - d).clamp(0.0, 1.0);
-                    // Coverage in 1/65535, gathered in the unused alpha lane.
+                    // Coverage in 1/65535.
                     let a = ((core as f64 * c1 + side as f64 * (c3 - c1)) * 65535.0 + 0.5) as u16;
-                    let i = y as usize * w + x as usize;
-                    let p = &mut band[i][3];
+                    let i = (y - y0) as usize * w + x as usize;
+                    let p = &mut s.cov[i];
                     if *p == 0 && a > 0 {
-                        touched.push(i);
+                        s.touched.push(i as u32);
                     }
                     if a > *p {
                         *p = a;
-                        cb[i] = c;
+                        s.tag[i] = c;
                     }
                 });
             }
-            for i in touched {
-                let a = std::mem::take(&mut band[i][3]) as f32 / 65535.0;
-                let mut v = levels(band[i]);
-                let c = lanes(cb[i]);
-                for k in 0..3 {
-                    v[k] += a * (c[k] - v[k]);
-                }
-                band[i] = px(v);
+            let base = y0 as u32 * w as u32;
+            for &i in &s.touched {
+                let a = std::mem::take(&mut s.cov[i as usize]) as f32 / 65535.0;
+                let c = lanes16(s.tag[i as usize]);
+                s.writes.push(cwrite(base + i, op::BLEND, raster::cov16(a), c));
             }
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        std::thread::scope(|s| {
-            let work = &work;
-            for b in bands {
-                s.spawn(move || work(b));
-            }
-        });
-        #[cfg(target_arch = "wasm32")]
-        bands.into_iter().for_each(work);
+        }));
     }
 
     /// `CTStrongRenderAtomBalls::DrawBall` at full precision: centre and radius in
@@ -335,13 +317,12 @@ impl AlchemyHi {
         }
         let hi = self.hi;
         let w = hi.nw as usize;
-        let (color, rim) = (lanes(color), lanes(rim));
+        let (color, rim) = (lanes16(color), lanes16(rim));
         let reach = r + 3.2;
         let (na, nb) =
             (((cx - reach) * hi.kx).floor().max(0.0) as i32, ((cx + reach) * hi.kx).ceil().min(hi.nw as f64) as i32);
         let (lw, lh) = (self.lw as f64, self.lh as f64);
-        par_bands(&mut self.cur, w, |y0, band| {
-            let y1 = y0 + band.len() / w;
+        self.paint(Arc::new(move |(y0, y1), s: &mut Scratch| {
             let ma = ((cy - reach) * hi.ky).floor().max(y0 as f64) as i32;
             let mb = ((cy + reach) * hi.ky).ceil().min(y1 as f64) as i32;
             for ny in ma..mb {
@@ -356,36 +337,31 @@ impl AlchemyHi {
                     }
                     let (dx, dy) = (x - cx, y - cy);
                     let mut t = (r * r - (dx * dx + dy * dy)) / r;
-                    let touched = t >= 1.0 || (t > -3.140000104904175 && t < 3.140000104904175);
-                    if !touched {
-                        continue;
-                    }
-                    let q = &mut band[(ny as usize - y0) * w + nx as usize];
-                    let mut p = levels(*q);
+                    let i = (ny as usize * w + nx as usize) as u32;
                     if t >= 1.0 {
                         let a = t / r;
                         let k = fcos(a * a * 1.5707963705062866).fmul(strength as f64) as f32;
-                        // interpolate_rgb(color, p, k): `color + (p − color)·k`.
-                        for c in 0..3 {
-                            p[c] = color[c] + (p[c] - color[c]) * k;
-                        }
+                        // interpolate_rgb(color, p, k): `color + (p − color)·k`, which
+                        // is `1 − k` of the way from p to color (k may pass 1).
+                        let m = ((1.0 - k) * 65536.0).round() as i32;
+                        s.writes.push(cwrite(i, op::BLEND, m as u32, color));
                     }
                     if t > -3.140000104904175 && t < 3.140000104904175 {
                         t = t.abs();
                         let k = ((t.cos() + 1.0) * 0.5) as f32;
-                        for c in 0..3 {
-                            p[c] += (rim[c] - p[c]) * k;
-                        }
+                        s.writes.push(cwrite(i, op::BLEND, raster::cov16(k), rim));
                     }
-                    *q = px(p);
                 }
             }
-        });
+        }));
     }
 
     /// The picture into `out`.
     pub fn present(&mut self) {
         let _t = crate::profile::span("present");
+        if let Some(rec) = &mut self.rec {
+            return rec.present(Present::Colour { pic: CUR, flip: false, black: false });
+        }
         let w = self.hi.nw as usize;
         let cur = &self.cur;
         par_bands(self.out.pixels_mut(), w, |y0, band| {
@@ -395,6 +371,39 @@ impl AlchemyHi {
             }
         });
     }
+
+    /// Draws `p` on the picture (now, or recorded).
+    fn paint(&mut self, p: Painter) {
+        if let Some(rec) = &mut self.rec {
+            return rec.paint(CUR, p);
+        }
+        paint_now(&mut self.cur, self.hi.nw as usize, &p, &self.pool);
+    }
+}
+
+/// `src` (`w`×`h`) through `map` into `dst`; the first `top_rows` rows the average
+/// of the two `top` positions (the shift's staging: the table's first two pixels,
+/// alternating, as the first loop's pointer never advances).
+pub(crate) fn remap(src: &[Px], dst: &mut [Px], w: usize, h: usize, map: &[Pos], [p, q]: [Pos; 2], top_rows: usize) {
+    let (a, b) = (sample(src, w, h, p), sample(src, w, h, q));
+    let top: Px = core::array::from_fn(|k| ((a[k] as u32 + b[k] as u32 + 1) >> 1) as u16);
+    par_bands(dst, w, |y0, band| {
+        for (r, row) in band.chunks_mut(w).enumerate() {
+            let y = y0 + r;
+            if y < top_rows {
+                row.fill(top);
+                continue;
+            }
+            for (d, &m) in row.iter_mut().zip(&map[y * w..][..w]) {
+                *d = sample(src, w, h, m);
+            }
+        }
+    });
+}
+
+/// A colour's channels in 1/256 of a level, for a write.
+fn lanes16(c: u32) -> [u32; 4] {
+    [0, 8, 16, 24].map(|s| ((c >> s) & 0xff) * 256)
 }
 
 fn seg_distance(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {

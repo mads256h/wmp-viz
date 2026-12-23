@@ -17,6 +17,7 @@ pub(super) struct Pipelines {
     sprites: wgpu::ComputePipeline,
     add: wgpu::ComputePipeline,
     bars: wgpu::ComputePipeline,
+    remap: wgpu::ComputePipeline,
 }
 
 /// The colour pictures of one size.
@@ -71,6 +72,7 @@ fn store(i: u32, s: vec4<u32>) {
             sprites: pipeline("sprites", include_str!("rgb/sprites.wgsl")),
             add: pipeline("sprites added", include_str!("rgb/add.wgsl")),
             bars: pipeline("bars", include_str!("rgb/bars.wgsl")),
+            remap: pipeline("colour remap", include_str!("rgb/remap.wgsl")),
         }
     }
 }
@@ -196,6 +198,26 @@ impl Pics {
             let group = bind(device, p, &[&data, src, dst]);
             dispatch(encoder, p, &group, self.w * self.h);
         }
+    }
+
+    /// Picture `dst` from `src` through `map` (on the GPU), the first `top_rows`
+    /// rows from the two `top` positions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn remap(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        pl: &Pipelines,
+        (src, dst): (u8, u8),
+        map: &wgpu::Buffer,
+        top: [[i32; 2]; 2],
+        top_rows: u32,
+    ) {
+        let [[px, py], [qx, qy]] = top;
+        let data =
+            storage(device, "colour remap", &[self.w, self.h, top_rows, px as u32, py as u32, qx as u32, qy as u32]);
+        let group = bind(device, &pl.remap, &[&data, map, &self.pic[src as usize], &self.pic[dst as usize]]);
+        dispatch(encoder, &pl.remap, &group, self.w * self.h);
     }
 
     /// Colour writes on picture `pic` (sorted by pixel, `runs` rebased with the end
