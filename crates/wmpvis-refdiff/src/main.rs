@@ -19,7 +19,7 @@ use std::process::ExitCode;
 
 use wmpvis_core::alchemy::Alchemy;
 use wmpvis_core::wmp::{Ambience, Bars, Battery, Particle, Plenoptic, Spikes};
-use wmpvis_core::{PlayState, TimedLevel, Visualization};
+use wmpvis_core::{PlayState, Surface, TimedLevel, Visualization, gdi};
 
 struct Args {
     capture: PathBuf,
@@ -98,14 +98,9 @@ fn paint(vis: &mut Alchemy, generation: u32) {
 }
 
 /// Applies the harness's Alchemy-only options.
-fn alchemy_setup(vis: &mut Alchemy, meta: &HashMap<String, String>, w: usize, h: usize) -> Result<(), String> {
-    if (vis.frame().width(), vis.frame().height()) != (w, h) {
-        return Err(format!(
-            "capture is {w}x{h}, but Alchemy renders {}x{}; capture with --size 384x288",
-            vis.frame().width(),
-            vis.frame().height()
-        ));
-    }
+/// (At another size than its 384×288 the capture is its picture stretched, as XP's GDI
+/// does; see the frame loop.)
+fn alchemy_setup(vis: &mut Alchemy, meta: &HashMap<String, String>) -> Result<(), String> {
     // Mirror the harness's --cpu and --effects overrides.
     if let Some(cpu) = meta.get("cpu_mmx") {
         vis.render_data.has_mmx = cpu == "1";
@@ -350,11 +345,16 @@ fn run(args: Args) -> Result<bool, String> {
             Vis::Ambience(Box::new(a))
         }
         "battery" => {
-            if !wmpvis_core::wmp::battery::RESOLUTIONS.contains(&(w as i32, h as i32)) {
-                return Err("battery captures must be 256x192, 384x288 or 512x384 (with --resolution)".into());
-            }
+            // (It renders at its own size, from --resolution or 384×288, and stretches
+            // that into the capture's rectangle: see the frame loop.)
             // FinalConstruct: srand(time()), with the hooked time().
             let mut b = Battery::with_rand_state(seed);
+            // The machine's memory decides Randomization's transitions (newer harness
+            // captures record it; older ones come from a host with plenty).
+            if let (Ok(t), Ok(a)) = (meta_num::<u64>(&meta, "mem_total_phys"), meta_num::<u64>(&meta, "mem_avail_phys"))
+            {
+                b.set_memory(t, a);
+            }
             if preset >= 0 && !b.set_preset(preset) {
                 return Err(format!("preset {preset} is not ported"));
             }
@@ -363,7 +363,7 @@ fn run(args: Args) -> Result<bool, String> {
         _ => return Err(format!("unsupported visualization {name:?}")),
     };
     if let Vis::Alchemy(a) = &mut vis {
-        alchemy_setup(a, &meta, w, h)?;
+        alchemy_setup(a, &meta)?;
     }
     if let Some((ew, eh)) = args.enhanced {
         vis.get().resize(ew, eh);
@@ -385,7 +385,8 @@ fn run(args: Args) -> Result<bool, String> {
     let mut zoom_diffs = 0usize;
     let mut ours = vec![0u8; frame_bytes];
     let mut all_ours = Vec::new();
-    let (mut identical, mut first_diff, mut skipped) = (0usize, None, 0usize);
+    let (mut identical, mut first_diff) = (0usize, None);
+    let (mut stretched, mut n_stretched) = (None::<Surface>, 0usize);
     for f in 0..n {
         let raw = &levels[f * TimedLevel::RAW_LEN..][..TimedLevel::RAW_LEN];
         let tf = if repeat_every > 0 && f > 0 && f % repeat_every == 0 { f - 1 } else { f };
@@ -425,13 +426,17 @@ fn run(args: Args) -> Result<bool, String> {
             continue;
         }
         // At another size than the capture's rectangle the original stretches its
-        // picture (StretchBlt): not compared.
+        // picture into it with StretchBlt (COLORONCOLOR): as XP's GDI does.
         let fr = vis.get().frame();
         if (fr.width(), fr.height()) != (w, h) {
-            skipped += 1;
-            continue;
+            stretched.get_or_insert_with(|| Surface::new(w, h));
+            let st = stretched.as_mut().unwrap();
+            gdi::stretch_blt(fr, [0, 0, fr.width(), fr.height()], st.pixels_mut(), w, h);
+            st.write_bgrx(&mut ours);
+            n_stretched += 1;
+        } else {
+            fr.write_bgrx(&mut ours);
         }
-        vis.get().frame().write_bgrx(&mut ours);
         if let (Some(z), Vis::Alchemy(a)) = (&zoom_ref, &vis) {
             let theirs: Vec<i32> =
                 z[f * 16..][..16].as_chunks::<4>().0.iter().map(|b| i32::from_le_bytes(*b)).collect();
@@ -487,10 +492,9 @@ fn run(args: Args) -> Result<bool, String> {
     if let Some(out) = &args.out {
         fs::write(out.join("frames.raw"), &all_ours).map_err(|e| format!("frames.raw: {e}"))?;
     }
-    let n = n - skipped;
     println!(
         "{identical}/{n} frames identical{}{}{}",
-        if skipped > 0 { format!(" ({skipped} at another size skipped)") } else { String::new() },
+        if n_stretched > 0 { format!(" ({n_stretched} stretched as XP's StretchBlt)") } else { String::new() },
         first_diff.map(|f| format!(", first difference at frame {f}")).unwrap_or_default(),
         if zoom_ref.is_some() { format!(", zoom rect differs in {zoom_diffs}") } else { String::new() }
     );

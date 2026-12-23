@@ -67,6 +67,7 @@ static struct {
     const char *resolutions;  /* F:R[,F:R..]: Battery's SetResolution(R) before frame F */
     unsigned fpucw;           /* x87 control word to render with */
     int frames, width, height, preset, bmp_every, trace_rand, alchemy_check, paint, channels, repeat_every;
+    int hash_frames;
     double fps;
     unsigned seed;
 } opt = {
@@ -154,6 +155,33 @@ static void WINAPI h_GetSystemTimeAsFileTime(FILETIME *ft) {
     ft->dwLowDateTime = (DWORD)v; ft->dwHighDateTime = (DWORD)(v >> 32);
 }
 
+/* XP's StretchBlt (COLORONCOLOR) picks, along each axis, source pixel
+ * floor((2i + 1) * s / 2d) for destination pixel i, or copies straight across when the
+ * sizes differ by exactly one (measured with stretch_probe.c; wmpvis_core::gdi). Wine's
+ * picks others, so under Wine the visualization's StretchBlt is done this way: column
+ * by column, then row by row, with 1:1 BitBlts (which Wine does as XP does, palette
+ * conversion included). Anything else goes to the real StretchBlt. */
+static int xp_stretch_index(int i, int s, int d) {
+    if (s - d == 1 || d - s == 1) return i < s ? i : s - 1;
+    return (int)(((long long)(2 * i + 1) * s) / (2LL * d));
+}
+static BOOL WINAPI h_StretchBlt(HDC dst, int dx, int dy, int dw, int dh, HDC src, int sx, int sy, int sw, int sh,
+                                DWORD rop) {
+    int mode = GetStretchBltMode(dst);
+    if (rop != SRCCOPY || mode == HALFTONE || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0 || (dw == sw && dh == sh))
+        return StretchBlt(dst, dx, dy, dw, dh, src, sx, sy, sw, sh, rop);
+    HDC tmp = CreateCompatibleDC(dst);
+    HBITMAP bm = CreateCompatibleBitmap(dst, dw, sh);
+    HGDIOBJ old = SelectObject(tmp, bm);
+    BOOL ok = TRUE;
+    for (int x = 0; x < dw; x++) ok &= BitBlt(tmp, x, 0, 1, sh, src, sx + xp_stretch_index(x, sw, dw), sy, SRCCOPY);
+    for (int y = 0; y < dh; y++) ok &= BitBlt(dst, dx, dy + y, dw, 1, tmp, 0, xp_stretch_index(y, sh, dh), SRCCOPY);
+    SelectObject(tmp, old);
+    DeleteObject(bm);
+    DeleteDC(tmp);
+    return ok;
+}
+
 typedef struct { const char *dll, *name; void *fn; int patched; } Hook;
 static Hook g_hooks[] = {
     {"msvcrt.dll",   "rand",                    h_rand},
@@ -164,6 +192,8 @@ static Hook g_hooks[] = {
     {"kernel32.dll", "QueryPerformanceFrequency", h_QPF},
     {"kernel32.dll", "QueryPerformanceCounter", h_QPC},
     {"kernel32.dll", "GetSystemTimeAsFileTime", h_GetSystemTimeAsFileTime},
+    /* Under Wine only (set in main): on a real XP its own StretchBlt is the reference. */
+    {"gdi32.dll",    "StretchBlt",              NULL},
 };
 #define NHOOKS (sizeof g_hooks / sizeof g_hooks[0])
 
@@ -225,7 +255,7 @@ static void patch_iat(HMODULE mod) {
             if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
             const char *fn = (const char *)((IMAGE_IMPORT_BY_NAME *)(base + names->u1.AddressOfData))->Name;
             for (size_t i = 0; i < NHOOKS; i++) {
-                if (_stricmp(dll, g_hooks[i].dll) || strcmp(fn, g_hooks[i].name)) continue;
+                if (!g_hooks[i].fn || _stricmp(dll, g_hooks[i].dll) || strcmp(fn, g_hooks[i].name)) continue;
                 DWORD old;
                 VirtualProtect(&iat->u1.Function, sizeof(void *), PAGE_READWRITE, &old);
                 iat->u1.Function = (DWORD_PTR)g_hooks[i].fn;
@@ -380,16 +410,23 @@ static void usage(void) {
         "                    third surfaces with a test pattern (for effects that only move pixels)\n"
         "  --bmp-every K     also write frame_NNNNN.bmp every K frames\n"
         "  --trace-rand      log every rand()/srand() call with caller RVA\n"
-        "  --alchemy-check   compare Render's output with Alchemy's internal surface\n");
+        "  --alchemy-check   compare Render's output with Alchemy's internal surface\n"
+        "  --hash-frames     write frames.hash (each frame's 64-bit FNV-1a hash, in hex, a line\n"
+        "                    each) instead of frames.raw: for runs on a real XP (harness/xp_check.py)\n");
     exit(2);
 }
 
 int main(int argc, char **argv) {
+    /* Wine says so through ntdll's wine_get_version. */
+    if (GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version"))
+        for (size_t i = 0; i < NHOOKS; i++)
+            if (!strcmp(g_hooks[i].name, "StretchBlt")) g_hooks[i].fn = h_StretchBlt;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         const char *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--trace-rand")) { opt.trace_rand = 1; continue; }
         if (!strcmp(a, "--alchemy-check")) { opt.alchemy_check = 1; continue; }
+        if (!strcmp(a, "--hash-frames")) { opt.hash_frames = 1; continue; }
         if (!v) usage();
         if (!strcmp(a, "--vis")) opt.vis = v;
         else if (!strcmp(a, "--dll")) opt.dll = v;
@@ -545,6 +582,13 @@ int main(int argc, char **argv) {
     unsigned short fpucw;
     __asm__ volatile ("fnstcw %0" : "=m"(fpucw));
     fprintf(meta, "x87_control_word=0x%04x\n", fpucw);
+    {
+        /* Battery turns Randomization's transitions on only with enough memory. */
+        MEMORYSTATUS ms = {sizeof ms};
+        GlobalMemoryStatus(&ms);
+        fprintf(meta, "mem_total_phys=%lu\nmem_avail_phys=%lu\n", (unsigned long)ms.dwTotalPhys,
+                (unsigned long)ms.dwAvailPhys);
+    }
     LONG npresets = 0;
     fx->lpVtbl->GetPresetCount(fx, &npresets);
     fprintf(meta, "preset_count=%ld\n", npresets);
@@ -595,7 +639,7 @@ int main(int argc, char **argv) {
 
     FILE *lin = NULL;
     if (opt.levels && !(lin = fopen(opt.levels, "rb"))) { fprintf(stderr, "cannot open %s\n", opt.levels); return 1; }
-    FILE *fframes = open_out("frames.raw", "wb");
+    FILE *fframes = open_out(opt.hash_frames ? "frames.hash" : "frames.raw", "wb");
     FILE *flevels = open_out("levels.raw", "wb");
     FILE *ftrace = open_out("trace.txt", "w");
     FILE *fzoom = is_alchemy ? open_out("zoom.raw", "wb") : NULL;
@@ -661,7 +705,12 @@ int main(int argc, char **argv) {
         hr = fx->lpVtbl->Render(fx, &tl, mem, &rc);
         GdiFlush();
 
-        fwrite(bits, frame_bytes, 1, fframes);
+        if (opt.hash_frames) {
+            unsigned long long hsh = 0xcbf29ce484222325ULL;
+            for (size_t b = 0; b < (size_t)frame_bytes; b++) hsh = (hsh ^ ((BYTE *)bits)[b]) * 0x100000001b3ULL;
+            fprintf(fframes, "%016llx\n", hsh);
+        } else
+            fwrite(bits, frame_bytes, 1, fframes);
         if (fzoom) fwrite((BYTE *)fx + 0x5c + 0x48, 16, 1, fzoom);
         for (const char *p = opt.peek; fpeek && *p; ) {
             char *end;

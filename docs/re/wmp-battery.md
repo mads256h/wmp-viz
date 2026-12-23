@@ -50,7 +50,9 @@ The surfaces are created on the first Render (0x4b8be347 → 0x4b8be06e):
   `PlayerTransitions` default depends on memory: TotalPhys ≥ 500001 KiB and AvailPhys > w·h·0x48.
 
 Present (surface vt+0xc, 0x4b8c29d9) does a `StretchBlt(SRCCOPY)` from the surface's DC with `COLORONCOLOR`.
-There is no flip.
+There is no flip. Into a window of another size, XP picks the source pixel under each destination pixel's
+centre, `⌊(2i + 1)·s / 2d⌋` per axis, except that sizes one apart are copied straight across
+(`wmpvis_core::gdi`, measured on a real XP; Wine picks others).
 
 Render takes both surfaces' DCs (0x4b8c2a4c) **before** the palette step. The DC keeps the colour table it was
 created with, so **a palette change shows one frame late**. The port presents through the palette as it was at
@@ -221,8 +223,9 @@ Render (0x4b8c36c1), unless paused (+0x655, +0x657):
    (When the current movement's +0xac has bit 0, `rand() % 6 != 0` decides instead. Nothing sets +0xac.)
 4. Each effect is randomized (vt+0) as it is taken. The same effect can be taken twice.
 
-**Transitions.** E+0x3a comes from `PlayerTransitions`, which WMP turns on with 500 MB of RAM or more, so on
-under the harness. Resize with it allocates 18 zeroed transition maps and sets step +0x10c = 0. As the next
+**Transitions.** E+0x3a comes from `PlayerTransitions`, which WMP turns on with 500 MB of RAM or more: on
+under the harness on any current host; off on a real XP with 192 MB, which then gives different Randomization
+frames (checked in a VM at both sizes; the port follows `Battery::set_memory`). Resize with it allocates 18 zeroed transition maps and sets step +0x10c = 0. As the next
 movement's rows are built, 0x4b8bf515 fills them from the previous movement's map: with
 `old = prev.map[i]`, `oy = old / w`, `ox = old % w` (unsigned), `dy = sy − oy` and `dx = sx − ox`, map k (1..18)
 gets `ftol(f·dx) + (ftol(f·dy) + oy)·w + ox` with `f = k · 0.05263157894736842`. When the movement becomes

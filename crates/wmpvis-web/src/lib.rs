@@ -18,7 +18,7 @@
 
 use wmpvis_core::catalog::Kind;
 use wmpvis_core::live::LiveAnalyzer;
-use wmpvis_core::{PlayState, TimedLevel, Visualization};
+use wmpvis_core::{PlayState, Surface, TimedLevel, Visualization, gdi};
 
 pub struct Session {
     vis: Box<dyn Visualization>,
@@ -28,6 +28,10 @@ pub struct Session {
     /// The window size, kept across visualizations.
     size: (usize, usize),
     audio: Vec<f32>,
+    /// The frame as shown: original-mode frames of a fixed size stretched (as XP's
+    /// StretchBlt) to the largest rectangle of their shape in the window.
+    shown: Surface,
+    shown_size: (usize, usize),
     rgba: Vec<u8>,
     text: Vec<u8>,
 }
@@ -46,6 +50,8 @@ impl Session {
             enhanced: false,
             size: (384, 288),
             audio: Vec::new(),
+            shown: Surface::new(1, 1),
+            shown_size: (384, 288),
             rgba: Vec::new(),
             text: Vec::new(),
         }
@@ -93,8 +99,28 @@ impl Session {
         self.vis.render(&levels);
         self.vis.idle();
         let f = self.vis.frame();
-        self.rgba.resize(f.width() * f.height() * 4, 0);
-        f.write_rgba(&mut self.rgba);
+        let (fw, fh) = (f.width(), f.height());
+        let (ww, wh) = self.size;
+        // Enhanced frames are drawn for the window (the page scales them if they were
+        // made smaller); original ones of another size are stretched here as WMP did.
+        let (dw, dh) = if self.vis.enhanced() || (fw, fh) == (ww, wh) {
+            (fw, fh)
+        } else if ww * fh <= wh * fw {
+            (ww, (ww * fh / fw).max(1))
+        } else {
+            ((wh * fw / fh).max(1), wh)
+        };
+        self.shown_size = (dw, dh);
+        self.rgba.resize(dw * dh * 4, 0);
+        if (dw, dh) == (fw, fh) {
+            f.write_rgba(&mut self.rgba);
+        } else {
+            if (self.shown.width(), self.shown.height()) != (dw, dh) {
+                self.shown = Surface::new(dw, dh);
+            }
+            gdi::stretch_blt(f, [0, 0, fw, fh], self.shown.pixels_mut(), dw, dh);
+            self.shown.write_rgba(&mut self.rgba);
+        }
     }
 
     fn set_text(&mut self, s: &str) -> u32 {
@@ -306,14 +332,14 @@ pub unsafe extern "C" fn wmpvis_frame_ptr(h: *mut Session) -> *const u8 {
 /// As for [`wmpvis_text_ptr`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wmpvis_frame_width(h: *mut Session) -> u32 {
-    unsafe { session(h) }.vis.frame().width() as u32
+    unsafe { session(h) }.shown_size.0 as u32
 }
 
 /// # Safety
 /// As for [`wmpvis_text_ptr`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wmpvis_frame_height(h: *mut Session) -> u32 {
-    unsafe { session(h) }.vis.frame().height() as u32
+    unsafe { session(h) }.shown_size.1 as u32
 }
 
 #[cfg(test)]
@@ -336,8 +362,10 @@ mod tests {
                     s.live.as_mut().unwrap().push(c);
                     s.render(PlayState::Playing);
                 }
-                let f = s.vis.frame();
-                assert_eq!(s.rgba.len(), f.width() * f.height() * 4);
+                let (w, h) = s.shown_size;
+                assert_eq!(s.rgba.len(), w * h * 4);
+                // Fixed-size original frames are stretched to the window's width or height.
+                assert!(w == 320 + 40 * i || h == 200, "{w}x{h}");
             }
         }
     }

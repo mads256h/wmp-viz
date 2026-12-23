@@ -1,8 +1,9 @@
-//! Scales a visualization frame to the window: nearest neighbour, aspect ratio
-//! kept, black bars. The original stretched its surface to the window with
-//! `StretchBlt`/Direct3D; matching that exactly is not a goal here.
+//! Scales a visualization frame to the window, aspect ratio kept, black bars: picking
+//! the pixels as XP's `StretchBlt` (COLORONCOLOR) does, with which the original put its
+//! fixed-size pictures in the window (`wmpvis_core::gdi`).
 
 use wmpvis_core::Surface;
+use wmpvis_core::gdi::stretch_map;
 
 /// Caches the source column/row of every window pixel for the current sizes.
 #[derive(Default)]
@@ -26,8 +27,8 @@ impl Scaler {
         self.rect = (x0, y0, w, h);
         // The window shows the frame's shape; `crop` is the part of it shown.
         let [cl, ct, cr, cb] = crop;
-        self.xs = (0..w).map(|x| cl + x * (cr - cl) / w).collect();
-        self.ys = (0..h).map(|y| ct + y * (cb - ct) / h).collect();
+        self.xs = stretch_map(cr - cl, w).into_iter().map(|x| cl + x).collect();
+        self.ys = stretch_map(cb - ct, h).into_iter().map(|y| ct + y).collect();
     }
 
     /// Draws `src` into `dst` (`dw` × `dh`, 0x00RRGGBB like [`Surface`]).
