@@ -15,6 +15,7 @@ mod hi;
 use draw::{Geom, INV255_F, INV256, PI_F, Surf, blur, warp};
 use hi::Map;
 
+use crate::pace::Pace;
 use crate::wmp::hires::{Blur, Hi};
 
 use crate::surface::Surface;
@@ -161,6 +162,11 @@ pub struct Ambience {
     /// surfaces are then empty).
     record: bool,
     rec: Option<crate::record::Recorder>,
+    /// Smooth motion ([`Visualization::set_step`]): the frames run once a frame of
+    /// time; renders between show the picture flowed on along the latest frame's
+    /// warp (`hi`).
+    pace: Pace,
+    flow_map: Option<usize>,
 }
 
 impl Default for Ambience {
@@ -234,6 +240,8 @@ impl Ambience {
             blur: Blur::default(),
             record: false,
             rec: None,
+            pace: Pace::default(),
+            flow_map: None,
         };
         s.set_uninit_table_byte(UNINIT_TABLE_BYTE);
         // Constructor: palette from entry 0, a gentle fade table.
@@ -1099,10 +1107,11 @@ impl Ambience {
         self.out = Surface::new(nw as usize, nh as usize);
     }
 
-    fn present(&mut self, fill: bool) {
+    /// The picture (smooth motion: `view`/256 of a frame on).
+    fn present(&mut self, fill: bool, view: u32) {
         let _t = crate::profile::span("present");
         if let Some(hi) = self.hi {
-            return self.present_hi(fill, hi);
+            return self.present_hi(fill, hi, view);
         }
         let (w, h) = (self.g.w as usize, self.g.h as usize);
         let rgb = |e: [u8; 3]| (e[0] as u32) << 16 | (e[1] as u32) << 8 | e[2] as u32;
@@ -1143,26 +1152,35 @@ impl Visualization for Ambience {
             freq: levels.frequency[0],
             wave: [levels.waveform[0], levels.waveform[if stereo { 1 } else { 0 }]],
         };
+        // Smooth motion: the frames once a frame of time (`frames` of them now), the
+        // picture shown flowing on between them.
+        let smooth = self.hi.is_some() && self.pace.smooth();
+        let frames = if smooth { self.pace.tick() } else { 1 };
+        let view = if smooth { crate::wmp::hires::view_part(self.pace.frac()) } else { 0 };
         match levels.state {
             PlayState::Playing => {
-                if self.fading {
-                    self.pal_step();
+                for _ in 0..frames {
+                    self.flow_map = None;
+                    if self.fading {
+                        self.pal_step();
+                    }
+                    self.stop_frames = 300;
+                    self.run(self.preset, &audio);
                 }
-                self.stop_frames = 300;
-                self.run(self.preset, &audio);
-                self.present(false);
+                self.present(false, view);
             }
             PlayState::Stopped => {
-                self.stop_frames -= 1;
-                if self.stop_frames > 0 {
-                    self.blur_swap();
-                    self.frame(1);
-                    self.present(false);
-                } else {
-                    self.present(true);
+                for _ in 0..frames {
+                    self.flow_map = None;
+                    self.stop_frames -= 1;
+                    if self.stop_frames > 0 {
+                        self.blur_swap();
+                        self.frame(1);
+                    }
                 }
+                self.present(self.stop_frames <= 0, view);
             }
-            PlayState::Paused => self.present(false),
+            PlayState::Paused => self.present(false, view),
         }
     }
 
@@ -1187,6 +1205,11 @@ impl Visualization for Ambience {
 
     fn enhanced(&self) -> bool {
         self.enhanced
+    }
+
+    fn set_step(&mut self, step: f64) -> bool {
+        self.pace.set(step);
+        true
     }
 
     /// The surfaces are made again (filled with 1, the preset initialised) at the

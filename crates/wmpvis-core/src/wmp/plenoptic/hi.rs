@@ -15,6 +15,11 @@
 //!   centre; extents (the lines' and spectrum's span, the frame) the logical
 //!   surface's, the window's shape.
 //!
+//! Smooth motion (`HiCanvas::set_step`): each render is a step `s` of a frame, so
+//! each pass is its frame's share: the blur `s` of the variance and of the loss,
+//! the zoom `zoom^s`, the lines' and sprites' paint `s` of theirs (the rings blend
+//! `s` of the way theirs do: as much paint, spread along their movement).
+//!
 //! Rows are bottom-up, like the original's DIB.
 
 use super::Audio;
@@ -61,6 +66,8 @@ pub(super) struct HiCanvas {
     pool: Mutex<Vec<Scratch>>,
     /// The sprites' brightness by distance (`record::Sprites::lut`).
     cone: Option<Arc<Vec<u32>>>,
+    /// Smooth motion's step (1: a whole frame a render).
+    step: f64,
 }
 
 /// The pictures' numbers in a recording.
@@ -68,9 +75,8 @@ const MAIN: u8 = 0;
 const LAYER: u8 = 1;
 
 impl HiCanvas {
-    pub fn new(hi: Hi, lw: i32, lh: i32, record: bool) -> Self {
+    pub fn new(hi: Hi, lw: i32, lh: i32, record: bool, step: f64) -> Self {
         let n = if record { 0 } else { (hi.nw * hi.nh) as usize };
-        let k2 = |v: f64| FBlur::new(v * hi.kx * hi.kx, v * hi.ky * hi.ky, false);
         let rec = record.then(|| {
             let mut r = Recorder::default();
             r.pass(Pass::CReset { w: hi.nw as u32, h: hi.nh as u32, n: 2 });
@@ -83,10 +89,26 @@ impl HiCanvas {
             t: vec![[0; 4]; n],
             c: Vec::new(),
             s1: vec![[0; 4]; n],
-            passes: [k2(0.5), k2(1.0)],
+            passes: Self::blurs(hi, step),
             rec,
             pool: Mutex::default(),
             cone: None,
+            step,
+        }
+    }
+
+    /// The blur's passes, copying and in place, for a step of a frame.
+    fn blurs(hi: Hi, step: f64) -> [FBlur; 2] {
+        let k2 = |v: f64| FBlur::new(v * step * hi.kx * hi.kx, v * step * hi.ky * hi.ky, false);
+        [k2(0.5), k2(1.0)]
+    }
+
+    /// Smooth motion: each render a `step` of a frame (1: a whole one).
+    pub fn set_step(&mut self, step: f64) {
+        if step != self.step {
+            self.step = step;
+            self.passes = Self::blurs(self.hi, step);
+            self.cone = None;
         }
     }
 
@@ -110,7 +132,7 @@ impl HiCanvas {
         let _t = crate::profile::span("blur (plenoptic)");
         let (w, h) = (self.hi.nw as usize, self.hi.nh as usize);
         let loss = if in_place { 2.0 * fade as f32 + 0.75 } else { fade as f32 + 0.375 };
-        let loss = (loss * 256.0).round().min(65280.0) as u16;
+        let loss = (loss as f64 * self.step * 256.0).round().min(65280.0) as u16;
         let blur = &self.passes[in_place as usize];
         if let Some(rec) = &mut self.rec {
             return rec.pass(blur.pass(MAIN, if in_place { MAIN } else { LAYER }, Finish::Loss(loss)));
@@ -131,7 +153,7 @@ impl HiCanvas {
         let hi = self.hi;
         let cx = ((self.lw / 2) as f64 + 0.5) * hi.kx - 0.5;
         let cy = ((self.lh / 2) as f64 + 0.5) * hi.ky - 0.5;
-        let inv = 1.0 / zoom;
+        let inv = if self.step == 1.0 { 1.0 / zoom } else { 1.0 / zoom.powf(self.step) };
         // Each column's and row's source (1/256), made here; the pass is integer.
         let xs: Vec<(usize, usize, u32)> = (0..w).map(|x| cell(fix(cx + (x as f64 - cx) * inv), w)).collect();
         let ys: Vec<(usize, usize, u32)> = (0..h).map(|y| cell(fix(cy + (y as f64 - cy) * inv), h)).collect();
@@ -228,7 +250,7 @@ impl HiCanvas {
                 })
                 .collect();
             // A ring plots most pixels several times, each halving the way left.
-            self.polyline(&pts, color, Op::Average(0.9));
+            self.polyline(&pts, color, Op::Average(0.9 * self.step as f32));
         }
     }
 
@@ -248,7 +270,7 @@ impl HiCanvas {
                 })
                 .collect();
             // Segments a quarter pixel long: every pixel is added at least twice.
-            self.polyline(&pts, color, Op::Add(2.0));
+            self.polyline(&pts, color, Op::Add(2.0 * self.step as f32));
         }
     }
 
@@ -315,12 +337,14 @@ impl HiCanvas {
         // Positions in 1/64 of a logical pixel.
         const Q: f64 = 64.0;
         let rq = (rad * Q) as i32;
+        let step = self.step;
         let lut = self
             .cone
             .get_or_insert_with(|| {
-                // Brightness falls from 255 at the centre to 0 at the radius.
+                // Brightness falls from 255 at the centre to 0 at the radius (a step's
+                // share of it in smooth motion).
                 let r2 = rq * rq;
-                let g = |d2: i32| ((255.0 - (d2 as f64).sqrt() / rq as f64 * 255.0) * 256.0 + 0.5) as u32;
+                let g = |d2: i32| ((255.0 - (d2 as f64).sqrt() / rq as f64 * 255.0) * 256.0 * step + 0.5) as u32;
                 Arc::new((0..=r2).map(g).collect())
             })
             .clone();
@@ -402,7 +426,7 @@ mod tests {
         for (nw, nh) in [(300, 220), (1920, 1080)] {
             let (lw, lh, hi) = Hi::fit(nw, nh, (256, 192));
             for in_place in [false, true] {
-                let mut h = HiCanvas::new(hi, lw, lh, false);
+                let mut h = HiCanvas::new(hi, lw, lh, false, 1.0);
                 let (w, hh) = (nw as usize, nh as usize);
                 let (cx, cy) = (w / 2, hh / 2);
                 h.t[cy * w + cx] = [65280; 4];
@@ -442,7 +466,7 @@ mod bench {
     #[ignore]
     fn time_parts() {
         let (lw, lh, hi) = Hi::fit(1920, 1080, (256, 192));
-        let mut h = HiCanvas::new(hi, lw, lh, false);
+        let mut h = HiCanvas::new(hi, lw, lh, false, 1.0);
         let a = Audio { bytes: std::array::from_fn(|i| (i * 7 % 200) as u8) };
         let mut t = |name: &str, f: &mut dyn FnMut(&mut HiCanvas)| {
             let s = std::time::Instant::now();

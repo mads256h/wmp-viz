@@ -47,6 +47,8 @@ pub struct Session {
     text: Vec<u8>,
     /// Enhanced passes on the GPU, once the page has one.
     gpu: Option<Gpu>,
+    /// Smooth motion's step (1: off), kept across visualizations.
+    step: f64,
 }
 
 /// What runs on the page's GPU.
@@ -177,6 +179,7 @@ impl Session {
             layout: [0; 12],
             text: Vec::new(),
             gpu: None,
+            step: 1.0,
         }
     }
 
@@ -185,6 +188,7 @@ impl Session {
         self.vis = k.create(seed, preset);
         self.vis.resize(self.size.0, self.size.1);
         self.vis.set_enhanced(self.enhanced);
+        self.vis.set_step(self.step);
         if let Some(g) = &mut self.gpu {
             *g = Gpu::new(g.max_binding);
             self.vis.set_recording(true);
@@ -207,8 +211,19 @@ impl Session {
         self.live = LiveAnalyzer::new(rate, channels).ok();
         if let Some(l) = &mut self.live {
             l.variable_freq_step = self.enhanced;
+            l.set_fresh(self.step < 1.0);
         }
         self.live.is_some()
+    }
+
+    /// Smooth motion: each render advances `step` of the original's frame (1: off),
+    /// with the levels of the newest window. It applies in enhanced mode only.
+    pub fn set_step(&mut self, step: f64) {
+        self.step = if step > 0.0 && step < 1.0 { step } else { 1.0 };
+        self.vis.set_step(self.step);
+        if let Some(l) = &mut self.live {
+            l.set_fresh(self.step < 1.0);
+        }
     }
 
     pub fn resize(&mut self, w: usize, h: usize) {
@@ -346,6 +361,16 @@ pub unsafe extern "C" fn wmpvis_set_vis(h: *mut Session, kind: u32, seed: u32, p
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wmpvis_set_enhanced(h: *mut Session, on: bool) -> bool {
     unsafe { session(h) }.set_enhanced(on)
+}
+
+/// Smooth motion (enhanced mode only): each render advances `step` (0 < step < 1)
+/// of the original's frame (1/30 s), the levels from the newest window; 1 is off.
+/// The page renders at the display's rate with `step` = 30 / that rate.
+/// # Safety
+/// As for [`wmpvis_text_ptr`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wmpvis_set_step(h: *mut Session, step: f64) {
+    unsafe { session(h) }.set_step(step)
 }
 
 /// The size of the canvas in device pixels.

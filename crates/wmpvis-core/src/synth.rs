@@ -32,18 +32,29 @@ impl Noise {
 
 /// `n` frames of levels, a 30th of a second apart, all playing.
 pub fn levels(n: usize) -> Vec<TimedLevel> {
+    levels_at(n, 30)
+}
+
+/// `n` frames of levels at `hz` frames a second, all playing: the same music.
+/// At 30 they are [`levels`]' (the DMO's frames); at other rates each is the
+/// newest window when its frame is due ([`LiveAnalyzer::set_fresh`], as smooth
+/// motion gets them).
+pub fn levels_at(n: usize, hz: u32) -> Vec<TimedLevel> {
     let mut live = LiveAnalyzer::new(RATE, 2).expect("16-bit stereo");
-    let hop = (RATE / 30) as usize;
+    live.set_fresh(hz != 30);
     let mut noise = Noise(0x1234_5678);
     let mut out = Vec::with_capacity(n);
-    let mut buf = vec![0f32; hop * 2];
+    let mut buf = Vec::new();
     let beat = RATE as f64 / 2.0; // 120 bpm
     let bass = [55.0, 55.0, 65.41, 49.0];
     let chords = [[220.0, 261.63, 329.63], [196.0, 246.94, 293.66], [174.61, 220.0, 261.63], [196.0, 246.94, 311.13]];
     let (mut pb, mut pl) = (0.0f64, 0.0f64);
     let mut pc = [0.0f64; 3];
     let mut t = 0usize;
-    for _ in 0..n {
+    for i in 0..n {
+        // The samples up to the frame's time.
+        let end = ((i as u64 + 1) * RATE as u64 / hz as u64) as usize;
+        buf.resize((end - t) * 2, 0.0);
         for s in buf.chunks_mut(2) {
             let b = t as f64 / beat; // beats
             let bar = (b / 4.0) as usize;

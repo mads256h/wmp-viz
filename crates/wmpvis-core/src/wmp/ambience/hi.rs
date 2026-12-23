@@ -9,7 +9,7 @@
 use super::{Ambience, Audio, Geom};
 use crate::Rand;
 use crate::record::{Pass, Present};
-use crate::wmp::hires::{Hi, Pen, Target, remap, upsample};
+use crate::wmp::hires::{Flow, Hi, Pen, Target, remap, upsample};
 use core::f64::consts::PI;
 
 /// A warp map and its parameters (the builders M1..M9, see `draw::Geom`).
@@ -119,10 +119,11 @@ impl Ambience {
 
     /// Enhanced warp, A into B then swap.
     pub(super) fn warp_hi(&mut self, m: usize, hi: Hi) {
+        self.flow_map = Some(m);
         if let Some(rec) = &mut self.rec {
-            return rec.pass(Pass::Remap { map: self.fmaps[m].clone(), old: None });
+            return rec.pass(Pass::Remap { map: self.fmaps[m].clone(), old: None, view: None });
         }
-        remap(hi, &self.a.px, &mut self.b.px, &self.fmaps[m], None);
+        remap(hi, &self.a.px, &mut self.b.px, &self.fmaps[m], None, None);
         self.swap();
     }
 
@@ -247,14 +248,25 @@ impl Ambience {
         }
     }
 
-    /// Presents the native picture (bottom-up) through the palette.
-    pub(super) fn present_hi(&mut self, fill: bool, hi: Hi) {
+    /// Presents the native picture (bottom-up) through the palette; smooth motion's
+    /// renders between frames `view`/256 of a frame on along the latest warp, made in
+    /// the scratch surface (written whole before it is next read).
+    pub(super) fn present_hi(&mut self, fill: bool, hi: Hi, view: u32) {
         let rgb = |e: [u8; 3]| (e[0] as u32) << 16 | (e[1] as u32) << 8 | e[2] as u32;
         let lut: [u32; 256] = core::array::from_fn(|i| rgb(self.pal[i]));
+        let flow = self.flow_map.filter(|_| view > 0 && !fill).map(|m| (m, Flow::new(hi, view)));
         let fill = fill.then_some(lut[1]);
         if let Some(rec) = &mut self.rec {
-            return rec.present(Present::Indexed { lut: Box::new(lut), fill, flip: true });
+            if let Some((m, f)) = flow {
+                let view = Some([f.part as i32, f.jump]);
+                rec.pass(Pass::Remap { map: self.fmaps[m].clone(), old: None, view });
+            }
+            return rec.present(Present::Indexed { lut: Box::new(lut), fill, flip: true, view: flow.is_some() });
         }
-        crate::wmp::hires::present_indexed(&self.a.px, hi.nw as usize, true, &lut, fill, self.out.pixels_mut());
+        if let Some((m, f)) = flow {
+            remap(hi, &self.a.px, &mut self.b.px, &self.fmaps[m], None, Some(f));
+        }
+        let px = if flow.is_some() { &self.b.px } else { &self.a.px };
+        crate::wmp::hires::present_indexed(px, hi.nw as usize, true, &lut, fill, self.out.pixels_mut());
     }
 }

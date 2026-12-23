@@ -16,6 +16,7 @@ pub mod catalog;
 pub mod debug;
 pub mod gdi;
 pub mod live;
+pub mod pace;
 pub mod plan;
 pub mod present;
 pub mod profile;
@@ -94,6 +95,17 @@ pub trait Visualization {
     /// later preset switch would otherwise compute all at once. Hosts call it after
     /// each frame; one call does about a millisecond of work.
     fn idle(&mut self) {}
+    /// Smooth motion ([`pace`]): each render advances `step` (0 < step ≤ 1) of the
+    /// original's frame (1/30 s) instead of a whole one, so a host can render at the
+    /// display's rate without anything moving faster. It applies only in enhanced
+    /// mode; the original always steps whole frames. While it applies, a render
+    /// steps even when the levels' time stamp has not changed (hosts pass
+    /// [`PlayState::Paused`] when no audio arrives). Hosts call it when their rate
+    /// changes, which should be rare: some visualizations rebuild tables for a step.
+    /// Returns false, changing nothing, if the visualization cannot.
+    fn set_step(&mut self, _step: f64) -> bool {
+        false
+    }
     /// Enhanced mode on the GPU (see [`record`]): with `on`, enhanced renders record
     /// a [`record::Script`] instead of drawing, and [`frame`](Self::frame) is not
     /// kept up to date while they do. Starting or stopping clears the picture.

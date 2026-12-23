@@ -79,6 +79,49 @@ impl Hi {
 /// A position in 1/256 pixel.
 pub(crate) type Pos = [i32; 2];
 
+/// Smooth motion's view between frames: each pixel `part` (1/256) of the way from
+/// itself to its map position (both in 1/256 of a native pixel), wrapping round
+/// the short way; a displacement past `jump` (a mirror's, say) taken whole, a copy
+/// staying a copy. The top rows (Alchemy's drift) stay.
+#[derive(Clone, Copy, Default)]
+pub struct Flow {
+    /// 0: the map itself (frames).
+    pub part: u32,
+    pub jump: i32,
+}
+
+impl Flow {
+    /// `part` (1/256) of the way, jumps as long as 32 logical pixels.
+    pub fn new(hi: Hi, part: u32) -> Self {
+        Self { part, jump: (JUMP * hi.k() * 256.0) as i32 }
+    }
+
+    #[inline(always)]
+    pub(crate) fn at(self, q: Pos, [x, y]: [usize; 2], [w, h]: [usize; 2], top: bool) -> Pos {
+        let p = [x as i32 * 256, y as i32 * 256];
+        if top {
+            return p;
+        }
+        let size = [w as i32 * 256, h as i32 * 256];
+        let d: [i32; 2] = core::array::from_fn(|k| {
+            let d = q[k] - p[k];
+            if d.abs() * 2 > size[k] { d - d.signum() * size[k] } else { d }
+        });
+        if d[0].abs().max(d[1].abs()) > self.jump {
+            return q;
+        }
+        core::array::from_fn(|k| (p[k] + ((d[k] * self.part as i32) >> 8)).rem_euclid(size[k]))
+    }
+}
+
+/// Smooth motion: displacements past this (logical pixels) are jumps.
+const JUMP: f64 = 32.0;
+
+/// Smooth motion: how far on (1/256) a view `frac` of a frame on is (0: none).
+pub fn view_part(frac: f64) -> u32 {
+    (frac * 256.0).round().clamp(0.0, 255.0) as u32
+}
+
 /// `v` in 1/256, rounded (halves up). Without `round`/`floor`, which are library
 /// calls on baseline x86-64: offset to positive, then truncated.
 #[inline(always)]
@@ -312,7 +355,7 @@ impl Blur {
 /// A movement at native size: every pixel of `dst` from its source position in
 /// `src`, between pixels; during a transition, `t` (1/65536) of the way from the old
 /// map's position to the new one's.
-pub(crate) fn remap(hi: Hi, src: &[u8], dst: &mut [u8], map: &[Pos], old: Option<(&[Pos], u32)>) {
+pub(crate) fn remap(hi: Hi, src: &[u8], dst: &mut [u8], map: &[Pos], old: Option<(&[Pos], u32)>, flow: Option<Flow>) {
     let _t = crate::profile::span("remap");
     let (w, h) = (hi.nw as usize, hi.nh as usize);
     par_bands(dst, w, |y0, band| {
@@ -323,6 +366,9 @@ pub(crate) fn remap(hi: Hi, src: &[u8], dst: &mut [u8], map: &[Pos], old: Option
                 let [ox, oy] = o[i];
                 x = mix(ox, x, t);
                 y = mix(oy, y, t);
+            }
+            if let Some(f) = flow {
+                [x, y] = f.at([x, y], [i % w, i / w], [w, h], false);
             }
             let (x0, x1, fx) = cell(x, w);
             let (y0, y1, fy) = cell(y, h);

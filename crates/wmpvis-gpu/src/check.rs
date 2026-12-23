@@ -81,7 +81,9 @@ pub fn compare(
 }
 
 /// One visualization's preset, enhanced at `w`×`h`, through `frames` of the
-/// synthetic signal (`synth`), compared every `every` frames.
+/// synthetic signal (`synth`), compared every `every` frames; each render `step`
+/// of a frame (smooth motion; 1: whole frames).
+#[allow(clippy::too_many_arguments)]
 pub fn compare_preset(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -90,12 +92,14 @@ pub fn compare_preset(
     (w, h): (usize, usize),
     levels: &[TimedLevel],
     every: usize,
+    step: f64,
 ) -> Result<usize, String> {
     let make = || {
         let mut v = kind.create(7, preset);
         v.set_enhanced(true);
         v.resize(w, h);
         v.select_preset(preset);
+        v.set_step(step);
         v
     };
     let (mut cpu, mut gpu) = (make(), make());
@@ -114,21 +118,22 @@ pub fn selftest(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), String
     let levels = synth::levels(40);
     // Randomization (transitions), then presets with lines, dots, arcs and wave edges.
     for p in [0, 1, 7, 14] {
-        compare_preset(device, queue, Kind::Battery, p, (200, 150), &levels, 8)
+        compare_preset(device, queue, Kind::Battery, p, (200, 150), &levels, 8, 1.0)
             .map_err(|e| format!("Battery preset {p}: {e}"))?;
     }
     // Random (fills, every shape), Swirl, Niagara.
     for p in [0, 1, 9] {
-        compare_preset(device, queue, Kind::Ambience, p, (200, 150), &levels, 8)
+        compare_preset(device, queue, Kind::Ambience, p, (200, 150), &levels, 8, 1.0)
             .map_err(|e| format!("Ambience preset {p}: {e}"))?;
     }
     // Smokey Circles (a blur into the layer, blended lines, the zoom), Vox (the
     // spectrum, a blur in place), Flame (sprites added).
     for p in [1, 3, 4] {
-        compare_preset(device, queue, Kind::Plenoptic, p, (200, 150), &levels, 8)
+        compare_preset(device, queue, Kind::Plenoptic, p, (200, 150), &levels, 8, 1.0)
             .map_err(|e| format!("Plenoptic preset {p}: {e}"))?;
     }
     // Alchemy: the shift (a remap, the wrapped blur rounded down), strokes, balls.
-    compare_preset(device, queue, Kind::Alchemy, 0, (200, 150), &levels, 8).map_err(|e| format!("Alchemy: {e}"))?;
+    compare_preset(device, queue, Kind::Alchemy, 0, (200, 150), &levels, 8, 1.0)
+        .map_err(|e| format!("Alchemy: {e}"))?;
     Ok(())
 }
