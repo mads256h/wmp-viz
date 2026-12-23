@@ -3,6 +3,8 @@
 # - the WebAssembly page (web/ with the module),
 # - the 32-bit reference harness (it runs the original DLLs, which are not in the
 #   repository, under Windows or Wine).
+# The web page is also published on GitHub Pages from the default branch, or from
+# any branch the github-pages environment allows when the workflow is run by hand.
 # The tests run on every platform in their own job, so a failing test doesn't hold
 # back the artifacts.
 name: Build
@@ -116,6 +118,29 @@ jobs:
           name: wmpvis-web
           path: dist/
           if-no-files-found: error
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist/
+
+  pages:
+    name: publish on GitHub Pages
+    needs: web
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
 
   harness:
     name: reference harness (i686 Windows)
