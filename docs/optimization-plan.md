@@ -1,0 +1,122 @@
+# Optimization plan: 144 fps, on the GPU where it stays exact
+
+Goal: every visualization at 144 fps (6.9 ms a frame, presentation included) at 1440p, natively and in the
+browser, with original mode still pixel-perfect and enhanced mode exactly reproducible.
+
+## Where we are
+
+`visbench LEVELS.raw WxH...` (`crates/wmpvis-refdiff/src/bin/visbench.rs`) times `render` over 600 frames,
+cycling presets. Measured on a 32-thread desktop (the native build caps at 12 threads); the browser build is
+single-threaded, like the `WMPVIS_THREADS=1` column.
+
+| | original | enhanced 1440p, threads | enhanced 1440p, 1 thread (≈ browser) | spikes (max) |
+|---|---|---|---|---|
+| Alchemy | 0.4 ms | 14.3 ms | 76 ms | 32 ms |
+| Bars | 0.03 | 2.1 | 2.1 | 11 |
+| Spikes | 0.12 | 7.7 | 7.6 | 19 |
+| Particle | 0.03 | 0.6 | 0.6 | 0.6 |
+| Plenoptic | 0.33 | 12.9 | 49 | 35 / 113 |
+| Ambience | 0.18 | 37.5 | 37.2 | 155 |
+| Battery | 1.05 | 32.9 | 32.7 | 196 |
+
+What this says:
+- **Original mode is already fast enough** (≤ 1 ms). Its cost is presentation: converting and scaling the
+  picture to a 1440p window on the CPU, and in the browser `putImageData`.
+- **Battery's and Ambience's full-frame passes run on one thread** (`hires::Blur::run`, `hires::remap`):
+  threads change nothing for them. Spikes and Bars likewise.
+- **The spikes are map rebuilds**: a new movement or warp builds the original's map and upsamples it to native
+  size (`hires::upsample`) inside one frame: 100–200 ms.
+- **The browser has one thread**, so Alchemy and Plenoptic cost 4–5× more there. The GPU is the way to 144 fps
+  in the browser.
+
+## What 144 fps means for these visualizations
+
+WMP called `Render` about 25–30 times a second (25 measured with Battery in a real WMP9), and most
+visualizations advance one step per call: Battery, Ambience, Alchemy and Particle do whatever the rate;
+Bars and Spikes step only when the audio frame changes. The analyser also makes only 30 frames a second.
+Rendering the original at 144 calls a second would run them about 5× too fast, so:
+
+- **Original mode** keeps the original's step rate (the frames stay WMP's, pixel for pixel) and *shows* at
+  the display's rate: each picture stays up for several refreshes, presented with vsync and low latency.
+- **Enhanced mode** can show 144 *different* frames only with motion made frame-rate independent. That is an
+  enhancement per effect (per-step amounts scaled by the time step, emitters per second, analyser frames
+  interpolated or made at a shorter hop; several such quirks are in `docs/re/enhancements.md`). It is its own
+  track (phase 6), after the renderer can do 144.
+
+## Exactness rules
+
+- **Original mode stays on the CPU's exact path.** Its simulation needs x87 double behaviour and is cheap. The
+  GPU only shows it: palette/RGB and the XP `StretchBlt` pixel map, all integer, so exact on any GPU.
+- **Integers on the GPU are exact; floats are not portable.** WGSL's `u32`/`i32` arithmetic, shifts and
+  `textureLoad` give the same bits on every backend. `f32` does not reliably: backends may fuse `a*b+c`, Metal
+  compiles with fast math, transcendentals are approximate. So every full-frame pass that moves to the GPU is
+  first written in **fixed-point integers**, on the CPU too. The CPU and GPU then compute the same bits, and
+  the CPU stays the reference.
+- **Geometry stays on the CPU** (lines, arcs, dots, particles: thousands of points, in `f64` as now). It
+  becomes a list of pixel writes uploaded each frame and applied on the GPU in order, so the result is the
+  same bytes.
+- **Gate:** a `gpudiff` tool renders captures and enhanced runs on both paths and requires every frame to be
+  byte-identical (GPU read back), on Vulkan, Metal, DX12 and WebGPU, plus a software Vulkan (lavapipe) in CI.
+  Original mode also goes through `wmpvis-refdiff` against the DLL captures, as today.
+
+## Phases
+
+**0. Measure and pin down (first).**
+- `visbench` (done) plus per-stage timers behind a feature, and a frame-time overlay in the app.
+- **Enhanced goldens:** frame hashes of every visualization and preset in enhanced mode at a few sizes. Phases
+  1–2 must keep them; phase 3 changes them once, on purpose.
+
+**1. CPU: parallel passes and no spikes.** These help native at once and the browser's fallback later.
+- Run `Blur::run`, `remap`, Spikes' and Bars' full-frame passes, and the RGB conversion over row bands
+  (`par_bands`). Each pixel is independent, so the output stays identical.
+- Build movement maps ahead of time: the map a preset or movement will need, made on a worker thread as soon
+  as it is chosen (or computed in parallel and cached per preset and size). No more 100–200 ms frames.
+- Expected native 1440p: Battery and Ambience from 33–37 ms to about 4–6 ms; Spikes under 2 ms.
+
+**2. Display separated from steps, GPU presentation (wgpu, native and web).**
+- Steps at the original rate on their own clock; presentation at the display's rate with vsync (FIFO or
+  mailbox). Frame pacing, so a 144 Hz display shows every step for the same number of refreshes.
+- Replace softbuffer (native) and `putImageData` (web) with `wgpu`: upload the frame (original mode: its own
+  384×288, a few hundred KB) and scale it in the shader with the XP pixel map as an integer lookup.
+- Web: WebGPU, with WebGL2 for presentation where WebGPU is missing.
+
+**3. Fixed-point full-frame passes (CPU).** Prerequisite for exact GPU passes; also faster with SIMD on the
+CPU (16-bit lanes).
+- Blur (separable, integer kernel weights, one rounding at the end), bilinear remap (8-bit fractions), the
+  transition blend, the fades, Alchemy's warp and blur (`fblur`), Plenoptic's full-frame passes.
+- This changes enhanced output slightly, once. Side-by-side review that visual weight is unchanged, then new
+  goldens.
+
+**4. GPU compute for the full-frame passes.**
+- Surfaces live on the GPU between steps. WGSL compute shaders for the phase 3 passes, one dispatch each.
+- CPU geometry is recorded as pixel writes (pixel, coverage, colour, operation), sorted by pixel (stable),
+  applied one thread per pixel in recorded order.
+- The palette or RGB conversion and scaling end in the present pass; no per-frame readback.
+- `gpudiff` must pass before a visualization uses the GPU path. Without a GPU, or if a backend fails the
+  check, the CPU path runs.
+
+**5. The browser's CPU fallback.**
+- wasm threads need cross-origin isolation: GitHub Pages can't send COOP/COEP headers, but a service worker
+  can add them. Then the phase 1 bands run on web workers.
+- Plus the render-scale control that exists today.
+
+**6. (Optional) Frame-rate-independent motion in enhanced mode.** For 144 distinct frames: each effect's
+per-step behaviour as a function of the time step; analyser frames interpolated (or made at a shorter hop) so
+the levels change smoothly. Opt-in, recorded in `docs/re/enhancements.md`; original mode untouched.
+
+## Expected outcome
+
+| | native 1440p (12 threads) | browser 1440p |
+|---|---|---|
+| Original mode, any | < 1 ms + GPU present | < 1 ms + GPU present |
+| Enhanced after phase 1 | ~2–7 ms (Battery, Ambience, Alchemy, Plenoptic) | unchanged (one thread) |
+| Enhanced after phase 4 | ~1–2 ms CPU geometry + GPU passes | same, via WebGPU |
+
+## Risks
+
+- **wasm size:** wgpu adds to the wasm (WebGPU itself is the browser's).
+- **Backend quirks:** exact integer behaviour must hold on every backend. `gpudiff` per backend, and the CPU
+  fallback, cover it.
+- **Pixel-write ordering:** the per-pixel ordered apply must match the CPU's sequential drawing exactly.
+  Tested like the rest.
+- **Phase 3 changes enhanced output:** that is a one-time visual review.
