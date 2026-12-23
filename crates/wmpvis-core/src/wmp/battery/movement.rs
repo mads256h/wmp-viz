@@ -6,7 +6,7 @@
 
 use super::engine::Engine;
 use super::hi::Hi;
-use crate::wmp::hires::trunc_mean;
+use crate::wmp::hires::{Pos, trunc_mean};
 use crate::x87::{fcos, fpatan, fsin, fsin_fcos, ftol};
 use crate::{MsvcRand, Rand};
 
@@ -136,8 +136,8 @@ pub(super) struct Movement {
     /// Enhanced mode: the map is per native pixel (`fmap`, source positions in
     /// native pixels) and a transition goes from `fold`; `row` counts native rows.
     hi: Option<Hi>,
-    fmap: Vec<[f32; 2]>,
-    fold: Vec<[f32; 2]>,
+    fmap: Vec<Pos>,
+    fold: Vec<Pos>,
     /// Enhanced: the build's progress in the reference surface's rows, and Swirl's
     /// jitter (its own, so the shared `rand()` sees the original's calls and
     /// Randomization makes the original's choices).
@@ -216,10 +216,10 @@ impl Movements {
         }
         if let Some(hi) = hi {
             let n = (hi.nw * hi.nh).max(1) as usize;
-            m.fmap = vec![[0.0; 2]; n];
+            m.fmap = vec![[0; 2]; n];
             if trans {
                 m.step = 0;
-                m.fold = vec![[0.0; 2]; n];
+                m.fold = vec![[0; 2]; n];
             } else {
                 m.step = STEPS;
             }
@@ -307,7 +307,8 @@ impl Movements {
             return;
         }
         if m.hi.is_some() {
-            let t = m.advance(rng).map(|s| (s + 1) as f32 / (STEPS + 1) as f32);
+            // In 1/65536, rounded.
+            let t = m.advance(rng).map(|s| (((s + 1) as u32 * 65536) + (STEPS + 1) as u32 / 2) / (STEPS + 1) as u32);
             let old = if t.is_some() && !m.fold.is_empty() { Some(m.fold.as_slice()) } else { None };
             e.hi_remap(&m.fmap, old.zip(t));
             return;
@@ -555,7 +556,7 @@ impl Movement {
     /// formulas at its logical position, as many native rows as the original's three
     /// rows are of its surface, so the build takes as many frames. Swirl makes the
     /// original's `rand()` calls for them (one a pixel of the reference surface).
-    fn build_rows_hi(&mut self, rng: &mut MsvcRand, old: Option<&[[f32; 2]]>, lrows: i32) {
+    fn build_rows_hi(&mut self, rng: &mut MsvcRand, old: Option<&[Pos]>, lrows: i32) {
         let _t = crate::profile::span("map rows (hi)");
         let hi = self.hi.expect("enhanced");
         let target = (self.lrow + lrows).min(hi.rh);
@@ -599,7 +600,7 @@ impl Movement {
                     if sy <= -1.0 || sy >= h {
                         sy = if me.keep_oob { y } else { me.oob.1 as f64 };
                     }
-                    *out = [((sx + 0.5) * hi.kx - 0.5) as f32, ((sy + 0.5) * hi.ky - 0.5) as f32];
+                    *out = hi.native(sx, sy);
                 }
             }
         });

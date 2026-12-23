@@ -155,7 +155,7 @@ pub struct Ambience {
     window: (usize, usize),
     reference: Geom,
     hi: Option<Hi>,
-    fmaps: [Vec<[f32; 2]>; 2],
+    fmaps: [Vec<crate::wmp::hires::Pos>; 2],
     blur: Blur,
 }
 
