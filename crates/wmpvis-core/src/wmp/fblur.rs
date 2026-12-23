@@ -4,7 +4,7 @@
 //! at any size). Across, row by row; then down, in bands of rows: each band's rows
 //! flow through the vertical stages (each keeping a ring of the rows it spans),
 //! starting as far above the band as the stages reach. Both run on several
-//! threads ([`par_bands`]). Outside the picture is black.
+//! threads ([`par_bands`]). Outside the picture is black, or the picture wrapped round.
 
 use crate::wmp::hires::{kernel, par_bands};
 
@@ -101,14 +101,33 @@ impl Stage {
                     Some(row) => self.ring[slot].copy_from_slice(row),
                     None => self.ring[slot].fill([0.0; 4]),
                 }
-                self.out.fill([0.0; 4]);
-                // Input i − n + 1 + t, for t in 0..n (rows before 0 are still zero).
-                for (t, &kw) in k.iter().enumerate() {
-                    let src = &self.ring[(i + 1 + t) % self.n];
-                    for (o, s) in self.out.iter_mut().zip(src) {
-                        for c in 0..4 {
-                            o[c] += kw * s[c];
+                // Input i − n + 1 + t, for t in 0..n (rows before 0 are still zero); the
+                // kernel is symmetric, so rows `r ± t` share a weight.
+                let r = self.n / 2;
+                let row = |t: usize| &self.ring[(i + 1 + t) % self.n][..];
+                let mid = row(r);
+                for (x, o) in self.out.iter_mut().enumerate() {
+                    *o = mid[x].map(|v| v * k[r]);
+                }
+                // Two pairs of rows at a time: fewer passes over the output.
+                let mut t = 1;
+                while t <= r {
+                    let (a, b, ka) = (row(r - t), row(r + t), k[r + t]);
+                    if t < r {
+                        let (c2, d2, kb) = (row(r - t - 1), row(r + t + 1), k[r + t + 1]);
+                        for (x, o) in self.out.iter_mut().enumerate() {
+                            for c in 0..4 {
+                                o[c] += ka * (a[x][c] + b[x][c]) + kb * (c2[x][c] + d2[x][c]);
+                            }
                         }
+                        t += 2;
+                    } else {
+                        for (x, o) in self.out.iter_mut().enumerate() {
+                            for c in 0..4 {
+                                o[c] += ka * (a[x][c] + b[x][c]);
+                            }
+                        }
+                        t += 1;
                     }
                 }
             }
@@ -158,54 +177,59 @@ impl Axis {
     }
 }
 
-fn row_kernel(src: &[Px], dst: &mut [Px], k: &[f32], wrap: bool) {
-    let r = (k.len() / 2) as isize;
-    let n = src.len() as isize;
+/// `src` padded with `r` pixels at each end: black, or the row wrapped round.
+fn pad(src: &[Px], r: usize, wrap: bool, out: &mut Vec<Px>) {
+    let n = src.len();
+    out.clear();
+    let at = |x: isize| -> Px {
+        if wrap {
+            src[x.rem_euclid(n as isize) as usize]
+        } else if (0..n as isize).contains(&x) {
+            src[x as usize]
+        } else {
+            [0.0; 4]
+        }
+    };
+    out.extend((-(r as isize)..0).map(at));
+    out.extend_from_slice(src);
+    out.extend((n as isize..(n + r) as isize).map(at));
+}
+
+/// The kernel is symmetric: the taps at `±t` share their weight.
+fn row_kernel(src: &[Px], dst: &mut [Px], k: &[f32], wrap: bool, buf: &mut Vec<Px>) {
+    let r = k.len() / 2;
+    pad(src, r, wrap, buf);
     for (x, d) in dst.iter_mut().enumerate() {
-        let mut acc = [0.0f32; 4];
-        for (j, &kw) in k.iter().enumerate() {
-            let mut sx = x as isize + j as isize - r;
-            if wrap {
-                sx = sx.rem_euclid(n);
-            }
-            if (0..n).contains(&sx) {
-                let s = src[sx as usize];
-                for c in 0..4 {
-                    acc[c] += kw * s[c];
-                }
+        let win = &buf[x..x + k.len()];
+        let mut acc = win[r].map(|v| v * k[r]);
+        for t in 1..=r {
+            let (a, b, kw) = (win[r - t], win[r + t], k[r + t]);
+            for c in 0..4 {
+                acc[c] += kw * (a[c] + b[c]);
             }
         }
         *d = acc;
     }
 }
 
-fn row_box(src: &[Px], dst: &mut [Px], width: usize, wrap: bool) {
-    let r = width as isize / 2;
-    let n = src.len() as isize;
+fn row_box(src: &[Px], dst: &mut [Px], width: usize, wrap: bool, buf: &mut Vec<Px>) {
+    let r = width / 2;
     let inv = 1.0 / width as f32;
+    // `buf[x + r]` is pixel `x`; the window for output `x` is `buf[x ..= x + 2r]`.
+    pad(src, r + 1, wrap, buf);
+    let buf = &buf[1..];
     let mut acc = [0.0f32; 4];
-    // The pixel at `x`: outside the row black, or the row wrapped round.
-    let at = |x: isize| -> Px {
-        if wrap {
-            src[x.rem_euclid(n) as usize]
-        } else if (0..n).contains(&x) {
-            src[x as usize]
-        } else {
-            [0.0; 4]
-        }
-    };
-    for k in -r..r {
-        let s = at(k);
+    for s in &buf[..2 * r] {
         for c in 0..4 {
             acc[c] += s[c];
         }
     }
-    for x in 0..n {
-        let (a, b) = (at(x + r), at(x - r - 1));
+    for (x, d) in dst.iter_mut().enumerate() {
+        let (a, b) = (buf[x + 2 * r], if x > 0 { buf[x - 1] } else { [0.0; 4] });
         for c in 0..4 {
             acc[c] += a[c] - b[c];
         }
-        dst[x as usize] = acc.map(|v| v * inv);
+        *d = acc.map(|v| v * inv);
     }
 }
 
@@ -236,15 +260,15 @@ impl FBlur {
     pub fn across(&self, src: &[Px], s1: &mut [Px], w: usize) {
         let (kind, wrap) = (&self.across.kind, self.wrap);
         par_bands(s1, w, |y0, band| {
-            let mut tmp = vec![[0.0f32; 4]; w];
+            let (mut tmp, mut buf) = (vec![[0.0f32; 4]; w], Vec::new());
             for (r, row) in band.chunks_mut(w).enumerate() {
                 let src = &src[(y0 + r) * w..][..w];
                 match kind {
-                    Kind::Kernel(k) => row_kernel(src, row, k, wrap),
+                    Kind::Kernel(k) => row_kernel(src, row, k, wrap, &mut buf),
                     Kind::Boxes(b) => {
-                        row_box(src, row, b[0], wrap);
-                        row_box(row, &mut tmp, b[1], wrap);
-                        row_box(&tmp, row, b[2], wrap);
+                        row_box(src, row, b[0], wrap, &mut buf);
+                        row_box(row, &mut tmp, b[1], wrap, &mut buf);
+                        row_box(&tmp, row, b[2], wrap, &mut buf);
                     }
                 }
             }

@@ -1,0 +1,4 @@
+# The web build uses WebAssembly SIMD (every current browser has it): the enhanced
+# modes' blurs and warps vectorise, about twice as fast.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

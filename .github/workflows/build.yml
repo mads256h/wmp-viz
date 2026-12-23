@@ -110,7 +110,7 @@ jobs:
       - name: Collect the page
         run: |
           mkdir -p dist
-          cp -r web/index.html web/main.js web/pkg LICENSE dist/
+          cp -r web/index.html web/main.js web/capture.js web/pkg LICENSE dist/
       - uses: actions/upload-artifact@v4
         with:
           name: wmpvis-web

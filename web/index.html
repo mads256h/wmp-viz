@@ -7,25 +7,56 @@
 <style>
   :root { color-scheme: dark; font: 14px system-ui, sans-serif; }
   body { margin: 0; background: #000; color: #ccc; display: grid; grid-template-rows: auto 1fr; height: 100vh; }
-  header { display: flex; gap: .75rem; align-items: center; flex-wrap: wrap; padding: .5rem .75rem; background: #111; }
-  main { display: grid; place-items: center; min-height: 0; }
-  /* WMP blits with COLORONCOLOR (nearest neighbour), so scale without smoothing. */
-  canvas { image-rendering: pixelated; width: 100%; height: 100%; object-fit: contain; }
-  #status { margin-left: auto; opacity: .7; font-variant-numeric: tabular-nums; }
+  header { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; padding: .4rem .75rem; background: #111; }
+  header select[hidden] { display: none; }
+  .group { display: flex; gap: .4rem; align-items: center; }
+  .sep { width: 1px; align-self: stretch; background: #333; }
+  label.unavailable { opacity: .55; text-decoration: line-through; }
+  #player audio { height: 28px; vertical-align: middle; }
+  #source { opacity: .8; max-width: 22rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #stats { margin-left: auto; opacity: .5; font-variant-numeric: tabular-nums; }
+  #stage { position: relative; min-height: 0; min-width: 0; overflow: hidden; background: #000; }
+  /* Original frames are scaled to fit, nearest neighbour as WMP blitted them; enhanced
+     frames are the stage's size in device pixels (1:1), or smaller and scaled smoothly. */
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; image-rendering: pixelated; }
+  canvas.smooth { image-rendering: auto; }
+  #hint { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; gap: .4rem;
+          pointer-events: none; color: #888; }
+  #hint[hidden] { display: none; }
+  kbd { border: 1px solid #444; border-radius: 3px; padding: 0 .3em; font-size: 90%; }
 </style>
 </head>
 <body>
 <header>
-  <select id="vis">
-    <option value="0">Alchemy (skeleton: scheduler only, effects not ported yet)</option>
-    <option value="100">Debug scope</option>
-  </select>
-  <label>Audio file <input id="file" type="file" accept="audio/*"></label>
-  <button id="mic">Use microphone</button>
-  <button id="fullscreen">Fullscreen</button>
-  <span id="status">no audio</span>
+  <div class="group">
+    <select id="vis" title="Visualization (V)"></select>
+    <select id="preset" title="Preset (P)"></select>
+    <select id="res" title="Render size (R)"></select>
+    <label title=""><input id="enhanced" type="checkbox"> Enhanced <kbd>E</kbd></label>
+    <select id="scale" title="Enhanced mode's render scale (Auto: lower when frames are slow)">
+      <option value="auto">Auto</option><option value="1">100%</option>
+      <option value="0.75">75%</option><option value="0.5">50%</option>
+    </select>
+  </div>
+  <div class="sep"></div>
+  <div class="group">
+    <label>Audio file <input id="file" type="file" accept="audio/*"></label>
+    <button id="mic">Microphone</button>
+    <button id="share" title="Share a browser tab (or the screen) with its audio">Tab / system audio</button>
+    <span id="player"></span>
+    <span id="source">no audio</span>
+  </div>
+  <button id="fullscreen" title="Fullscreen (F, or double click)">Fullscreen</button>
+  <span id="stats"></span>
 </header>
-<main><canvas id="canvas" width="384" height="288"></canvas></main>
+<main id="stage">
+  <canvas id="canvas" width="384" height="288"></canvas>
+  <div id="hint">
+    <div>Choose an audio source: a file, the microphone, or a tab's audio.</div>
+    <div><kbd>V</kbd> visualization · <kbd>P</kbd> preset · <kbd>R</kbd> render size ·
+      <kbd>E</kbd> enhanced · <kbd>F</kbd> fullscreen</div>
+  </div>
+</main>
 <script type="module" src="main.js"></script>
 </body>
 </html>

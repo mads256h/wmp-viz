@@ -21,7 +21,7 @@
 
 use crate::Surface;
 use crate::wmp::fblur::{FBlur, Finish, Px};
-use crate::wmp::hires::{Hi, par_bands};
+use crate::wmp::hires::{Hi, par_bands, threads};
 use crate::x87::fcos;
 
 fn lanes(c: u32) -> Px {
@@ -55,6 +55,12 @@ pub struct AlchemyHi {
     /// Per native pixel, the colour of the segment that covers it most (the
     /// coverage goes in the alpha lane).
     col: Vec<u32>,
+    /// The shift's working data, kept between frames: each logical pixel's
+    /// displacement, whether its cell straddles a seam, and each native column's
+    /// logical cell.
+    disp: Vec<[f32; 2]>,
+    seam: Vec<bool>,
+    cols: Vec<(f64, usize, usize, f32)>,
     pub out: Surface,
 }
 
@@ -72,6 +78,9 @@ impl AlchemyHi {
             // row, the first column's left one the row before's last pixel.
             blur: FBlur::new(0.375 * hi.kx * hi.kx, 0.375 * hi.ky * hi.ky, true),
             segs: Vec::new(),
+            disp: Vec::new(),
+            seam: Vec::new(),
+            cols: Vec::new(),
             col: vec![0; n],
             out: Surface::new(hi.nw as usize, hi.nh as usize),
         }
@@ -113,16 +122,38 @@ impl AlchemyHi {
         if table.len() != lw * lh {
             return;
         }
-        let disp = |x: usize, y: usize| {
-            let i = y * lw + x;
-            let t = table[i] as usize;
-            [(t % lw) as f32 - x as f32, (t / lw) as f32 - y as f32]
-        };
         let cell = |p: f64, n: usize| {
             let p = p.clamp(0.0, (n - 1) as f64);
             let i = (p as usize).min(n - 1);
             (i, (i + 1).min(n - 1), (p - i as f64) as f32)
         };
+        // Each logical pixel's displacement, then whether the cell from it to its
+        // right and lower neighbours straddles a seam (neighbours more than 1.5 apart).
+        self.disp.clear();
+        self.disp.extend(table.iter().enumerate().map(|(i, &t)| {
+            let (x, y, t) = (i % lw, i / lw, t as usize);
+            [(t % lw) as f32 - x as f32, (t / lw) as f32 - y as f32]
+        }));
+        let disp = &self.disp;
+        self.seam.clear();
+        self.seam.extend((0..lw * lh).map(|i| {
+            let (x, y) = (i % lw, i / lw);
+            let (xb, yb) = ((x + 1).min(lw - 1), (y + 1).min(lh - 1));
+            let q = [disp[i], disp[y * lw + xb], disp[yb * lw + x], disp[yb * lw + xb]];
+            let spread = |c: usize| {
+                let (lo, hi) = q.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(v[c]), h.max(v[c])));
+                hi - lo
+            };
+            spread(0).max(spread(1)) > 1.5
+        }));
+        let seam = &self.seam;
+        self.cols.clear();
+        self.cols.extend((0..w).map(|nx| {
+            let lx = hi.lx(nx as i32);
+            let (xa, xb, fx) = cell(lx, lw);
+            (lx, xa, xb, fx)
+        }));
+        let cols = &self.cols;
         let src = &self.cur;
         let sample = |x: f64, y: f64| -> Px {
             let [nx, ny] = hi.native(x, y);
@@ -153,15 +184,11 @@ impl AlchemyHi {
                     continue;
                 }
                 let (ya, yb, fy) = cell(ly, lh);
-                for (nx, d) in row.iter_mut().enumerate() {
-                    let lx = hi.lx(nx as i32);
-                    let (xa, xb, fx) = cell(lx, lw);
-                    let q = [disp(xa, ya), disp(xb, ya), disp(xa, yb), disp(xb, yb)];
-                    let spread = |c: usize| {
-                        let (lo, hi) = q.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(v[c]), h.max(v[c])));
-                        hi - lo
-                    };
-                    let [dx, dy] = if spread(0).max(spread(1)) > 1.5 {
+                let (ra, rb) = (&disp[ya * lw..][..lw], &disp[yb * lw..][..lw]);
+                let seam_row = &seam[ya * lw..][..lw];
+                for (d, &(lx, xa, xb, fx)) in row.iter_mut().zip(cols) {
+                    let q = [ra[xa], ra[xb], rb[xa], rb[xb]];
+                    let [dx, dy] = if seam_row[xa] {
                         q[(fx >= 0.5) as usize + 2 * (fy >= 0.5) as usize]
                     } else {
                         let lerp =
@@ -208,10 +235,7 @@ impl AlchemyHi {
         let cur = &mut self.cur;
         let bands: Vec<(usize, &mut [Px], &mut [u32])> = {
             let h = hi.nh as usize;
-            #[cfg(not(target_arch = "wasm32"))]
-            let n = std::thread::available_parallelism().map_or(1, |n| n.get()).min(12).min(h / 32).max(1);
-            #[cfg(target_arch = "wasm32")]
-            let n = 1;
+            let n = threads(h);
             let per = h.div_ceil(n) * w;
             cur.chunks_mut(per).zip(col.chunks_mut(per)).enumerate().map(|(i, (p, c))| (i * per / w, p, c)).collect()
         };
