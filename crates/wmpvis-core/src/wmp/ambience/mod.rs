@@ -1088,6 +1088,7 @@ impl Ambience {
     }
 
     fn present(&mut self, fill: bool) {
+        let _t = crate::profile::span("present");
         if let Some(hi) = self.hi {
             return self.present_hi(fill, hi);
         }

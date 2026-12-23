@@ -175,6 +175,7 @@ impl Spikes {
     /// pixels, `k = min(w/384, h/288)`) at full precision, and the rays offset by
     /// half a step, so mono draws both horizontal rays and stereo leaves no gap.
     fn render_enhanced(&mut self, levels: &TimedLevel, skip: bool, out: &mut Surface) {
+        let _t = crate::profile::span("rays (anti-aliased)");
         let (w, h) = (out.width() as i32, out.height() as i32);
         let (cx, cy, m) = (w as f64 / 2.0, h as f64 / 2.0, w.min(h) as f64);
         let k = (w as f64 / REFERENCE.0).min(h as f64 / REFERENCE.1);

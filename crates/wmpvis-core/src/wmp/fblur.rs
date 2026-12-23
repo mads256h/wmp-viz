@@ -258,6 +258,7 @@ impl FBlur {
 
     /// `src` blurred across into `s1`; rows `w` long.
     pub fn across(&self, src: &[Px], s1: &mut [Px], w: usize) {
+        let _t = crate::profile::span("fblur across");
         let (kind, wrap) = (&self.across.kind, self.wrap);
         par_bands(s1, w, |y0, band| {
             let (mut tmp, mut buf) = (vec![[0.0f32; 4]; w], Vec::new());
@@ -277,6 +278,7 @@ impl FBlur {
 
     /// `s1` blurred down into `dst`, each channel finished by `finish`.
     pub fn down(&self, s1: &[Px], dst: &mut [Px], w: usize, h: usize, finish: Finish) {
+        let _t = crate::profile::span("fblur down");
         let (down, wrap) = (&self.down, self.wrap);
         par_bands(dst, w, |y0, band| {
             let y1 = y0 + band.len() / w;

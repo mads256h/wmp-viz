@@ -59,6 +59,7 @@ impl Ambience {
     }
 
     pub(super) fn set_map(&mut self, i: usize, m: Map) {
+        let _t = crate::profile::span("map build");
         match self.hi {
             Some(hi) => {
                 // The original's map on the logical surface (scales from the

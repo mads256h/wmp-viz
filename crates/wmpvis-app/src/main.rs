@@ -173,6 +173,34 @@ struct App {
     next_tick: Instant,
     gfx: Option<Gfx>,
     last_click: Option<Instant>,
+    /// Render and present times over the current second, for the title.
+    render_ms: Timing,
+    present_ms: Timing,
+    /// The last second's, as shown.
+    timing: String,
+}
+
+/// Frame times collected over a second: mean and worst.
+#[derive(Default)]
+struct Timing {
+    sum: f64,
+    max: f64,
+    n: u32,
+}
+
+impl Timing {
+    fn add(&mut self, since: Instant) {
+        let ms = since.elapsed().as_secs_f64() * 1e3;
+        self.sum += ms;
+        self.max = self.max.max(ms);
+        self.n += 1;
+    }
+
+    /// "mean (max)" in ms, and starts over.
+    fn take(&mut self) -> String {
+        let t = std::mem::take(self);
+        if t.n == 0 { "–".into() } else { format!("{:.1} ms (max {:.1})", t.sum / t.n as f64, t.max) }
+    }
 }
 
 impl App {
@@ -218,6 +246,9 @@ impl App {
             next_tick: Instant::now(),
             gfx: None,
             last_click: None,
+            render_ms: Timing::default(),
+            present_ms: Timing::default(),
+            timing: String::new(),
             options,
         }
     }
@@ -238,7 +269,7 @@ impl App {
             (true, false) => " [enhanced: not available, original shown]",
             _ => "",
         };
-        format!("{}{}{size}{mode} — {source}", self.vis.title(), preset.unwrap_or_default())
+        format!("{}{}{size}{mode} — {source}{}", self.vis.title(), preset.unwrap_or_default(), self.timing)
     }
 
     /// One render step at the fixed frame rate.
@@ -269,7 +300,9 @@ impl App {
             let size = g.window.inner_size();
             self.vis.resize(size.width as usize, size.height as usize);
         }
+        let t0 = Instant::now();
         self.vis.render(&self.levels);
+        self.render_ms.add(t0);
         self.vis.idle();
         self.frame += 1;
     }
@@ -353,11 +386,13 @@ impl App {
                 return;
             }
         };
+        let t0 = Instant::now();
         let zoom = if self.options.bass_bounce { self.vis.zoom_rect() } else { None };
         g.scaler.blit(self.vis.frame(), zoom, &mut buf, w.get() as usize, h.get() as usize);
         if let Err(e) = buf.present() {
             eprintln!("present: {e}");
         }
+        self.present_ms.add(t0);
     }
 }
 
@@ -440,6 +475,8 @@ impl ApplicationHandler for App {
                 self.next_tick = now + self.period;
             }
             if self.frame.is_multiple_of((self.options.fps as u64).max(1)) {
+                let (r, p) = (self.render_ms.take(), self.present_ms.take());
+                self.timing = format!(" — render {r}, present {p}");
                 self.update_title();
                 if self.options.verbose {
                     self.print_stats();
