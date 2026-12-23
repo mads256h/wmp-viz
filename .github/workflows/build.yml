@@ -94,8 +94,15 @@ jobs:
           key: test
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+        # mesa-vulkan-drivers: lavapipe, a Vulkan device on the CPU for the GPU
+        # presenter's exactness test (crates/wmpvis-gpu/tests/exact.rs).
+        run: >
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends
+          libasound2-dev pkg-config mesa-vulkan-drivers libvulkan1
       - run: cargo test --release --locked --workspace
+        env:
+          # Linux has lavapipe, so the GPU test must run there, not skip.
+          WMPVIS_REQUIRE_GPU: ${{ runner.os == 'Linux' && '1' || '' }}
 
   # Render timings on a GitHub runner: a few server vCPUs, much slower per core than a
   # desktop, so closer to an ordinary machine (docs/optimization-plan.md). In the job
@@ -136,10 +143,17 @@ jobs:
         with:
           key: wasm
       - run: web/build.sh
+      # The page's WebGL2 presenter against the module's CPU reference, in headless
+      # Chromium (WebGL by SwiftShader).
+      - name: Check the page's pixels
+        run: |
+          python3 -m pip install --user playwright
+          python3 -m playwright install --with-deps chromium
+          python3 web/perf.py --check
       - name: Collect the page
         run: |
           mkdir -p dist
-          cp -r web/index.html web/main.js web/capture.js web/pkg LICENSE dist/
+          cp -r web/index.html web/main.js web/present.js web/capture.js web/pkg LICENSE dist/
       - uses: actions/upload-artifact@v4
         with:
           name: wmpvis-web

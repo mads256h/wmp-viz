@@ -13,6 +13,8 @@ path = "src/main.rs"
 [dependencies]
 wmpvis-core = { path = "../wmpvis-core" }
 winit = "0.30"
+wgpu = "31"
+wmpvis-gpu = { path = "../wmpvis-gpu" }
 softbuffer = "0.4"
 
 # Audio capture goes through cpal on every platform. Capturing what is playing

@@ -21,9 +21,12 @@
         "aarch64-linux"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
-      # Loaded with dlopen by winit (the desktop app's window): Wayland first, X11 as fallback.
+      # Loaded with dlopen by winit (the desktop app's window): Wayland first, X11 as fallback;
+      # and by wgpu (its GPU presentation): the Vulkan loader, or OpenGL/EGL.
       appRuntimeLibs =
         pkgs: with pkgs; [
+          vulkan-loader
+          libGL
           wayland
           libxkbcommon
           libx11

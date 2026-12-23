@@ -6,6 +6,11 @@ per frame, from the page's `window.wmpvisPerf`.
     web/build.sh
     python3 web/perf.py [--size 1920x1080] [--throttle 1,4,6] [--seconds 6] [--vis battery,...]
                         [--original] [--markdown]
+    python3 web/perf.py --check [--vis ...]
+
+--check instead compares the canvas's pixels (the WebGL2 presenter, web/present.js)
+with the module's CPU reference, for every visualization in both modes at a few odd
+window sizes, and exits 1 if any differ.
 
 Needs Python Playwright with a Chromium (on NixOS: python3.withPackages (p: [p.playwright])
 with PLAYWRIGHT_BROWSERS_PATH set to playwright-driver.browsers). The page is served from
@@ -46,7 +51,10 @@ def main():
     ap.add_argument("--vis", default=",".join(KINDS))
     ap.add_argument("--original", action="store_true", help="original mode instead of enhanced")
     ap.add_argument("--markdown", action="store_true")
+    ap.add_argument("--check", action="store_true", help="compare the canvas with the CPU reference")
     a = ap.parse_args()
+    if a.check:
+        raise SystemExit(check(a.vis.split(",")))
     w, h = (int(v) for v in a.size.split("x"))
     httpd = serve()
     port = httpd.server_address[1]
@@ -92,6 +100,45 @@ def main():
                 f"{vis:<10} {mode:<8} {k:g}× slower: {f['width']}x{f['height']}  {f['fps']:3d} fps  "
                 f"render {f['renderMs']:6.1f} ms  draw {f['drawMs']:5.1f} ms  worst {f['worstMs']:6.1f} ms"
             )
+
+
+# Viewports in CSS pixels at device scale 1 (the stage is at least 520 wide, and 32 px
+# shorter at these widths, 60 for Battery's extra control): odd sizes, letterboxing on
+# either side, and stages 287-289 high for the one-pixel stretches of 384x288 frames.
+CHECK_SIZES = [(1397, 1100), (1000, 319), (1000, 320), (1000, 321), (1000, 347), (1000, 348), (1000, 349), (1000, 350),
+               (1920, 1080), (300, 600)]
+
+
+def check(kinds):
+    httpd = serve()
+    port = httpd.server_address[1]
+    failed = 0
+    with sync_playwright() as p:
+        browser = p.chromium.launch(args=["--mute-audio", "--use-fake-device-for-media-stream",
+                                          "--use-fake-ui-for-media-stream"])
+        for vis in kinds:
+            for enhanced in ("", "&enhanced=1&scale=1", "&enhanced=1&scale=0.5"):
+                for w, h in CHECK_SIZES:
+                    page = browser.new_page(viewport={"width": w, "height": h})
+                    page.goto(f"http://127.0.0.1:{port}/?vis={vis}{enhanced}&source=mic&seed=7")
+                    page.wait_for_timeout(1500)
+                    r = page.evaluate("window.wmpvisCheck()")
+                    page.close()
+                    mode = enhanced.replace("&", " ").strip() or "original"
+                    if r.get("presenter") != "webgl2":
+                        print(f"{vis} {mode} {w}x{h}: no WebGL2 ({r})")
+                        failed += 1
+                        continue
+                    # A smoothly scaled frame has no exact reference.
+                    ok = r["smooth"] or r["bad"] == 0
+                    failed += not ok
+                    print(f"{vis:<10} {mode:<22} canvas {r['canvas'][0]}x{r['canvas'][1]} frame "
+                          f"{r['frame'][0]}x{r['frame'][1]}: "
+                          + ("smooth (not compared)" if r["smooth"] else "identical" if ok
+                             else f"{r['bad']} pixels differ, first {r['first']}"))
+        browser.close()
+    httpd.shutdown()
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

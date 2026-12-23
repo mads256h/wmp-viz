@@ -8,9 +8,12 @@
 //!    `wmpvis_set_vis(h, kind, seed, preset)`, `wmpvis_resize(h, w, h)`
 //! 2. as audio arrives: write interleaved f32 samples to
 //!    `wmpvis_audio_ptr(h, n)` and call `wmpvis_push_audio(h, n)`
-//! 3. each frame: `wmpvis_render(h, state)`, then read
-//!    `wmpvis_frame_width(h) * wmpvis_frame_height(h) * 4` RGBA bytes from
-//!    `wmpvis_frame_ptr(h)`
+//! 3. each frame: `wmpvis_render(h, state)`; then the page draws it with WebGL2:
+//!    the frame's own pixels (`wmpvis_pixels_ptr`, `wmpvis_frame_width` ×
+//!    `wmpvis_frame_height` × 4 bytes, B G R X) and where they go in the canvas
+//!    (`wmpvis_layout`), XP's `StretchBlt` pick computed in the shader. Without
+//!    WebGL2, `wmpvis_shown_rgba` lays the frame out on the CPU (the same pixels; the
+//!    page's test compares the two) and `wmpvis_frame_rgba` gives it as it is.
 //!
 //! Text (titles, preset names) is returned as a length, the UTF-8 bytes at
 //! `wmpvis_text_ptr(h)`. Any call may grow the memory: views of it must be made
@@ -18,7 +21,8 @@
 
 use wmpvis_core::catalog::Kind;
 use wmpvis_core::live::LiveAnalyzer;
-use wmpvis_core::{PlayState, Surface, TimedLevel, Visualization, gdi};
+use wmpvis_core::present::{Layout, blit};
+use wmpvis_core::{PlayState, TimedLevel, Visualization};
 
 pub struct Session {
     vis: Box<dyn Visualization>,
@@ -28,11 +32,10 @@ pub struct Session {
     /// The window size, kept across visualizations.
     size: (usize, usize),
     audio: Vec<f32>,
-    /// The frame as shown: original-mode frames of a fixed size stretched (as XP's
-    /// StretchBlt) to the largest rectangle of their shape in the window.
-    shown: Surface,
-    shown_size: (usize, usize),
+    /// The frame laid out in a window on the CPU (the fallback and the reference).
+    shown: Vec<u32>,
     rgba: Vec<u8>,
+    layout: [u32; 12],
     text: Vec<u8>,
 }
 
@@ -50,9 +53,9 @@ impl Session {
             enhanced: false,
             size: (384, 288),
             audio: Vec::new(),
-            shown: Surface::new(1, 1),
-            shown_size: (384, 288),
+            shown: Vec::new(),
             rgba: Vec::new(),
+            layout: [0; 12],
             text: Vec::new(),
         }
     }
@@ -98,29 +101,39 @@ impl Session {
         };
         self.vis.render(&levels);
         self.vis.idle();
+    }
+
+    /// Where the frame goes in a `ww`×`wh` window: original frames as the original put
+    /// them (letterboxed, XP's pick); enhanced ones over the whole window (they are
+    /// its size, or made smaller to save time and then scaled up smoothly).
+    pub fn layout(&self, ww: usize, wh: usize) -> (Layout, bool) {
         let f = self.vis.frame();
         let (fw, fh) = (f.width(), f.height());
-        let (ww, wh) = self.size;
-        // Enhanced frames are drawn for the window (the page scales them if they were
-        // made smaller); original ones of another size are stretched here as WMP did.
-        let (dw, dh) = if self.vis.enhanced() || (fw, fh) == (ww, wh) {
-            (fw, fh)
-        } else if ww * fh <= wh * fw {
-            (ww, (ww * fh / fw).max(1))
-        } else {
-            ((wh * fw / fh).max(1), wh)
-        };
-        self.shown_size = (dw, dh);
-        self.rgba.resize(dw * dh * 4, 0);
-        if (dw, dh) == (fw, fh) {
-            f.write_rgba(&mut self.rgba);
-        } else {
-            if (self.shown.width(), self.shown.height()) != (dw, dh) {
-                self.shown = Surface::new(dw, dh);
-            }
-            gdi::stretch_blt(f, [0, 0, fw, fh], self.shown.pixels_mut(), dw, dh);
-            self.shown.write_rgba(&mut self.rgba);
+        let mut l = Layout::new(fw, fh, ww, wh, None);
+        let smooth = self.vis.enhanced() && (fw, fh) != (ww, wh);
+        if self.vis.enhanced() {
+            l.crop = [0, 0, fw as u32, fh as u32];
+            l.rect = [0, 0, ww as u32, wh as u32];
         }
+        (l, smooth)
+    }
+
+    /// The frame laid out in a `ww`×`wh` window on the CPU, as RGBA.
+    pub fn shown_rgba(&mut self, ww: usize, wh: usize) {
+        let (l, _) = self.layout(ww, wh);
+        self.shown.resize(ww * wh, 0);
+        blit(self.vis.frame(), &l, &mut self.shown);
+        self.rgba.resize(ww * wh * 4, 0);
+        for (o, &p) in self.rgba.as_chunks_mut::<4>().0.iter_mut().zip(&self.shown) {
+            *o = [(p >> 16) as u8, (p >> 8) as u8, p as u8, 0xff];
+        }
+    }
+
+    /// The frame as it is, as RGBA.
+    pub fn frame_rgba(&mut self) {
+        let f = self.vis.frame();
+        self.rgba.resize(f.width() * f.height() * 4, 0);
+        f.write_rgba(&mut self.rgba);
     }
 
     fn set_text(&mut self, s: &str) -> u32 {
@@ -320,26 +333,78 @@ pub unsafe extern "C" fn wmpvis_enhanced(h: *mut Session) -> bool {
     unsafe { session(h) }.vis.enhanced()
 }
 
-/// The last frame as RGBA. Valid until the next call.
+/// The last frame's own pixels: `wmpvis_frame_width` × `wmpvis_frame_height`
+/// little-endian `0x00RRGGBB`, i.e. bytes B G R X. Valid until the next render.
 /// # Safety
 /// As for [`wmpvis_text_ptr`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn wmpvis_frame_ptr(h: *mut Session) -> *const u8 {
-    unsafe { session(h) }.rgba.as_ptr()
+pub unsafe extern "C" fn wmpvis_pixels_ptr(h: *mut Session) -> *const u32 {
+    unsafe { session(h) }.vis.frame().pixels().as_ptr()
 }
 
 /// # Safety
 /// As for [`wmpvis_text_ptr`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wmpvis_frame_width(h: *mut Session) -> u32 {
-    unsafe { session(h) }.shown_size.0 as u32
+    unsafe { session(h) }.vis.frame().width() as u32
 }
 
 /// # Safety
 /// As for [`wmpvis_text_ptr`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wmpvis_frame_height(h: *mut Session) -> u32 {
-    unsafe { session(h) }.shown_size.1 as u32
+    unsafe { session(h) }.vis.frame().height() as u32
+}
+
+/// Where the last frame goes in a `width`×`height` canvas, for the page's shader:
+/// 12 u32 at the returned pointer: crop (left, top, width, height) in the frame, the
+/// rectangle (x, y, width, height) it fills in the canvas (black around it), frame
+/// width and height, and 1 if it is to be scaled smoothly (an enhanced frame
+/// rendered smaller), else 0 (XP's `StretchBlt` pick); then 0.
+/// # Safety
+/// As for [`wmpvis_text_ptr`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wmpvis_layout(h: *mut Session, width: u32, height: u32) -> *const u32 {
+    let s = unsafe { session(h) };
+    let (l, smooth) = s.layout(width as usize, height as usize);
+    s.layout = [
+        l.crop[0],
+        l.crop[1],
+        l.crop[2],
+        l.crop[3],
+        l.rect[0],
+        l.rect[1],
+        l.rect[2],
+        l.rect[3],
+        l.src[0],
+        l.src[1],
+        smooth as u32,
+        0,
+    ];
+    s.layout.as_ptr()
+}
+
+/// The last frame laid out in a `width`×`height` canvas on the CPU, as RGBA: what
+/// the page's shader draws, without WebGL2 (smooth scaling aside: a frame to be
+/// scaled smoothly is picked as XP did it here). Valid until the next call.
+/// # Safety
+/// As for [`wmpvis_text_ptr`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wmpvis_shown_rgba(h: *mut Session, width: u32, height: u32) -> *const u8 {
+    let s = unsafe { session(h) };
+    s.shown_rgba(width as usize, height as usize);
+    s.rgba.as_ptr()
+}
+
+/// The last frame as it is, as RGBA (`wmpvis_frame_width` × `wmpvis_frame_height`).
+/// Valid until the next call.
+/// # Safety
+/// As for [`wmpvis_text_ptr`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wmpvis_frame_rgba(h: *mut Session) -> *const u8 {
+    let s = unsafe { session(h) };
+    s.frame_rgba();
+    s.rgba.as_ptr()
 }
 
 #[cfg(test)]
@@ -362,10 +427,12 @@ mod tests {
                     s.live.as_mut().unwrap().push(c);
                     s.render(PlayState::Playing);
                 }
-                let (w, h) = s.shown_size;
-                assert_eq!(s.rgba.len(), w * h * 4);
+                let (l, _) = s.layout(320 + 40 * i, 200);
+                let [_, _, w, h] = l.rect;
                 // Fixed-size original frames are stretched to the window's width or height.
-                assert!(w == 320 + 40 * i || h == 200, "{w}x{h}");
+                assert!(w == 320 + 40 * i as u32 || h == 200, "{w}x{h}");
+                s.shown_rgba(320 + 40 * i, 200);
+                assert_eq!(s.rgba.len(), (320 + 40 * i) * 200 * 4);
             }
         }
     }

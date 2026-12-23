@@ -1,14 +1,16 @@
 //! `wmpvis`: plays the visualizations to whatever audio the system is playing.
 //!
-//! Platform-neutral by construction: winit for the window and input, softbuffer
-//! to put the CPU-rendered frame on screen, cpal for audio. The only
+//! Platform-neutral by construction: winit for the window and input, the GPU
+//! (`wgpu`, `gpu.rs`) to put the frame on screen, or softbuffer where there is no
+//! usable GPU (`present.rs`; both pick the same pixels), cpal for audio. The only
 //! platform-specific code is choosing the loopback device (`capture.rs`).
 
 mod capture;
+mod gpu;
 mod present;
 
 use std::num::NonZeroU32;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use capture::{Capture, Source};
@@ -48,6 +50,8 @@ usage: wmpvis [options]
   --mic             capture the default input device instead of what is playing
   --device TEXT     capture the first input device whose name or id contains TEXT
   --list-devices    list input devices and exit
+  --cpu-present     draw the window on the CPU (softbuffer) instead of the GPU (WGPU_POWER_PREF=low
+                    picks an integrated GPU, WGPU_BACKEND a backend: vulkan, metal, dx12, gl)
   --verbose         print audio statistics once per second
 
 keys: V next visualization, P next preset, R next render size (Battery), E enhanced mode, F / F11 / double click fullscreen, Esc leave fullscreen, Q quit";
@@ -87,6 +91,7 @@ struct Options {
     fps: f64,
     source: Source,
     verbose: bool,
+    cpu_present: bool,
 }
 
 fn parse_args() -> Result<Option<Options>, String> {
@@ -102,6 +107,7 @@ fn parse_args() -> Result<Option<Options>, String> {
         fps: 30.0,
         source: Source::Playback,
         verbose: false,
+        cpu_present: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -128,6 +134,7 @@ fn parse_args() -> Result<Option<Options>, String> {
             "--fps" => o.fps = value()?.parse().ok().filter(|f: &f64| *f > 0.0).ok_or("bad --fps")?,
             "--mic" => o.source = Source::DefaultInput,
             "--verbose" => o.verbose = true,
+            "--cpu-present" => o.cpu_present = true,
             "--device" => o.source = Source::Named(value()?),
             "--list-devices" => {
                 capture::list_devices()?;
@@ -149,9 +156,14 @@ fn time_seed() -> u32 {
 
 /// What exists only while there is a window.
 struct Gfx {
-    window: Rc<Window>,
-    surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
-    scaler: present::Scaler,
+    window: Arc<Window>,
+    screen: Screen,
+}
+
+/// How frames reach the window.
+enum Screen {
+    Gpu(Box<gpu::Gpu>),
+    Cpu { surface: softbuffer::Surface<Arc<Window>, Arc<Window>>, scaler: present::Scaler },
 }
 
 struct App {
@@ -374,23 +386,30 @@ impl App {
     fn redraw(&mut self) {
         let Some(g) = &mut self.gfx else { return };
         let size = g.window.inner_size();
-        let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
-        if let Err(e) = g.surface.resize(w, h) {
-            eprintln!("resize: {e}");
-            return;
-        }
-        let mut buf = match g.surface.buffer_mut() {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("buffer: {e}");
-                return;
-            }
-        };
         let t0 = Instant::now();
         let zoom = if self.options.bass_bounce { self.vis.zoom_rect() } else { None };
-        g.scaler.blit(self.vis.frame(), zoom, &mut buf, w.get() as usize, h.get() as usize);
-        if let Err(e) = buf.present() {
-            eprintln!("present: {e}");
+        match &mut g.screen {
+            Screen::Gpu(gpu) => gpu.draw(self.vis.frame(), self.frame, (size.width, size.height), zoom),
+            Screen::Cpu { surface, scaler } => {
+                let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
+                    return;
+                };
+                if let Err(e) = surface.resize(w, h) {
+                    eprintln!("resize: {e}");
+                    return;
+                }
+                let mut buf = match surface.buffer_mut() {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("buffer: {e}");
+                        return;
+                    }
+                };
+                scaler.blit(self.vis.frame(), zoom, &mut buf, w.get() as usize, h.get() as usize);
+                if let Err(e) = buf.present() {
+                    eprintln!("present: {e}");
+                }
+            }
         }
         self.present_ms.add(t0);
     }
@@ -406,17 +425,30 @@ impl ApplicationHandler for App {
             .with_title(self.title())
             .with_inner_size(winit::dpi::LogicalSize::new(f.width() as f64 * 2.0, f.height() as f64 * 2.0));
         let window = match event_loop.create_window(attrs) {
-            Ok(w) => Rc::new(w),
+            Ok(w) => Arc::new(w),
             Err(e) => {
                 eprintln!("cannot create a window: {e}");
                 event_loop.exit();
                 return;
             }
         };
+        if !self.options.cpu_present {
+            match gpu::Gpu::new(event_loop, window.clone()) {
+                Ok(g) => {
+                    eprintln!("drawing with the GPU: {}", g.adapter);
+                    self.gfx = Some(Gfx { window, screen: Screen::Gpu(Box::new(g)) });
+                    self.next_tick = Instant::now();
+                    return;
+                }
+                Err(e) => eprintln!("no GPU ({e}): drawing on the CPU"),
+            }
+        }
         let surface =
             softbuffer::Context::new(window.clone()).and_then(|ctx| softbuffer::Surface::new(&ctx, window.clone()));
         match surface {
-            Ok(surface) => self.gfx = Some(Gfx { window, surface, scaler: present::Scaler::default() }),
+            Ok(surface) => {
+                self.gfx = Some(Gfx { window, screen: Screen::Cpu { surface, scaler: present::Scaler::default() } })
+            }
             Err(e) => {
                 eprintln!("cannot draw to the window: {e}");
                 event_loop.exit();
@@ -429,6 +461,12 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::RedrawRequested => self.redraw(),
+            // Lay the same frame out again at once rather than at the next step.
+            WindowEvent::Resized(_) => {
+                if let Some(g) = &self.gfx {
+                    g.window.request_redraw();
+                }
+            }
             WindowEvent::KeyboardInput {
                 event: KeyEvent { state: ElementState::Pressed, logical_key, .. }, ..
             } => match logical_key {
