@@ -15,6 +15,7 @@ pub mod superstar;
 pub mod wave;
 pub mod wonderwave;
 
+use crate::pace::Pace;
 use crate::wmp::hires::Hi;
 use crate::{MsvcRand, PlayState, Rand, Surface, TimedLevel, Visualization};
 use effect::Effect;
@@ -46,6 +47,8 @@ pub struct Alchemy {
     window: (usize, usize),
     /// Enhanced mode records its passes for the GPU (`record`).
     record: bool,
+    /// Smooth motion ([`Visualization::set_step`]).
+    pace: Pace,
 }
 
 impl Alchemy {
@@ -70,6 +73,7 @@ impl Alchemy {
             enhanced: false,
             window: (0, 0),
             record: false,
+            pace: Pace::default(),
         }
     }
 
@@ -113,10 +117,20 @@ impl Visualization for Alchemy {
         if levels.state != PlayState::Playing {
             return;
         }
-        self.render_data.set_levels(levels);
-        self.schedule.render(&mut self.effects, &mut self.render_data, &mut self.rng);
-        self.render_data.size_changed = false;
+        // Smooth motion: the original's frames once a frame of time, the picture
+        // shown flowing on between them (`hi`).
+        let smooth = self.enhanced && self.pace.smooth();
+        let frames = if smooth { self.pace.tick() } else { 1 };
+        for _ in 0..frames {
+            if let Some(h) = self.render_data.hi.as_deref_mut() {
+                h.begin_frame();
+            }
+            self.render_data.set_levels(levels);
+            self.schedule.render(&mut self.effects, &mut self.render_data, &mut self.rng);
+            self.render_data.size_changed = false;
+        }
         if let Some(h) = self.render_data.hi.as_deref_mut() {
+            h.set_view(if smooth { self.pace.frac() } else { 0.0 });
             h.present();
         }
     }
@@ -171,6 +185,11 @@ impl Visualization for Alchemy {
 
     fn enhanced(&self) -> bool {
         self.enhanced
+    }
+
+    fn set_step(&mut self, step: f64) -> bool {
+        self.pace.set(step);
+        true
     }
 }
 

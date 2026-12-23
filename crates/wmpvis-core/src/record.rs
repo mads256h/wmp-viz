@@ -33,8 +33,11 @@ pub enum Pass {
     /// the order drawn), each pixel's starting at an index in `Script::runs[runs]`.
     Writes { writes: Range<usize>, runs: Range<usize> },
     /// Every pixel from its position in the map (`wmp::hires::remap`); during a
-    /// transition, `t` (1/65536) of the way from the old map's position.
-    Remap { map: Map, old: Option<(Map, u32)> },
+    /// transition, `t` (1/65536) of the way from the old map's position. With a
+    /// `view` (`[part, jump]`, `wmp::hires::Flow`) only that part of the way, into
+    /// the other picture, which [`Present::Indexed`]'s `view` shows; the picture
+    /// stays.
+    Remap { map: Map, old: Option<(Map, u32)>, view: Option<[i32; 2]> },
     /// The blur (`wmp::hires::Blur`): across with `kh`, down with `kv` (1/4096 each,
     /// odd lengths), the sum plus 0.1 rounded down through `ring`; the edges wrap or
     /// repeat.
@@ -65,7 +68,8 @@ pub enum Pass {
     /// Picture `dst` from `src` at each pixel's map position (1/256 pixel), between
     /// pixels (as [`Pass::CSample`]); the first `top_rows` rows instead the average
     /// of `src` at the two `top` positions (Alchemy's shift).
-    CRemap { src: u8, dst: u8, map: Map, top: [[i32; 2]; 2], top_rows: u32 },
+    /// `part` (with `jump`) as `alchemy::hi::Flow` says; 0 remaps wholly.
+    CRemap { src: u8, dst: u8, map: Map, top: [[i32; 2]; 2], top_rows: u32, part: u32, jump: i32 },
 }
 
 /// A bar a column, blended by its coverage of each pixel, in a colour from `c0`
@@ -314,6 +318,8 @@ pub enum Present {
         fill: Option<u32>,
         /// The picture is bottom-up (its first row is the frame's last).
         flip: bool,
+        /// The view a [`Pass::Remap`] made instead.
+        view: bool,
     },
     /// Colour picture `pic`, each channel rounded to a level; or black.
     Colour { pic: u8, flip: bool, black: bool },
@@ -649,9 +655,10 @@ impl Canvas for Rec<'_> {
 /// into 1).
 #[doc(hidden)]
 pub fn remap_now(pic: &[[u16; 4]], w: usize, h: usize, pass: &Pass) -> Vec<[u16; 4]> {
-    let Pass::CRemap { map, top, top_rows, .. } = pass else { panic!("a remap") };
+    let Pass::CRemap { map, top, top_rows, part, jump, .. } = pass else { panic!("a remap") };
     let mut out = vec![[0; 4]; w * h];
-    crate::alchemy::hi::remap(pic, &mut out, w, h, map, *top, *top_rows as usize);
+    let flow = crate::wmp::hires::Flow { part: *part, jump: *jump };
+    crate::alchemy::hi::remap(pic, &mut out, w, h, map, *top, *top_rows as usize, flow);
     out
 }
 

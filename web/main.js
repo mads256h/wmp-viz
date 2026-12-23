@@ -4,13 +4,59 @@
 //
 // URL parameters (kept up to date, so a reload keeps the settings): vis (alchemy,
 // bars, spikes, particle, plenoptic, ambience, battery, scope), preset, res (Battery's
-// render size), enhanced=1, scale (enhanced mode's render scale: auto, 1, 0.75, 0.5),
+// render size), enhanced=1, unlocked=1 (enhanced mode at the display's refresh rate),
+// scale (enhanced mode's render scale: auto, 1, 0.75, 0.5),
 // seed, source=mic (start the microphone at once), gpu=0 (no WebGPU: enhanced
 // passes on the CPU, frames shown with WebGL2), selftest=0 (WebGPU shows the frames
 // only; enhanced passes on the CPU).
 
 // WMP9 rendered visualizations at up to 30 frames a second, and they advance per frame.
+// Unlocked (enhanced mode), the page renders at the display's rate instead, each render
+// a step of 30/rate of a frame (wmpvis_core::pace), so nothing moves faster.
 const FPS = 30;
+
+// wmpvis_core::pace::Pacer: from when frames are shown, the renders each takes and
+// their step (30 / the measured rate: the median interval over the last second).
+class Pacer {
+  constructor(hz) {
+    this.step = Pacer.stepFor(hz);
+    this.owed = 0;
+    this.last = null;
+    this.intervals = [];
+  }
+  static stepFor(hz) {
+    return hz > 0 && Number.isFinite(hz) ? Math.min(1, Math.max(30 / 360, 30 / hz)) : 1;
+  }
+  get rate() {
+    return 30 / this.step;
+  }
+  // A frame shown at `now` (seconds): [renders, the new step or null].
+  frame(now) {
+    const last = this.last;
+    this.last = now;
+    if (last === null) return [1, null];
+    const dt = now - last;
+    if (!(dt >= 0 && dt < 0.25)) {
+      this.owed = 0;
+      return [1, null];
+    }
+    this.owed += dt * 30;
+    let changed = null;
+    this.intervals.push(dt);
+    if (this.intervals.reduce((a, b) => a + b, 0) >= 1) {
+      const v = this.intervals.sort((a, b) => a - b);
+      const step = Pacer.stepFor(1 / v[v.length >> 1]);
+      if (Math.abs(step - this.step) > 0.05 * this.step) {
+        this.step = step;
+        changed = step;
+      }
+      this.intervals = [];
+    }
+    const n = Math.min(3, Math.max(0, Math.floor(this.owed / this.step + 0.5)));
+    this.owed = Math.min(2 * this.step, Math.max(-this.step, this.owed - n * this.step));
+    return [n, changed];
+  }
+}
 
 import { createPresenter, layout } from "./present.js";
 import { check, gpuPresenter, initGpu, selftestCases } from "./gpu.js";
@@ -22,7 +68,7 @@ const h = wasm.wmpvis_new();
 const $ = (id) => document.getElementById(id);
 const canvas = $("canvas");
 const ui = {
-  vis: $("vis"), preset: $("preset"), res: $("res"), enhanced: $("enhanced"),
+  vis: $("vis"), preset: $("preset"), res: $("res"), enhanced: $("enhanced"), unlocked: $("unlocked"),
   file: $("file"), mic: $("mic"), share: $("share"), fullscreen: $("fullscreen"),
   scale: $("scale"), player: $("player"), source: $("source"), stats: $("stats"), hint: $("hint"), stage: $("stage"),
 };
@@ -120,6 +166,25 @@ function refreshOptions() {
   const on = ui.enhanced.checked, has = wasm.wmpvis_enhanced(h);
   ui.enhanced.parentElement.title = on && !has ? "No enhanced mode for this visualization yet: original shown" : "";
   ui.enhanced.parentElement.classList.toggle("unavailable", on && !has);
+  applyPace();
+}
+
+// Unlocked frame rate: applies only in enhanced mode, where the visualization has it.
+let pacer = null;
+function applyPace() {
+  ui.unlocked.parentElement.hidden = !ui.enhanced.checked;
+  const on = ui.unlocked.checked && ui.enhanced.checked && wasm.wmpvis_enhanced(h);
+  if (on && !pacer) pacer = new Pacer(60);
+  if (!on) pacer = null;
+  wasm.wmpvis_set_step(h, pacer ? pacer.step : 1);
+  needsFrame = true;
+}
+
+function setUnlocked(on) {
+  ui.unlocked.checked = on;
+  if (on) params.set("unlocked", 1); else params.delete("unlocked");
+  saveParams();
+  applyPace();
 }
 
 function setVis(k, preset = 0) {
@@ -166,6 +231,7 @@ ui.vis.onchange = () => setVis(Number(ui.vis.value));
 ui.preset.onchange = () => setPreset(Number(ui.preset.value));
 ui.res.onchange = () => setResolution(Number(ui.res.value));
 ui.enhanced.onchange = () => setEnhanced(ui.enhanced.checked);
+ui.unlocked.onchange = () => setUnlocked(ui.unlocked.checked);
 
 // --- Canvas size ---------------------------------------------------------------------
 
@@ -363,6 +429,7 @@ addEventListener("keydown", (e) => {
     case "p": if (ui.preset.options.length > 1) setPreset(cycle(ui.preset)); break;
     case "r": if (ui.res.options.length > 1) setResolution(cycle(ui.res)); break;
     case "e": setEnhanced(!ui.enhanced.checked); break;
+    case "u": if (ui.enhanced.checked) setUnlocked(!ui.unlocked.checked); break;
     case "f": toggleFullscreen(); break;
     default: return;
   }
@@ -406,20 +473,35 @@ window.wmpvisCheck = async () => {
 let next = performance.now(), frames = 0, renderMs = 0, drawMs = 0, worstMs = 0, statsAt = performance.now();
 // The last second's frame times, for web/perf.py and anyone curious (devtools).
 window.wmpvisPerf = null;
-function tick(now) {
-  if (now >= next || needsFrame) {
-    feedAudio();
-    const t0 = performance.now();
+// Renders `n` steps and shows the last.
+function renderFrame(n) {
+  feedAudio();
+  let r = 0;
+  const t0 = performance.now();
+  for (let i = 0; i < n; i++) {
+    const t = performance.now();
     wasm.wmpvis_render(h, playState());
-    const t1 = performance.now();
+    r += performance.now() - t;
     presenter.upload();
-    draw();
-    const t2 = performance.now();
-    renderMs += t1 - t0;
-    drawMs += t2 - t1;
-    worstMs = Math.max(worstMs, t2 - t0);
-    needsFrame = false;
-    frames++;
+  }
+  draw();
+  const t2 = performance.now();
+  renderMs += r;
+  drawMs += t2 - t0 - r;
+  worstMs = Math.max(worstMs, t2 - t0);
+  needsFrame = false;
+  frames++;
+}
+
+function tick(now) {
+  if (pacer) {
+    // Unlocked: every display refresh, as many steps as the time asks (usually one).
+    const [n, changed] = pacer.frame(now / 1000);
+    if (changed) wasm.wmpvis_set_step(h, changed);
+    if (n || needsFrame) renderFrame(Math.max(n, 1));
+    else if (drawnSize !== stageSize) draw();
+  } else if (now >= next || needsFrame) {
+    renderFrame(1);
     // One frame per period; after a stall, skip ahead rather than render a burst.
     next += 1000 / FPS;
     if (next < now) next = now + 1000 / FPS;
@@ -451,6 +533,7 @@ function tick(now) {
 const startKind = Math.max(0, kinds.findIndex((k) => k.id === params.get("vis")));
 const startPreset = Number(params.get("preset") ?? 0);
 const startRes = params.get("res");
+ui.unlocked.checked = params.get("unlocked") === "1";
 setEnhanced(params.get("enhanced") === "1");
 setVis(startKind, startPreset);
 if (startPreset) params.set("preset", startPreset);

@@ -5,6 +5,7 @@
 //! (property interface at +0, `IWMPEffects` at +4).
 
 use super::dib::pixel_of;
+use crate::pace::Pace;
 use crate::raster;
 use crate::surface::Surface;
 use crate::x87::{fcos, fsin, ftol};
@@ -48,6 +49,10 @@ pub struct Spikes {
     out: Surface,
     /// Enhanced mode (see [`Visualization::set_enhanced`]).
     enhanced: bool,
+    /// Smooth motion ([`Visualization::set_step`]), and whether this render
+    /// completes a frame.
+    pace: Pace,
+    whole: bool,
 }
 
 impl Spikes {
@@ -60,6 +65,8 @@ impl Spikes {
             last_time: 0,
             out: Surface::new(width, height),
             enhanced: false,
+            pace: Pace::default(),
+            whole: true,
         }
     }
 
@@ -100,12 +107,19 @@ impl Spikes {
             return if enhanced { r.max(64) } else { r };
         }
         let v = (levels.waveform[ch][i] >> 1) as i32;
-        if (v as f32) > *stored {
+        // Smooth motion: the waveform's samples raise the spikes once a frame, as in
+        // the original; more often, they would find higher peaks.
+        if (v as f32) > *stored && self.whole {
             *stored = v as f32;
             return v;
         }
         let r = ftol(*stored as f64);
-        *stored -= self.settings.decay;
+        if enhanced && self.pace.smooth() {
+            // The decay per frame, spread over the renders.
+            *stored = (*stored as f64 - self.pace.of(self.settings.decay as f64)) as f32;
+        } else {
+            *stored -= self.settings.decay;
+        }
         if enhanced {
             *stored = stored.max(64.0);
         }
@@ -223,7 +237,11 @@ impl Visualization for Spikes {
             return;
         }
         // A repeated or paused frame is still drawn, from the stored levels.
-        let skip = levels.state == PlayState::Paused || levels.time_stamp == self.last_time;
+        let smooth = self.enhanced && self.pace.smooth();
+        let skip = levels.state == PlayState::Paused || (!smooth && levels.time_stamp == self.last_time);
+        if !skip {
+            self.whole = !smooth || self.pace.tick() > 0;
+        }
         let mut out = std::mem::replace(&mut self.out, Surface::new(0, 0));
         out.pixels_mut().fill(bg);
         let (cx, cy, m) = (w / 2, h / 2, w.min(h));
@@ -282,6 +300,11 @@ impl Visualization for Spikes {
 
     fn enhanced(&self) -> bool {
         self.enhanced
+    }
+
+    fn set_step(&mut self, step: f64) -> bool {
+        self.pace.set(step);
+        true
     }
 
     fn preset_names(&self) -> &[&'static str] {

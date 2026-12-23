@@ -279,12 +279,13 @@ impl Planner {
     /// nothing to show yet.
     pub fn colour(&self, plan: &mut Plan) -> Option<Shown> {
         match self.present.as_ref()? {
-            Present::Indexed { lut, fill, flip } => {
+            Present::Indexed { lut, fill, flip, view } => {
                 let [w, h] = self.size8?;
                 let stride = stride(w);
                 let head = [w, h, stride / 4, fill.is_some() as u32, fill.unwrap_or(0), *flip as u32];
                 let data = plan.words(head.into_iter().chain(lut.iter().copied()));
-                let binds = vec![Bind::Words(data), Bind::Res(Res::Pic8(self.cur)), Bind::Res(Res::Out8)];
+                let pic = if *view { 1 - self.cur } else { self.cur };
+                let binds = vec![Bind::Words(data), Bind::Res(Res::Pic8(pic)), Bind::Res(Res::Out8)];
                 plan.dispatch(Pipe::Colour, binds, groups(w * h));
                 Some(Shown { res: Res::Out8, stride, size: [w, h] })
             }
@@ -357,12 +358,13 @@ impl Planner {
                     groups(count),
                 );
             }
-            Pass::Remap { map, old } => {
+            Pass::Remap { map, old, view } => {
                 let Some([w, h]) = self.size8 else { return Ok(()) };
                 let id = self.map(map, w * h, plan);
                 let old_id = old.as_ref().map_or(id, |(m, _)| self.map(m, w * h, plan));
                 let t = old.as_ref().map_or(0, |(_, t)| *t);
-                let params = plan.words([w, h, t, old.is_some() as u32]);
+                let [part, jump] = view.unwrap_or([0, 0]);
+                let params = plan.words([w, h, t, old.is_some() as u32, part as u32, jump as u32, 0, 0]);
                 let binds = vec![
                     Bind::Uniform(params),
                     R(Res::Pic8(self.cur)),
@@ -371,7 +373,9 @@ impl Planner {
                     R(Res::Map(old_id)),
                 ];
                 plan.dispatch(Pipe::Remap, binds, groups(w * h));
-                self.cur = 1 - self.cur;
+                if view.is_none() {
+                    self.cur = 1 - self.cur;
+                }
             }
             Pass::Blur { kh, kv, ring, wrap } => {
                 let Some([w, h]) = self.size8 else { return Ok(()) };
@@ -448,11 +452,12 @@ impl Planner {
                 );
                 plan.dispatch(Pipe::Bars, vec![Bind::Words(data), R(Res::CPic(*pic))], groups(w * h));
             }
-            Pass::CRemap { src, dst, map, top, top_rows } => {
+            Pass::CRemap { src, dst, map, top, top_rows, part, jump } => {
                 let Some([w, h]) = self.sizec else { return Ok(()) };
                 let id = self.map(map, w * h, plan);
                 let [[px, py], [qx, qy]] = *top;
-                let data = plan.words([w, h, *top_rows, px as u32, py as u32, qx as u32, qy as u32]);
+                let data =
+                    plan.words([w, h, *top_rows, px as u32, py as u32, qx as u32, qy as u32, *part, *jump as u32]);
                 let binds = vec![Bind::Words(data), R(Res::Map(id)), R(Res::CPic(*src)), R(Res::CPic(*dst))];
                 plan.dispatch(Pipe::CRemap, binds, groups(w * h));
             }

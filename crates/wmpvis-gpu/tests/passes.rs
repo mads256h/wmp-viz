@@ -22,7 +22,7 @@ fn every_preset_matches_the_cpu() {
         let n = kind.create(7, 0).preset_names().len();
         for p in 0..n {
             // An odd size (the rows are not a multiple of the copy alignment).
-            let r = check::compare_preset(&device, &queue, kind, p, (203, 117), &levels, 7);
+            let r = check::compare_preset(&device, &queue, kind, p, (203, 117), &levels, 7, 1.0);
             assert!(r.is_ok(), "{} preset {p}: {}", kind.id(), r.unwrap_err());
         }
     }
@@ -97,7 +97,7 @@ fn colour_blurs_match_the_cpu() {
 
 /// The colour remap on raw pictures (its rounding hides in frames: Alchemy's blur
 /// rounds down to levels after it): positions off the picture, between pixels,
-/// and the top rows.
+/// and the top rows; and flowing part of the way (smooth motion).
 #[test]
 fn colour_remap_matches_the_cpu() {
     use std::sync::Arc;
@@ -111,7 +111,11 @@ fn colour_remap_matches_the_cpu() {
         state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
         state >> 8
     };
-    for ((w, h), top_rows) in [((61, 47), 3u32), ((300, 40), 0), ((7, 5), 5)] {
+    // Part 0 remaps wholly; else smooth motion's flow part of the way (wrapping,
+    // jumps past three pixels whole).
+    for (((w, h), top_rows), part) in
+        [((61, 47), 3u32), ((300, 40), 0), ((7, 5), 5)].into_iter().flat_map(|c| [(c, 0), (c, 77), (c, 255)])
+    {
         let n = w * h;
         let writes: Vec<_> = (0..n as u32)
             .map(|i| cwrite(i, op::BLEND, 65536, [rand() % 65281, rand() % 65281, rand() % 65281, 0]))
@@ -124,7 +128,7 @@ fn colour_remap_matches_the_cpu() {
         let mut pos = |n: usize| (rand() % ((n as u32 + 4) * 256)) as i32 - 512;
         let map: Vec<[i32; 2]> = (0..n).map(|_| [pos(w), pos(h)]).collect();
         let top = [[pos(w), pos(h)], [pos(w), pos(h)]];
-        let remap = Pass::CRemap { src: 0, dst: 1, map: Arc::new(map), top, top_rows };
+        let remap = Pass::CRemap { src: 0, dst: 1, map: Arc::new(map), top, top_rows, part, jump: 3 * 256 };
         let want = wmpvis_core::record::remap_now(&pic, w, h, &remap);
         let script = Script {
             passes: vec![

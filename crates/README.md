@@ -31,6 +31,9 @@ to build for Linux, macOS and Windows. It takes the fast GPU by default;
 Where the adapter has compute shaders and passes a short self-test against the
 CPU (`wmpvis_gpu::check::selftest`, at start), enhanced Battery's, Ambience's, Plenoptic's and Alchemy's passes run on the
 GPU (`[enhanced, GPU]` in the title); `--cpu-passes` keeps them on the CPU.
+`--unlocked` (key U), with enhanced mode, renders at the monitor's refresh rate
+(vsync) instead of 30 fps, with motion at the original's speed (`, unlocked` and
+the measured fps in the title; see `docs/re/enhancements.md`).
 The one platform-specific piece is choosing the device that carries what is
 playing (`crates/wmpvis-app/src/capture.rs`):
 

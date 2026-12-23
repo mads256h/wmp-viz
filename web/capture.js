@@ -1,7 +1,8 @@
 // AudioWorklet: hands the raw samples to the page, interleaved stereo, in blocks of
-// 1024 sample frames. The page feeds them to WMP9's own analysis (the Spectrum
-// Analyzer DMO, ported to the wasm module); the browser's analysers are not used.
-const BLOCK = 1024;
+// 256 sample frames (under 6 ms, so unlocked frame rates get fresh levels). The page
+// feeds them to WMP9's own analysis (the Spectrum Analyzer DMO, ported to the wasm
+// module); the browser's analysers are not used.
+const BLOCK = 256;
 
 class Capture extends AudioWorkletProcessor {
   constructor() {

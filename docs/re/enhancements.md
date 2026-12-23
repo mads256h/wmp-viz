@@ -31,6 +31,31 @@ regression captures are re-run after each change.
 | Plenoptic | 256×192 (the default `Plenoptic_Resolution`) | ✅ see below |
 | Alchemy | 384×288 (the DirectDraw size) | ✅ see below |
 
+### Unlocked frame rate (smooth motion)
+
+`Visualization::set_step(step)` (app: `--unlocked`, key U; page: the *Unlocked fps* box, `unlocked=1`): a
+switch of its own, in effect only in enhanced mode. The host renders at the display's refresh rate and each
+render advances `step = 30 / rate` of an original frame (`wmpvis_core::pace`), so everything keeps the
+original's speed. The audio: `LiveAnalyzer::set_fresh` analyses the newest 2048 samples at each render, as the
+DMO's frames would be at that moment, its in-place windowing quirk included (carried-over samples windowed
+twice), so the levels change smoothly instead of 30 times a second. Paused when no audio arrives for 0.5 s
+(renders no longer skip repeated time stamps).
+
+- **Bars and Waves:** fall and peak speeds times the step; the trail shifts a step's share of its pixel each
+  render; jitter and the trail's slots once a frame.
+- **Spikes:** decay times the step; the rays rise only on whole frames (finer sampling finds higher peaks).
+- **Particle:** rows born once a frame, a frame's fraction along; motion, fall and turning times the step.
+- **Plenoptic:** the blur a step's share of its variance and loss, the zoom `zoom^step`, the waveforms' paint
+  a step's share (the shapes from the frame's audio, taken once a frame); Vox's bars set once a frame; the
+  particles simulated on whole frames and drawn between their last two positions.
+- **Alchemy, Ambience, Battery:** the original's frames run once a frame of time, exactly (their pictures at
+  whole frames are the 30 fps ones); the renders between show the latest picture *flowed on*: each pixel the
+  step's share of the way along the frame's displacement map (Alchemy's shift table, the warp, the movement
+  with its transition), resampled once and never fed back, so nothing compounds (`wmp::hires::Flow`;
+  wrap-arounds the short way, jumps past 32 logical pixels such as mirrors whole). Stepping the feedback itself
+  was tried for Alchemy: the sub-pixel resampling compounds into about three times the blur, and the
+  rounding down then dims the picture.
+
 ### Battery
 
 Battery is a feedback picture: each frame the previous one is moved through the movement's map, effects are

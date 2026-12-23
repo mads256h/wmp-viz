@@ -171,11 +171,14 @@ fn each_pass(device: &wgpu::Device, queue: &wgpu::Queue, sizes: &[(usize, usize)
                     ..Default::default()
                 },
             ),
-            ("remap", Script { passes: vec![Pass::Remap { map: map.clone(), old: None }], ..Default::default() }),
+            (
+                "remap",
+                Script { passes: vec![Pass::Remap { map: map.clone(), old: None, view: None }], ..Default::default() },
+            ),
             (
                 "remap, transition",
                 Script {
-                    passes: vec![Pass::Remap { map: map.clone(), old: Some((map.clone(), 30000)) }],
+                    passes: vec![Pass::Remap { map: map.clone(), old: Some((map.clone(), 30000)), view: None }],
                     ..Default::default()
                 },
             ),

@@ -16,6 +16,7 @@ use canvas::{Canvas, Mode, gradient};
 use hi::HiCanvas;
 use particles::{Kind, Particles};
 
+use crate::pace::Pace;
 use crate::surface::Surface;
 use crate::wmp::hires::{Hi, par_bands};
 use crate::x87::{fcos, fsin, ftol};
@@ -245,6 +246,10 @@ pub struct Plenoptic {
     hc: Option<Box<HiCanvas>>,
     /// Enhanced mode records its passes for the GPU (`record`).
     record: bool,
+    /// Smooth motion ([`Visualization::set_step`]), and whether this render
+    /// completes a frame.
+    pace: Pace,
+    whole: u32,
 }
 
 impl Default for Plenoptic {
@@ -278,7 +283,14 @@ impl Plenoptic {
             window: (0, 0),
             hc: None,
             record: false,
+            pace: Pace::default(),
+            whole: 1,
         }
+    }
+
+    /// Whether renders are smooth: enhanced, at less than a frame each.
+    fn smooth(&self) -> bool {
+        self.enhanced && self.pace.smooth()
     }
 
     /// Starts `rand()` at `state` instead of a fresh thread's 1 (what the harness
@@ -307,11 +319,15 @@ impl Plenoptic {
 
     /// 0x4b8cda18: copies the levels and measures the frame time in seconds.
     fn take_levels(&mut self, levels: &TimedLevel) -> f64 {
-        let b = &mut self.audio.bytes;
-        for ch in 0..2 {
-            let src = if self.channels == 1 { 0 } else { ch };
-            b[ch * 1024..][..1024].copy_from_slice(&levels.frequency[src]);
-            b[2048 + ch * 1024..][..1024].copy_from_slice(&levels.waveform[src]);
+        // Smooth motion takes the levels once a frame: shapes are drawn from the
+        // frame's audio, as the original's, however often.
+        if self.whole > 0 {
+            let b = &mut self.audio.bytes;
+            for ch in 0..2 {
+                let src = if self.channels == 1 { 0 } else { ch };
+                b[ch * 1024..][..1024].copy_from_slice(&levels.frequency[src]);
+                b[2048 + ch * 1024..][..1024].copy_from_slice(&levels.waveform[src]);
+            }
         }
         let now = self.clock.take().unwrap_or((levels.time_stamp / 10_000) as u32);
         let last = self.last_tick.replace(now).unwrap_or(now);
@@ -321,6 +337,11 @@ impl Plenoptic {
             dt += 4294967296.0;
         }
         dt *= 0.001;
+        // Smooth motion: each render is its step of a 30th of a second (renders that
+        // share levels share a time stamp).
+        if self.smooth() {
+            dt = self.pace.step() / 30.0;
+        }
         if levels.state != PlayState::Playing {
             dt = 0.0;
         }
@@ -351,6 +372,7 @@ impl Plenoptic {
         } else {
             self.effect = self.preset - 1;
         }
+        let (smooth, frac, whole) = (self.smooth(), self.pace.frac(), self.whole);
         let (t, a, level) = (&mut self.target, &self.audio, self.level);
         let w = t.w;
         let hc = self.hc.as_deref_mut();
@@ -388,7 +410,11 @@ impl Plenoptic {
                 begin(&mut self.vox);
                 match hc {
                     Some(h) => {
-                        h.spectrum(a);
+                        // (Smooth motion: the bars are set once a frame, and fade
+                        // between.)
+                        if whole > 0 {
+                            h.spectrum(a);
+                        }
                         t.fade = 4;
                         h.blur(4, true);
                     }
@@ -402,7 +428,19 @@ impl Plenoptic {
                     p.init(w);
                 }
                 match hc {
+                    // Smooth motion: the original's frames, the sprites drawn between
+                    // the last two (`Particles::set_frac`).
+                    Some(h) if smooth => {
+                        for _ in 0..whole {
+                            p.simulate(level, 1.0 / 30.0, &mut self.rng);
+                        }
+                        p.set_frac(frac);
+                        h.particles(p);
+                        t.fade = p.fade();
+                        h.blur(t.fade, true);
+                    }
                     Some(h) => {
+                        p.set_frac(1.0);
                         p.simulate(level, dt, &mut self.rng);
                         h.particles(p);
                         t.fade = p.fade();
@@ -430,7 +468,7 @@ impl Plenoptic {
         match hi {
             Some(hi) => {
                 let (lw, lh, _) = Hi::fit(hi.nw, hi.nh, RESOLUTIONS[0]);
-                self.hc = Some(Box::new(HiCanvas::new(hi, lw, lh, self.record)));
+                self.hc = Some(Box::new(HiCanvas::new(hi, lw, lh, self.record, self.pace.step())));
                 self.out = Surface::new(hi.nw as usize, hi.nh as usize);
             }
             None => {
@@ -491,6 +529,7 @@ impl Visualization for Plenoptic {
         if want.map(|hi| (hi, self.record)) != have {
             self.make_canvas(want);
         }
+        self.whole = if self.smooth() { self.pace.tick() } else { 1 };
         let dt = self.take_levels(levels);
         self.black = false;
         match levels.state {
@@ -500,7 +539,10 @@ impl Visualization for Plenoptic {
             }
             _ if self.fade_frames < 1 => self.black = true,
             _ => {
-                self.fade_frames -= 1;
+                // (Smooth motion: frames of fading, each render its step of one.)
+                if self.whole > 0 {
+                    self.fade_frames -= 1;
+                }
                 match self.hc.as_deref_mut() {
                     Some(h) => h.blur(self.target.fade, true),
                     None => self.target.blur_in_place(),
@@ -531,6 +573,15 @@ impl Visualization for Plenoptic {
 
     fn enhanced(&self) -> bool {
         self.enhanced
+    }
+
+    fn set_step(&mut self, step: f64) -> bool {
+        self.pace.set(step);
+        let s = self.pace.step();
+        if let Some(h) = &mut self.hc {
+            h.set_step(s);
+        }
+        true
     }
 
     fn set_recording(&mut self, on: bool) -> bool {

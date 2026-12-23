@@ -5,7 +5,7 @@ per frame, from the page's `window.wmpvisPerf`.
 
     web/build.sh
     python3 web/perf.py [--size 1920x1080] [--throttle 1,4,6] [--seconds 6] [--vis battery,...]
-                        [--original] [--markdown]
+                        [--original] [--unlocked] [--markdown]
     python3 web/perf.py --check [--vis ...] [--gpu 0]
     python3 web/perf.py --gpu-check [--frames 600]
 
@@ -78,6 +78,7 @@ def main():
     ap.add_argument("--gpu", default="1", help="0: no WebGPU (WebGL2 shows the frames)")
     ap.add_argument("--gpu-check", action="store_true", help="compare the GPU's passes with the CPU's")
     ap.add_argument("--frames", type=int, default=300, help="for --gpu-check, per preset")
+    ap.add_argument("--unlocked", action="store_true", help="enhanced mode at the display's rate (unlocked=1)")
     ap.add_argument("--vulkan", action="store_true", help="WebGPU on the machine's GPU (not SwiftShader)")
     a = ap.parse_args()
     if a.vulkan:
@@ -101,7 +102,7 @@ def main():
             for k in (float(t) for t in a.throttle.split(",")):
                 page = browser.new_page(viewport={"width": w, "height": h})
                 cdp = page.context.new_cdp_session(page)
-                enhanced = "" if a.original else "&enhanced=1"
+                enhanced = "" if a.original else "&enhanced=1" + ("&unlocked=1" if a.unlocked else "")
                 page.goto(f"http://127.0.0.1:{port}/?vis={vis}{enhanced}&scale=1&source=mic&seed=7&gpu={a.gpu}")
                 # After the WebGPU self-test (which turns the GPU's passes on).
                 page.wait_for_function("window.wmpvisGpu", timeout=300000)

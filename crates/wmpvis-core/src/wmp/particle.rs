@@ -11,6 +11,7 @@
 //! +4).
 
 use super::dib::pixel_of;
+use crate::pace::Pace;
 use crate::raster;
 use crate::surface::Surface;
 use crate::x87::{fcos, fptan, fsin, ftol};
@@ -82,7 +83,11 @@ pub(super) fn transform(p: &[f32; 4], m: &Mat) -> [f32; 4] {
 /// stored angle. x: the angle is rounded to f32 first; y, z: the first cosine
 /// takes the unrounded angle.
 pub(super) fn rotation(axis: usize, n: i32) -> (Mat, f32) {
-    let n = n as f64;
+    rotation_at(axis, n as f64)
+}
+
+/// [`rotation`] at a fractional step count (smooth motion).
+pub(super) fn rotation_at(axis: usize, n: f64) -> (Mat, f32) {
     let (a, a32) = if axis == 0 {
         let a = (n * f32::from_bits(0x3cab92a6) as f64) as f32; // 2π/300
         (a as f64, a)
@@ -313,6 +318,10 @@ pub struct Particle {
     /// time stamp, which only enhanced mode reads.
     enhanced: bool,
     last_time: i64,
+    /// Smooth motion ([`Visualization::set_step`]): the pace and each axis's turn
+    /// in (fractional) frames, 0..300.
+    pace: Pace,
+    phase: [f64; 3],
 }
 
 impl Particle {
@@ -340,6 +349,8 @@ impl Particle {
             out: Surface::new(width, height),
             enhanced: false,
             last_time: i64::MIN,
+            pace: Pace::default(),
+            phase: [0.0; 3],
             settings,
         };
         p.build_table();
@@ -425,9 +436,12 @@ impl Particle {
     fn update(&mut self, levels: &TimedLevel) {
         // Enhanced: a repeated time stamp (the "same frame" flag the original sets
         // but never reads) adds no row, as when paused.
-        let repeated = self.enhanced && levels.time_stamp == self.last_time;
+        let smooth = self.enhanced && self.pace.smooth();
+        let repeated = self.enhanced && !smooth && levels.time_stamp == self.last_time;
         self.last_time = levels.time_stamp;
-        if levels.state != PlayState::Paused && !repeated {
+        if levels.state != PlayState::Paused && smooth {
+            self.advance_smooth(levels);
+        } else if levels.state != PlayState::Paused && !repeated {
             let mut bin = 1usize;
             let base = self.row * GRID;
             for i in 0..GRID {
@@ -461,7 +475,11 @@ impl Particle {
         }
         for axis in 0..3 {
             if self.rotate[axis] {
-                self.turn(axis);
+                if smooth {
+                    self.turn_smooth(axis);
+                } else {
+                    self.turn(axis);
+                }
             }
         }
         if self.moved {
@@ -494,6 +512,55 @@ impl Particle {
     }
 
     /// The rotations, the translation and the camera, multiplied left to right.
+    /// Smooth motion: a row of the spectrum is born each whole frame (as old as the
+    /// renders are into the frame), and the rows move and fall a step at a time.
+    fn advance_smooth(&mut self, levels: &TimedLevel) {
+        let s = self.pace.step();
+        let born = self.pace.tick().min(GRID as u32) as usize;
+        for _ in 0..born {
+            let mut bin = 1usize;
+            let base = self.row * GRID;
+            for i in 0..GRID {
+                let mut next = ftol(bin as f64 * f32::from_bits(0x3f8c49ba) as f64) as usize;
+                if next <= bin {
+                    next = bin + 1;
+                }
+                let mut b = levels.frequency[0][bin];
+                if self.channels > 1 {
+                    b = b.max(levels.frequency[1][bin]);
+                }
+                let h = (b >> 2) as f32 as f64;
+                let h = (h * f32::from_bits(0x3c75c28f) as f64 * h) as f32;
+                let z = (-25.0 + self.pace.frac()) as f32;
+                self.points[base + i] =
+                    Point { pos: [(i as i32 - 25) as f32, h, z, 1.0], speed: self.settings.initial_speed };
+                bin = next;
+            }
+            self.row = (self.row + 1) % GRID;
+        }
+        // Every row but those just born.
+        for k in 0..GRID - born {
+            let r = (self.row + k) % GRID;
+            for p in &mut self.points[r * GRID..(r + 1) * GRID] {
+                p.pos[2] = (p.pos[2] as f64 + s) as f32;
+                if p.pos[1] > 0.0 {
+                    let y = p.pos[1] as f64 - p.speed as f64 * s;
+                    p.pos[1] = if y < 0.0 { 0.0 } else { y as f32 };
+                    p.speed = (self.settings.gravity as f64 * s + p.speed as f64) as f32;
+                }
+            }
+        }
+    }
+
+    /// Smooth motion's [`turn`](Self::turn): a step of the turn per render.
+    fn turn_smooth(&mut self, axis: usize) {
+        self.phase[axis] = (self.phase[axis] + self.pace.step()) % 300.0;
+        let (m, a32) = rotation_at(axis, self.phase[axis]);
+        self.rot[axis] = m;
+        self.angle[axis] = a32;
+        self.dirty = true;
+    }
+
     fn rebuild(&mut self) {
         let m = mul(&self.rot[0], &self.rot[1]);
         let m = mul(&m, &self.rot[2]);
@@ -611,6 +678,11 @@ impl Visualization for Particle {
     /// Enhanced Particle: see `draw_enhanced`; repeated time stamps add no row.
     fn set_enhanced(&mut self, on: bool) -> bool {
         self.enhanced = on;
+        true
+    }
+
+    fn set_step(&mut self, step: f64) -> bool {
+        self.pace.set(step);
         true
     }
 

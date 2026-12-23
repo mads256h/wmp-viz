@@ -43,6 +43,9 @@ pub(super) struct Engine {
     /// Enhanced mode on the GPU: what is done to the picture, recorded (the
     /// surfaces are then empty).
     pub rec: Option<crate::record::Recorder>,
+    /// Smooth motion: the latest frame's movement (map and transition), which renders
+    /// between frames flow the picture on along (`hi_view`).
+    pub flow: Option<(crate::record::Map, Option<(crate::record::Map, u32)>)>,
 }
 
 impl Engine {
@@ -67,6 +70,7 @@ impl Engine {
             hi: None,
             blur: Default::default(),
             rec: None,
+            flow: None,
         }
     }
 

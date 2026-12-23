@@ -35,6 +35,8 @@ pub struct Gpu {
     scripted: bool,
     /// Whether the passes run here, or why not.
     pub passes: Result<(), String>,
+    /// Whether the surface offers mailbox presentation (used when not unlocked).
+    mailbox: bool,
 }
 
 impl Gpu {
@@ -72,11 +74,8 @@ impl Gpu {
         if view_format != format {
             config.view_formats = vec![view_format];
         }
-        config.present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-            wgpu::PresentMode::Mailbox
-        } else {
-            wgpu::PresentMode::AutoVsync
-        };
+        let mailbox = caps.present_modes.contains(&wgpu::PresentMode::Mailbox);
+        config.present_mode = if mailbox { wgpu::PresentMode::Mailbox } else { wgpu::PresentMode::AutoVsync };
         config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &config);
         let presenter = Presenter::new(&device, view_format);
@@ -101,7 +100,24 @@ impl Gpu {
             indexed,
             scripted: false,
             passes,
+            mailbox,
         })
+    }
+
+    /// Vsync (presenting waits for the display: unlocked frame rate) or not (the
+    /// newest frame replaces any waiting, where the surface can).
+    pub fn set_vsync(&mut self, on: bool) {
+        let mode = if on {
+            wgpu::PresentMode::Fifo
+        } else if self.mailbox {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::AutoVsync
+        };
+        if self.config.present_mode != mode {
+            self.config.present_mode = mode;
+            self.surface.configure(&self.device, &self.config);
+        }
     }
 
     /// Whether enhanced passes can run here.

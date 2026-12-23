@@ -21,6 +21,11 @@
 //! - lines as anti-aliased strokes with the cross-section each `CTLineRender` mode
 //!   gives (measured: `wave.rs`, test `line_profiles`), the balls' discs and rims
 //!   at full precision.
+//!
+//! Smooth motion: the frames run as above, once a frame of time; renders between
+//! show the latest picture flowed on (`set_view`): each pixel part of the way
+//! along the table's displacement ([`Flow`]), resampled once (never fed back, so
+//! nothing compounds), until the next frame takes over.
 
 use std::sync::{Arc, Mutex};
 
@@ -28,7 +33,7 @@ use crate::Surface;
 use crate::raster;
 use crate::record::{Map, Painter, Pass, Present, Recorder, Scratch, cwrite, op, paint_now};
 use crate::wmp::fblur::{FBlur, Finish, Px};
-use crate::wmp::hires::{Hi, Pos, bilerp, cell as fcell, par_bands};
+use crate::wmp::hires::{Flow, Hi, Pos, bilerp, cell as fcell, par_bands};
 use crate::x87::fcos;
 
 /// The pictures' numbers in a recording: the picture and the shift's staging one.
@@ -84,6 +89,10 @@ pub struct AlchemyHi {
     pub rec: Option<Recorder>,
     /// The painters' scratch, drawing now.
     pool: Mutex<Vec<Scratch>>,
+    /// Smooth motion: whether the latest frame shifted, and how far on (1/256) the
+    /// picture is shown.
+    shifted: bool,
+    view: u32,
 }
 
 impl AlchemyHi {
@@ -114,7 +123,19 @@ impl AlchemyHi {
             out: Surface::new(hi.nw as usize, hi.nh as usize),
             rec,
             pool: Mutex::default(),
+            shifted: false,
+            view: 0,
         }
+    }
+
+    /// A frame begins: nothing shifted yet.
+    pub fn begin_frame(&mut self) {
+        self.shifted = false;
+    }
+
+    /// Smooth motion: the picture shown `frac` of a frame on (0: as it is).
+    pub fn set_view(&mut self, frac: f64) {
+        self.view = (frac * 256.0).round().clamp(0.0, 255.0) as u32;
     }
 
     /// Where a reference point lands on the logical surface: the reference box
@@ -159,13 +180,15 @@ impl AlchemyHi {
             self.table.clear();
             self.table.extend_from_slice(table);
         }
+        self.shifted = true;
         let ([p, q], top_rows) = self.top;
         if let Some(rec) = &mut self.rec {
             let map = self.map.clone();
-            rec.pass(Pass::CRemap { src: CUR, dst: STAGE, map, top: [p, q], top_rows: top_rows as u32 });
+            let top_rows = top_rows as u32;
+            rec.pass(Pass::CRemap { src: CUR, dst: STAGE, map, top: [p, q], top_rows, part: 0, jump: 0 });
             return rec.pass(self.blur.pass(STAGE, CUR, Finish::Floor));
         }
-        remap(&self.cur, &mut self.stage, w, h, &self.map, [p, q], top_rows);
+        remap(&self.cur, &mut self.stage, w, h, &self.map, [p, q], top_rows, Flow::default());
         self.blur.across(&self.stage, &mut self.s1, w);
         self.blur.down(&self.s1, &mut self.cur, w, h, Finish::Floor);
     }
@@ -356,14 +379,26 @@ impl AlchemyHi {
         }));
     }
 
-    /// The picture into `out`.
+    /// The picture into `out` (smooth motion: flowed on, `set_view`).
     pub fn present(&mut self) {
         let _t = crate::profile::span("present");
+        let flowing = self.shifted && self.view > 0;
+        let (w, h) = (self.hi.nw as usize, self.hi.nh as usize);
+        let ([p, q], top_rows) = self.top;
+        let flow = Flow::new(self.hi, self.view);
         if let Some(rec) = &mut self.rec {
-            return rec.present(Present::Colour { pic: CUR, flip: false, black: false });
+            if flowing {
+                let (map, top_rows) = (self.map.clone(), top_rows as u32);
+                let (part, jump) = (flow.part, flow.jump);
+                rec.pass(Pass::CRemap { src: CUR, dst: STAGE, map, top: [p, q], top_rows, part, jump });
+            }
+            let pic = if flowing { STAGE } else { CUR };
+            return rec.present(Present::Colour { pic, flip: false, black: false });
         }
-        let w = self.hi.nw as usize;
-        let cur = &self.cur;
+        if flowing {
+            remap(&self.cur, &mut self.stage, w, h, &self.map, [p, q], top_rows, flow);
+        }
+        let cur = if flowing { &self.stage } else { &self.cur };
         par_bands(self.out.pixels_mut(), w, |y0, band| {
             for (d, s) in band.iter_mut().zip(&cur[y0 * w..]) {
                 let b = |v: u16| ((v as u32 + 128) >> 8).min(255);
@@ -383,13 +418,30 @@ impl AlchemyHi {
 
 /// `src` (`w`×`h`) through `map` into `dst`; the first `top_rows` rows the average
 /// of the two `top` positions (the shift's staging: the table's first two pixels,
-/// alternating, as the first loop's pointer never advances).
-pub(crate) fn remap(src: &[Px], dst: &mut [Px], w: usize, h: usize, map: &[Pos], [p, q]: [Pos; 2], top_rows: usize) {
+/// alternating, as the first loop's pointer never advances). With a `flow` part,
+/// that part of the way (`Flow`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn remap(
+    src: &[Px],
+    dst: &mut [Px],
+    w: usize,
+    h: usize,
+    map: &[Pos],
+    [p, q]: [Pos; 2],
+    top_rows: usize,
+    flow: Flow,
+) {
     let (a, b) = (sample(src, w, h, p), sample(src, w, h, q));
     let top: Px = core::array::from_fn(|k| ((a[k] as u32 + b[k] as u32 + 1) >> 1) as u16);
     par_bands(dst, w, |y0, band| {
         for (r, row) in band.chunks_mut(w).enumerate() {
             let y = y0 + r;
+            if flow.part != 0 {
+                for (x, (d, &m)) in row.iter_mut().zip(&map[y * w..][..w]).enumerate() {
+                    *d = sample(src, w, h, flow.at(m, [x, y], [w, h], y < top_rows));
+                }
+                continue;
+            }
             if y < top_rows {
                 row.fill(top);
                 continue;

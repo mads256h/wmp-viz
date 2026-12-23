@@ -358,14 +358,22 @@ The page at 1080p (1920×1048 stage) in headless Chromium on the RTX 4070 with C
 The worst frames are map builds and loud drawing, as natively. The wasm grew from 556 to 613 KB (planner,
 shaders, the synthetic signal for the self-test); wgpu is not in it.
 
-**5. The browser's CPU fallback.**
+**5. The browser's CPU fallback.** ⏸ Skipped for now: rendering the same frames more often adds nothing.
 - wasm threads need cross-origin isolation: GitHub Pages can't send COOP/COEP headers, but a service worker
   can add them. Then the phase 1 bands run on web workers.
 - Plus the render-scale control that exists today.
 
-**6. (Optional) Frame-rate-independent motion in enhanced mode.** For 144 distinct frames: each effect's
-per-step behaviour as a function of the time step; analyser frames interpolated (or made at a shorter hop) so
-the levels change smoothly. Opt-in, recorded in `docs/re/enhancements.md`; original mode untouched.
+**6. Frame-rate-independent motion in enhanced mode.** ✅ Done: the *unlocked* switch (app `--unlocked`, key
+U; page checkbox, `unlocked=1`), separate from enhanced and only in effect with it, renders at the display's
+refresh rate instead of 30 fps, each render a step of `30 / rate` of a frame, and nothing moves faster. How
+each visualization does it, and the analyser's fresh windows, are in `docs/re/enhancements.md` ("Unlocked
+frame rate"). `wmpvis_core::pace` keeps the time (`Pace` in the visualizations, `Pacer` in the hosts: the
+shown rate measured, 0–3 renders per shown frame, stalls dropped). Checks:
+- `speedcheck` (`crates/wmpvis-refdiff`) runs every preset at 30 fps and at `--hz` and compares motion per
+  30th of a second and brightness (all within 25%), and how far apart the runs' frames are: 0 for the
+  feedback visualizations, whose frames are the 30 fps ones exactly.
+- `gpudiff --hz N` and the GPU self-test compare the GPU's smooth renders with the CPU's (identical).
+- Step 1 (locked) is untouched: the goldens, the captures and `gpudiff` at 30 Hz are unchanged.
 
 ## Expected outcome (on the reference machine)
 

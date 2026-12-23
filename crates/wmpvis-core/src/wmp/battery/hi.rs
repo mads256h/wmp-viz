@@ -5,7 +5,7 @@ use super::engine::Engine;
 use crate::raster::Canvas;
 use crate::record::{Map, Pass};
 pub(super) use crate::wmp::hires::Hi;
-use crate::wmp::hires::{Pen, Target, remap};
+use crate::wmp::hires::{Flow, Pen, Target, remap};
 
 impl Engine {
     fn hi(&self) -> Hi {
@@ -150,10 +150,26 @@ impl Engine {
 
     /// The movement at native size (see `hires::remap`).
     pub fn hi_remap(&mut self, map: &Map, old: Option<(&Map, u32)>) {
+        let old = old.map(|(m, t)| (m.clone(), t));
+        self.flow = Some((map.clone(), old.clone()));
         if let Some(rec) = &mut self.rec {
-            return rec.pass(Pass::Remap { map: map.clone(), old: old.map(|(m, t)| (m.clone(), t)) });
+            return rec.pass(Pass::Remap { map: map.clone(), old, view: None });
         }
         core::mem::swap(&mut self.a, &mut self.b);
-        remap(self.hi(), &self.b, &mut self.a, map, old.map(|(m, t)| (m.as_slice(), t)));
+        remap(self.hi(), &self.b, &mut self.a, map, old.as_ref().map(|(m, t)| (m.as_slice(), *t)), None);
+    }
+
+    /// Smooth motion: the picture `view`/256 of a frame on along the latest frame's
+    /// movement, into the scratch surface (written whole before it is next read);
+    /// whether there was one.
+    pub fn hi_view(&mut self, view: u32) -> bool {
+        let Some((map, old)) = self.flow.clone().filter(|_| view > 0) else { return false };
+        let f = Flow::new(self.hi(), view);
+        if let Some(rec) = &mut self.rec {
+            rec.pass(Pass::Remap { map, old, view: Some([f.part as i32, f.jump]) });
+            return true;
+        }
+        remap(self.hi(), &self.a, &mut self.b, &map, old.as_ref().map(|(m, t)| (m.as_slice(), *t)), Some(f));
+        true
     }
 }
