@@ -1,51 +1,31 @@
-//! Scales a visualization frame to the window, aspect ratio kept, black bars: picking
-//! the pixels as XP's `StretchBlt` (COLORONCOLOR) does, with which the original put its
-//! fixed-size pictures in the window (`wmpvis_core::gdi`).
+//! The CPU path to the window (softbuffer, when there is no usable GPU): the frame
+//! laid out and picked as XP's `StretchBlt` (COLORONCOLOR) did
+//! (`wmpvis_core::present`, the same rule the GPU path computes), with the source
+//! column and row of every window pixel cached for the current sizes.
 
 use wmpvis_core::Surface;
-use wmpvis_core::gdi::stretch_map;
+use wmpvis_core::present::{Layout, source};
 
-/// Caches the source column/row of every window pixel for the current sizes.
 #[derive(Default)]
 pub struct Scaler {
-    key: (usize, usize, usize, usize, [usize; 4]),
-    /// Destination rectangle inside the window.
-    rect: (usize, usize, usize, usize),
+    layout: Layout,
     xs: Vec<usize>,
     ys: Vec<usize>,
 }
 
 impl Scaler {
-    fn update(&mut self, sw: usize, sh: usize, dw: usize, dh: usize, crop: [usize; 4]) {
-        if self.key == (sw, sh, dw, dh, crop) {
-            return;
-        }
-        self.key = (sw, sh, dw, dh, crop);
-        // Largest sw:sh rectangle that fits, centred.
-        let (w, h) = if dw * sh <= dh * sw { (dw, dw * sh / sw) } else { (dh * sw / sh, dh) };
-        let (x0, y0) = ((dw - w) / 2, (dh - h) / 2);
-        self.rect = (x0, y0, w, h);
-        // The window shows the frame's shape; `crop` is the part of it shown.
-        let [cl, ct, cr, cb] = crop;
-        self.xs = stretch_map(cr - cl, w).into_iter().map(|x| cl + x).collect();
-        self.ys = stretch_map(cb - ct, h).into_iter().map(|y| ct + y).collect();
-    }
-
     /// Draws `src` into `dst` (`dw` × `dh`, 0x00RRGGBB like [`Surface`]).
     /// `zoom`, if given, is the part of `src` to show (left, top, right, bottom).
     pub fn blit(&mut self, src: &Surface, zoom: Option<[i32; 4]>, dst: &mut [u32], dw: usize, dh: usize) {
-        let (sw, sh) = (src.width(), src.height());
-        if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
-            return;
+        let layout = Layout::new(src.width(), src.height(), dw, dh, zoom);
+        if layout != self.layout {
+            let [cl, ct, cw, ch] = layout.crop;
+            let [_, _, w, h] = layout.rect;
+            self.xs = (0..w).map(|i| (cl + source(i, cw, w)) as usize).collect();
+            self.ys = (0..h).map(|i| (ct + source(i, ch, h)) as usize).collect();
+            self.layout = layout;
         }
-        let crop = zoom
-            .map(|[l, t, r, b]| {
-                [l.max(0) as usize, t.max(0) as usize, (r.max(0) as usize).min(sw), (b.max(0) as usize).min(sh)]
-            })
-            .filter(|[l, t, r, b]| l < r && t < b)
-            .unwrap_or([0, 0, sw, sh]);
-        self.update(sw, sh, dw, dh, crop);
-        let (x0, y0, w, h) = self.rect;
+        let [x0, y0, w, h] = self.layout.rect.map(|v| v as usize);
         for (y, row) in dst.chunks_exact_mut(dw).enumerate().take(dh) {
             if y < y0 || y >= y0 + h {
                 row.fill(0);
@@ -65,25 +45,20 @@ impl Scaler {
 mod tests {
     use super::*;
 
+    /// The cached path gives the reference's pixels.
     #[test]
-    fn letterboxes_and_scales() {
-        let mut s = Surface::new(2, 1);
-        s.row_mut(0).copy_from_slice(&[0xff0000, 0x00ff00]);
-        let mut dst = vec![7; 4 * 4];
-        Scaler::default().blit(&s, None, &mut dst, 4, 4);
-        // 4x2 image centred vertically: rows 1 and 2.
-        assert_eq!(&dst[0..4], &[0; 4]);
-        assert_eq!(&dst[4..8], &[0xff0000, 0xff0000, 0x00ff00, 0x00ff00]);
-        assert_eq!(&dst[8..12], &[0xff0000, 0xff0000, 0x00ff00, 0x00ff00]);
-        assert_eq!(&dst[12..16], &[0; 4]);
-    }
-
-    #[test]
-    fn zooms_into_a_rectangle() {
-        let mut s = Surface::new(4, 1);
-        s.row_mut(0).copy_from_slice(&[1, 2, 3, 4]);
-        let mut dst = vec![0; 4];
-        Scaler::default().blit(&s, Some([1, 0, 3, 1]), &mut dst, 4, 1);
-        assert_eq!(dst, [2, 2, 3, 3]);
+    fn matches_the_reference() {
+        let mut s = Surface::new(37, 23);
+        for (i, p) in s.pixels_mut().iter_mut().enumerate() {
+            *p = (i as u32).wrapping_mul(2_654_435_761) >> 8;
+        }
+        let mut sc = Scaler::default();
+        for (dw, dh, zoom) in [(100, 80, None), (36, 22, None), (38, 24, None), (300, 90, Some([3, 2, 30, 20]))] {
+            let mut a = vec![1; dw * dh];
+            let mut b = vec![2; dw * dh];
+            sc.blit(&s, zoom, &mut a, dw, dh);
+            wmpvis_core::present::blit(&s, &Layout::new(37, 23, dw, dh, zoom), &mut b);
+            assert_eq!(a, b, "{dw}x{dh} {zoom:?}");
+        }
     }
 }

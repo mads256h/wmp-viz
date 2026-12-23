@@ -158,12 +158,41 @@ Left for the next phases: Alchemy's and Plenoptic's blur (`fblur`, four `f32` pe
 1440p, 7 ms), Battery's synchronous enhanced build on few cores (still a 65 ms frame on 4), Bars' full-frame
 fill and copy (1–2 ms). The browser is unchanged (one thread).
 
-**2. Display separated from steps, GPU presentation (wgpu, native and web).**
-- Steps at the original rate on their own clock; presentation at the display's rate with vsync (FIFO or
-  mailbox). Frame pacing, so a 144 Hz display shows every step for the same number of refreshes.
-- Replace softbuffer (native) and `putImageData` (web) with `wgpu`: upload the frame (original mode: its own
-  384×288, a few hundred KB) and scale it in the shader with the XP pixel map as an integer lookup.
-- Web: WebGPU, with WebGL2 for presentation where WebGPU is missing.
+**2. GPU presentation, apart from the steps. ✅ Done.** The frame goes up as it is and is laid out in a shader;
+the pixels are the CPU reference's, checked by reading them back.
+- `wmpvis_core::present`: the layout (`Layout`: the frame's crop, where it goes in the window, letterboxed as
+  the original did) and XP's `StretchBlt` (COLORONCOLOR) pick, `source(i, s, d)`, as integer arithmetic; `blit`
+  is the CPU reference. The app's softbuffer path and the page's 2D-canvas fallback use it.
+- `wmpvis-gpu` (wgpu 31): `Presenter` uploads the frame's bytes (B G R X) to an `Rgba8Unorm` texture through a
+  reused staging belt and draws one triangle; the fragment shader picks the source texel with `textureLoad` by
+  the same integer rule and swizzles (`present.wgsl`). The target is a format (or view) without sRGB encoding,
+  so bytes pass unchanged. `tests/exact.rs` renders frames of 384×288 to 2560×1440 into windows that are one
+  pixel off, much larger, much smaller, and zoomed, reads the target back and compares it with `blit`: identical
+  on an RTX 4070 (Vulkan), the Ryzen's integrated RADV and lavapipe. CI installs lavapipe and sets
+  `WMPVIS_REQUIRE_GPU`, so there it must run rather than skip.
+- The app (`gpu.rs`): the fast adapter by default (an integrated GPU that does not drive the display can leave
+  the window black: seen with RADV under Wayland next to an NVIDIA card); mailbox presentation where offered,
+  vsync otherwise, frame latency 1; the frame uploaded only when a new step has been rendered, the window
+  redrawn on a new step or a resize. softbuffer remains as the fallback (no adapter, or `--cpu-present`).
+- The page (`web/present.js`): WebGL2, the canvas at the stage's size in device pixels, the same rule in GLSL
+  (`texelFetch`, unsigned integers, rows flipped); enhanced frames rendered smaller are scaled smoothly there
+  instead of by CSS. The wasm module now hands out the frame's own pixels (`wmpvis_pixels_ptr`) and the layout
+  (`wmpvis_layout`); `wmpvis_shown_rgba` is the CPU reference and the fallback without WebGL2.
+  `web/perf.py --check` compares the canvas with it for every visualization, original and enhanced, at odd
+  sizes including the one-pixel stretches: identical in headless Chromium (CI runs it too).
+- Steps keep their own clock (`--fps`, 30 by default; the page 30) and presentation follows them, so a fast
+  display shows each step until the next. Exact pacing (each step for the same number of refreshes) is not
+  done: 30 steps on 144 Hz is 4.8 refreshes each, as on any display that is not a multiple of the rate; WMP had
+  the same.
+
+Results:
+- Browser, original Battery with the CPU 6× slower: 11 ms a frame (worst 21) → 3.9 ms (worst 11), all of it
+  rendering; drawing is 0.1–0.2 ms. Enhanced at 1080p the draw is 0.3 ms (1.5 at 4× slower); rendering (one
+  thread) is unchanged, which is phases 3–5.
+- Desktop app, 930×1025 window: present 0.3–0.4 ms in original mode. In enhanced mode the frame is the window's
+  size, and uploading it (3.8 MB) to the RTX 4070 takes 0.2–1.4 ms against 60 µs for a memcpy in memory and
+  0.15 ms to the integrated GPU: the mapped memory sits behind a PCIe link that the driver slows down while the
+  GPU is nearly idle. Phase 4 removes this upload (surfaces stay on the GPU).
 
 **3. Fixed-point full-frame passes (CPU).** Prerequisite for exact GPU passes; also faster with SIMD on the
 CPU (16-bit lanes).

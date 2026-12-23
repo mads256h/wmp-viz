@@ -10,12 +10,15 @@
 // WMP9 rendered visualizations at up to 30 frames a second, and they advance per frame.
 const FPS = 30;
 
+import { createPresenter, layout } from "./present.js";
+
 const { instance } = await WebAssembly.instantiateStreaming(fetch("pkg/wmpvis.wasm"));
 const wasm = instance.exports;
 const h = wasm.wmpvis_new();
 
 const $ = (id) => document.getElementById(id);
-const canvas = $("canvas"), ctx = canvas.getContext("2d");
+const canvas = $("canvas");
+const presenter = createPresenter(canvas, wasm, h);
 const ui = {
   vis: $("vis"), preset: $("preset"), res: $("res"), enhanced: $("enhanced"),
   file: $("file"), mic: $("mic"), share: $("share"), fullscreen: $("fullscreen"),
@@ -23,7 +26,12 @@ const ui = {
 };
 
 const decoder = new TextDecoder();
-const text = (len) => decoder.decode(new Uint8Array(wasm.memory.buffer, wasm.wmpvis_text_ptr(h), len));
+// A module call can grow its memory, which detaches views of the old buffer: call
+// first, then view wasm.memory.buffer.
+const text = (len) => {
+  const ptr = wasm.wmpvis_text_ptr(h);
+  return decoder.decode(new Uint8Array(wasm.memory.buffer, ptr, len));
+};
 
 const params = new URLSearchParams(location.search);
 let needsFrame = true;
@@ -121,9 +129,6 @@ let renderSize = [0, 0];
 function applySize() {
   const k = renderScale();
   const size = stageSize.map((v) => Math.max(1, Math.round(v * k)));
-  // Original frames arrive stretched to fit (shown 1:1); enhanced ones may be smaller and
-  // are scaled up smoothly.
-  canvas.classList.toggle("smooth", ui.enhanced.checked);
   if (size[0] === renderSize[0] && size[1] === renderSize[1]) return;
   renderSize = size;
   wasm.wmpvis_resize(h, size[0], size[1]);
@@ -280,7 +285,8 @@ function feedAudio() {
   for (const block of queue) {
     wasm.wmpvis_audio_ptr(h, block.length);
     // (The pointer is read again after the call: it may have grown the memory.)
-    new Float32Array(wasm.memory.buffer, wasm.wmpvis_audio_ptr(h, block.length), block.length).set(block);
+    const ptr = wasm.wmpvis_audio_ptr(h, block.length);
+    new Float32Array(wasm.memory.buffer, ptr, block.length).set(block);
     wasm.wmpvis_push_audio(h, block.length);
   }
   queue.length = 0;
@@ -307,15 +313,33 @@ addEventListener("keydown", (e) => {
 
 // --- Frame loop ----------------------------------------------------------------------
 
+// The canvas is the stage's size in device pixels; the presenter lays the frame out
+// in it (present.js).
+let drawnSize = [0, 0];
 function draw() {
-  const w = wasm.wmpvis_frame_width(h), hh = wasm.wmpvis_frame_height(h);
-  if (canvas.width !== w || canvas.height !== hh) {
-    canvas.width = w;
-    canvas.height = hh;
-  }
-  const rgba = new Uint8ClampedArray(wasm.memory.buffer, wasm.wmpvis_frame_ptr(h), w * hh * 4);
-  ctx.putImageData(new ImageData(rgba, w, hh), 0, 0);
+  presenter.draw(stageSize[0], stageSize[1]);
+  drawnSize = stageSize;
 }
+
+// For web/perf.py --check: the presenter's pixels against the module's CPU reference.
+window.wmpvisCheck = () => {
+  if (!presenter.read) return { presenter: presenter.kind };
+  const [w, hh] = stageSize;
+  draw();
+  const got = presenter.read();
+  const ptr = wasm.wmpvis_shown_rgba(h, w, hh);
+  const want = new Uint8Array(wasm.memory.buffer, ptr, w * hh * 4);
+  let bad = 0, first = null;
+  for (let k = 0; k < got.length; k += 4) {
+    if (got[k] !== want[k] || got[k + 1] !== want[k + 1] || got[k + 2] !== want[k + 2]) {
+      if (!bad) first = { x: (k / 4) % w, y: Math.floor(k / 4 / w), got: [...got.subarray(k, k + 3)], want: [...want.subarray(k, k + 3)] };
+      bad++;
+    }
+  }
+  const frame = [wasm.wmpvis_frame_width(h), wasm.wmpvis_frame_height(h)];
+  const smooth = layout(wasm, h, w, hh)[10];
+  return { presenter: presenter.kind, canvas: [w, hh], frame, smooth, bad, first };
+};
 
 let next = performance.now(), frames = 0, renderMs = 0, drawMs = 0, worstMs = 0, statsAt = performance.now();
 // The last second's frame times, for web/perf.py and anyone curious (devtools).
@@ -326,6 +350,7 @@ function tick(now) {
     const t0 = performance.now();
     wasm.wmpvis_render(h, playState());
     const t1 = performance.now();
+    presenter.upload();
     draw();
     const t2 = performance.now();
     renderMs += t1 - t0;
@@ -336,6 +361,8 @@ function tick(now) {
     // One frame per period; after a stall, skip ahead rather than render a burst.
     next += 1000 / FPS;
     if (next < now) next = now + 1000 / FPS;
+  } else if (drawnSize !== stageSize) {
+    draw();
   }
   if (now - statsAt >= 1000) {
     const [w, hh] = [wasm.wmpvis_frame_width(h), wasm.wmpvis_frame_height(h)];

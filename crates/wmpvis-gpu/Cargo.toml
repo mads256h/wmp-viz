@@ -1,0 +1,15 @@
+[package]
+name = "wmpvis-gpu"
+description = "GPU presentation (wgpu): frames to the window with XP's StretchBlt pixel rule, exactly"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wmpvis-core = { path = "../wmpvis-core" }
+wgpu = "31"
+bytemuck = "1"
+
+
+
