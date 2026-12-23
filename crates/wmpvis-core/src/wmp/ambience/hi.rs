@@ -253,7 +253,7 @@ impl Ambience {
         let lut: [u32; 256] = core::array::from_fn(|i| rgb(self.pal[i]));
         let fill = fill.then_some(lut[1]);
         if let Some(rec) = &mut self.rec {
-            return rec.present(Present { lut: Box::new(lut), fill, flip: true });
+            return rec.present(Present::Indexed { lut: Box::new(lut), fill, flip: true });
         }
         crate::wmp::hires::present_indexed(&self.a.px, hi.nw as usize, true, &lut, fill, self.out.pixels_mut());
     }

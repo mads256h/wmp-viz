@@ -1,7 +1,10 @@
-//! Enhanced mode's 8-bit pictures (Battery's) on the GPU: runs the
-//! [`Script`]s a visualization records (`wmpvis_core::record`) with compute shaders
-//! that repeat the CPU's integer passes exactly (`indexed/*.wgsl`), then colours
-//! the picture into a [`Presenter`]'s frame. Nothing is read back.
+//! Enhanced mode on the GPU: runs the [`Script`]s a visualization records
+//! (`wmpvis_core::record`) with compute shaders that repeat the CPU's integer
+//! passes exactly, then colours the picture into a [`Presenter`]'s frame. Nothing
+//! is read back. 8-bit pictures (Battery's, Ambience's) here (`indexed/*.wgsl`),
+//! colour ones (Plenoptic's) in [`rgb`].
+
+mod rgb;
 
 use std::collections::HashMap;
 
@@ -41,6 +44,8 @@ pub struct Indexed {
     present: Option<Present>,
     /// Where each pixel's writes start (rebased, and where the last ends).
     runs: Vec<u32>,
+    rgb: rgb::Pipelines,
+    cpics: Option<rgb::Pics>,
 }
 
 /// Whether the adapter can run [`Indexed`] (compute shaders, and storage buffers
@@ -54,7 +59,7 @@ pub fn supported(adapter: &wgpu::Adapter) -> bool {
 
 impl Indexed {
     pub fn new(device: &wgpu::Device) -> Self {
-        let pipeline = |name: &str, src: &str| {
+        let pipeline = &|name: &str, src: &str| {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(name),
                 source: wgpu::ShaderSource::Wgsl(format!("{COMMON}\n{src}").into()),
@@ -79,20 +84,54 @@ impl Indexed {
             maps: HashMap::new(),
             present: None,
             runs: Vec::new(),
+            rgb: rgb::Pipelines::new(pipeline),
+            cpics: None,
         }
     }
 
-    /// The picture's size, once there is one.
+    /// The size of the picture shown, once there is one.
     pub fn size(&self) -> Option<[u32; 2]> {
-        self.pics.as_ref().map(|p| [p.w, p.h])
+        match self.present.as_ref()? {
+            Present::Indexed { .. } => self.pics.as_ref().map(|p| [p.w, p.h]),
+            Present::Colour { .. } => self.cpics.as_ref().map(|p| [p.w, p.h]),
+        }
     }
 
-    /// Records `script`'s passes in `encoder`.
-    pub fn run(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, script: &Script) {
+    /// Records `script`'s passes in `encoder`; an error if the device cannot hold
+    /// its pictures.
+    pub fn run(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        script: &Script,
+    ) -> Result<(), String> {
         let _t = wmpvis_core::profile::span("gpu: record passes");
         for pass in &script.passes {
             match pass {
                 Pass::Reset { w, h } => self.reset(device, *w, *h),
+                Pass::CReset { w, h, n } => {
+                    if !rgb::fits(device, *w, *h) {
+                        self.cpics = None;
+                        return Err(format!("{w}x{h} colour pictures do not fit this device's buffers"));
+                    }
+                    self.cpics = Some(rgb::Pics::new(device, *w, *h, *n));
+                }
+                Pass::CBlur { .. } | Pass::CSample { .. } | Pass::CSprites { .. } | Pass::CBars { .. } => {
+                    if let Some(c) = &self.cpics {
+                        c.run(device, encoder, &self.rgb, pass);
+                    }
+                }
+                Pass::CWrites { pic, writes, runs } => {
+                    let Some(c) = &self.cpics else { continue };
+                    if writes.is_empty() {
+                        continue;
+                    }
+                    let _t = wmpvis_core::profile::span("gpu: writes");
+                    self.runs.clear();
+                    self.runs.extend(script.runs[runs.clone()].iter().map(|&r| r - writes.start as u32));
+                    self.runs.push(writes.len() as u32);
+                    c.writes(device, encoder, &self.rgb, *pic, &script.cwrites[writes.clone()], &self.runs);
+                }
                 Pass::Writes { writes, runs } => self.writes(
                     device,
                     encoder,
@@ -142,6 +181,7 @@ impl Indexed {
         }
         // Maps the visualization no longer holds can never come again.
         self.maps.retain(|_, (m, _)| Map::strong_count(m) > 1);
+        Ok(())
     }
 
     /// The edge strips (`rows` at the top and bottom, `cols` at the sides) through `lut`.
@@ -233,12 +273,32 @@ impl Indexed {
     /// Colours the picture into `presenter`'s frame (as the last script presented
     /// it); false if there is nothing to show yet.
     pub fn colour(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, presenter: &mut Presenter) -> bool {
-        let (Some(p), Some(present)) = (&self.pics, &self.present) else { return false };
-        let data = storage(device, "colour", &colour_data(p, present));
-        let group = bind(device, &self.colour, &[&data, &p.pic[p.cur], &p.out]);
-        dispatch(encoder, &self.colour, &group, p.w * p.h);
-        presenter.copy_frame(device, encoder, &p.out, p.stride, [p.w, p.h]);
+        let Some((out, stride, size)) = self.colour_into(device, encoder) else { return false };
+        presenter.copy_frame(device, encoder, out, stride, size);
         true
+    }
+
+    /// Colours the picture shown into its frame buffer: that, its row stride and
+    /// its size.
+    fn colour_into(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Option<(&wgpu::Buffer, u32, [u32; 2])> {
+        match self.present.as_ref()? {
+            present @ Present::Indexed { .. } => {
+                let p = self.pics.as_ref()?;
+                let data = storage(device, "colour", &colour_data(p, present));
+                let group = bind(device, &self.colour, &[&data, &p.pic[p.cur], &p.out]);
+                dispatch(encoder, &self.colour, &group, p.w * p.h);
+                Some((&p.out, p.stride, [p.w, p.h]))
+            }
+            &Present::Colour { pic, flip, black } => {
+                let c = self.cpics.as_ref()?;
+                c.colour(device, encoder, &self.rgb, pic, flip, black);
+                Some((&c.out, c.stride, [c.w, c.h]))
+            }
+        }
     }
 
     /// Reads the picture back (for checks): one byte a pixel.
@@ -248,27 +308,31 @@ impl Indexed {
         Some(words.into_iter().map(|v| v as u8).collect())
     }
 
+    /// Reads colour picture `pic` back (for checks).
+    pub fn read_colour(&self, device: &wgpu::Device, queue: &wgpu::Queue, pic: u8) -> Option<Vec<[u16; 4]>> {
+        let c = self.cpics.as_ref()?;
+        let words: Vec<u32> = read(device, queue, &c.pic[pic as usize], (c.w * c.h) as u64 * 8);
+        Some(words.chunks(2).map(|v| [v[0] as u16, (v[0] >> 16) as u16, v[1] as u16, (v[1] >> 16) as u16]).collect())
+    }
+
     /// Colours the picture and reads the frame back (for checks): `w`×`h`
     /// 0x00RRGGBB pixels.
     pub fn read_frame(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Vec<u32>> {
-        let (p, present) = (self.pics.as_ref()?, self.present.as_ref()?);
-        let data = storage(device, "colour", &colour_data(p, present));
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("colour") });
-        let group = bind(device, &self.colour, &[&data, &p.pic[p.cur], &p.out]);
-        dispatch(&mut encoder, &self.colour, &group, p.w * p.h);
+        let (out, stride, [w, h]) = self.colour_into(device, &mut encoder)?;
         queue.submit([encoder.finish()]);
-        let rows: Vec<u32> = read(device, queue, &p.out, p.stride as u64 * p.h as u64);
-        let s = (p.stride / 4) as usize;
-        Some(rows.chunks(s).flat_map(|r| r[..p.w as usize].iter().copied()).collect())
+        let rows: Vec<u32> = read(device, queue, out, stride as u64 * h as u64);
+        let s = (stride / 4) as usize;
+        Some(rows.chunks(s).flat_map(|r| r[..w as usize].iter().copied()).collect())
     }
 }
 
 /// The colour pass's data: w, h, stride (words), fill?, fill, flip, the palette.
 fn colour_data(p: &Pics, present: &Present) -> Vec<u32> {
-    let fill = present.fill;
-    [p.w, p.h, p.stride / 4, fill.is_some() as u32, fill.unwrap_or(0), present.flip as u32]
+    let Present::Indexed { lut, fill, flip } = present else { unreachable!("an indexed picture's") };
+    [p.w, p.h, p.stride / 4, fill.is_some() as u32, fill.unwrap_or(0), *flip as u32]
         .into_iter()
-        .chain(present.lut.iter().copied())
+        .chain(lut.iter().copied())
         .collect()
 }
 

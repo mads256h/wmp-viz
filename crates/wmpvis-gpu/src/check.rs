@@ -58,7 +58,7 @@ pub fn compare(
         gpu.render(tl);
         let script = gpu.take_script().ok_or("not recording (enhanced mode off?)")?;
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("check") });
-        ix.run(device, &mut encoder, &script);
+        ix.run(device, &mut encoder, &script).map_err(|e| format!("frame {f}: {e}"))?;
         queue.submit([encoder.finish()]);
         if (f + 1) % every.max(1) != 0 && f + 1 != levels.len() {
             continue;
@@ -103,7 +103,7 @@ pub fn compare_preset(
 }
 
 /// The visualizations whose enhanced mode runs on the GPU.
-pub const KINDS: [Kind; 2] = [Kind::Battery, Kind::Ambience];
+pub const KINDS: [Kind; 3] = [Kind::Battery, Kind::Ambience, Kind::Plenoptic];
 
 /// A quick check of this device before a host uses the GPU path: a few presets
 /// that use every pass, at a small size. `Err` says what differed.
@@ -121,6 +121,12 @@ pub fn selftest(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), String
     for p in [0, 1, 9] {
         compare_preset(device, queue, Kind::Ambience, p, (200, 150), &levels, 8)
             .map_err(|e| format!("Ambience preset {p}: {e}"))?;
+    }
+    // Smokey Circles (a blur into the layer, blended lines, the zoom), Vox (the
+    // spectrum, a blur in place), Flame (sprites added).
+    for p in [1, 3, 4] {
+        compare_preset(device, queue, Kind::Plenoptic, p, (200, 150), &levels, 8)
+            .map_err(|e| format!("Plenoptic preset {p}: {e}"))?;
     }
     Ok(())
 }

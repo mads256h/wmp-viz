@@ -109,14 +109,19 @@ impl Gpu {
         self.indexed.is_some()
     }
 
-    /// After each step: runs what it recorded (`None` if it drew on the CPU).
-    pub fn run(&mut self, script: Option<Script>) {
+    /// After each step: runs what it recorded (`None` if it drew on the CPU). False
+    /// if it cannot (its pictures are too large here): draw on the CPU instead.
+    pub fn run(&mut self, script: Option<Script>) -> bool {
         self.scripted = false;
-        let (Some(ix), Some(script)) = (&mut self.indexed, script) else { return };
+        let (Some(ix), Some(script)) = (&mut self.indexed, script) else { return true };
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("passes") });
-        ix.run(&self.device, &mut encoder, &script);
+        if let Err(e) = ix.run(&self.device, &mut encoder, &script) {
+            eprintln!("enhanced passes on the CPU: {e}");
+            return false;
+        }
         self.queue.submit([encoder.finish()]);
         self.scripted = true;
+        true
     }
 
     /// Shows the frame of step `step` (`frame`, unless the step's passes ran here) in

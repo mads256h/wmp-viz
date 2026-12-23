@@ -324,8 +324,10 @@ impl App {
         self.vis.render(&self.levels);
         let script = self.vis.take_script();
         let scripted = script.is_some();
-        if let Some(Gfx { screen: Screen::Gpu(gpu), .. }) = &mut self.gfx {
-            gpu.run(script);
+        if let Some(Gfx { screen: Screen::Gpu(gpu), .. }) = &mut self.gfx
+            && !gpu.run(script)
+        {
+            self.vis.set_recording(false);
         }
         if scripted != self.scripted {
             self.scripted = scripted;

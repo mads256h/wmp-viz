@@ -243,6 +243,8 @@ pub struct Plenoptic {
     window: (usize, usize),
     /// Enhanced mode's canvas (see `hi`).
     hc: Option<Box<HiCanvas>>,
+    /// Enhanced mode records its passes for the GPU (`record`).
+    record: bool,
 }
 
 impl Default for Plenoptic {
@@ -275,6 +277,7 @@ impl Plenoptic {
             enhanced: false,
             window: (0, 0),
             hc: None,
+            record: false,
         }
     }
 
@@ -427,7 +430,7 @@ impl Plenoptic {
         match hi {
             Some(hi) => {
                 let (lw, lh, _) = Hi::fit(hi.nw, hi.nh, RESOLUTIONS[0]);
-                self.hc = Some(Box::new(HiCanvas::new(hi, lw, lh)));
+                self.hc = Some(Box::new(HiCanvas::new(hi, lw, lh, self.record)));
                 self.out = Surface::new(hi.nw as usize, hi.nh as usize);
             }
             None => {
@@ -449,6 +452,9 @@ impl Plenoptic {
     }
 
     fn present(&mut self) {
+        if let Some(rec) = self.hc.as_mut().and_then(|h| h.rec.as_mut()) {
+            return rec.present(crate::record::Present::Colour { pic: 0, flip: true, black: self.black });
+        }
         if let Some(hc) = &self.hc {
             let (w, h) = (hc.hi.nw as usize, hc.hi.nh as usize);
             let black = self.black;
@@ -481,7 +487,8 @@ impl Visualization for Plenoptic {
     /// `Render` (0x4b8ce422).
     fn render(&mut self, levels: &TimedLevel) {
         let want = self.wanted_hi();
-        if want != self.hc.as_ref().map(|h| h.hi) {
+        let have = self.hc.as_ref().map(|h| (h.hi, h.rec.is_some()));
+        if want.map(|hi| (hi, self.record)) != have {
             self.make_canvas(want);
         }
         let dt = self.take_levels(levels);
@@ -524,6 +531,15 @@ impl Visualization for Plenoptic {
 
     fn enhanced(&self) -> bool {
         self.enhanced
+    }
+
+    fn set_recording(&mut self, on: bool) -> bool {
+        self.record = on;
+        true
+    }
+
+    fn take_script(&mut self) -> Option<crate::record::Script> {
+        self.hc.as_mut().and_then(|h| h.rec.as_mut()).map(|r| r.take())
     }
 
     fn current_preset(&self) -> usize {
