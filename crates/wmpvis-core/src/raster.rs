@@ -12,6 +12,11 @@ use crate::surface::Surface;
 /// Something to draw on, top-down.
 pub trait Canvas {
     fn size(&self) -> (i32, i32);
+    /// The rows it holds, `y0..y1` (all, unless it is one band of a picture drawn on
+    /// threads: shapes then visit only these rows, in the picture's coordinates).
+    fn rows(&self) -> (i32, i32) {
+        (0, self.size().1)
+    }
     /// Moves the pixel at `(x, y)` (on the canvas) towards `c` by `a` (0..=1).
     fn blend(&mut self, x: i32, y: i32, c: u32, a: f32);
     /// Pixels `x0..=x1` × `y0..=y1` (on the canvas) are about to change.
@@ -49,6 +54,52 @@ impl Canvas for Bytes<'_> {
             *d = (*d as f32 + (c as u8 as f32 - *d as f32) * a + 0.5) as u8;
         }
     }
+}
+
+/// One band of a 0x00RRGGBB picture (`w` × `h`), from row `y0`: drawing on it touches
+/// only its rows.
+pub struct Band<'a> {
+    pub px: &'a mut [u32],
+    pub w: i32,
+    pub h: i32,
+    pub y0: i32,
+}
+
+impl Canvas for Band<'_> {
+    fn size(&self) -> (i32, i32) {
+        (self.w, self.h)
+    }
+
+    fn rows(&self) -> (i32, i32) {
+        (self.y0, self.y0 + (self.px.len() / self.w.max(1) as usize) as i32)
+    }
+
+    fn blend(&mut self, x: i32, y: i32, c: u32, a: f32) {
+        blend(&mut self.px[((y - self.y0) * self.w + x) as usize], c, a);
+    }
+}
+
+/// A shape to draw, recorded so it can be drawn on bands on threads ([`draw_par`]).
+#[derive(Clone, Copy, Debug)]
+pub enum Op {
+    Line { x0: f64, y0: f64, x1: f64, y1: f64, width: f64, c: u32 },
+    Disc { cx: f64, cy: f64, diameter: f64, c: u32 },
+}
+
+/// Draws `ops` in order on `out`, on threads by bands of rows: every pixel sees the
+/// same shapes in the same order as drawing them one by one, so the result is the
+/// same, whatever the number of threads.
+pub fn draw_par(out: &mut Surface, ops: &[Op]) {
+    let (w, h) = (out.width(), out.height() as i32);
+    crate::wmp::hires::par_bands_of(out.pixels_mut(), w, 8, |y0, px| {
+        let mut band = Band { px, w: w as i32, h, y0: y0 as i32 };
+        for op in ops {
+            match *op {
+                Op::Line { x0, y0, x1, y1, width, c } => line(&mut band, x0, y0, x1, y1, width, c),
+                Op::Disc { cx, cy, diameter, c } => disc(&mut band, cx, cy, diameter, c),
+            }
+        }
+    });
 }
 
 /// `dst` moved towards `c` by `a` (0..=1), per channel.
@@ -113,9 +164,12 @@ fn segment_distance(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> f64
 
 /// Calls `f(x, y, coverage)` once for every pixel a segment `width` wide with round
 /// ends touches: column by column (or row by row, along the longer axis), over the
-/// span the stroke can reach in that column.
+/// span the stroke can reach in that column. Only rows `rows.0..rows.1` are visited
+/// (a band of the picture: the coordinates stay the picture's, so the coverage is
+/// the same whatever the bands).
 pub(crate) fn segment_pixels(
     (w, h): (i32, i32),
+    rows: (i32, i32),
     (x0, y0, x1, y1): (f64, f64, f64, f64),
     width: f64,
     mut f: impl FnMut(i32, i32, f32),
@@ -129,12 +183,18 @@ pub(crate) fn segment_pixels(
     // How far the stroke reaches across, measured along v.
     let len = (du * du + dv * dv).sqrt();
     let reach = if du.abs() > 1e-9 { r * len / du.abs() } else { r };
-    let (ua, ub) = (((u0.min(u1) - r).floor() as i32).max(0), ((u0.max(u1) + r).ceil() as i32).min(nu));
+    let (mut ua, mut ub) = (((u0.min(u1) - r).floor() as i32).max(0), ((u0.max(u1) + r).ceil() as i32).min(nu));
+    let (mut vlo, mut vhi) = (0, nv);
+    if x_major {
+        (vlo, vhi) = (rows.0.max(0), rows.1.min(nv));
+    } else {
+        (ua, ub) = (ua.max(rows.0), ub.min(rows.1));
+    }
     for u in ua..ub {
         let uc = u as f64 + 0.5;
         let t = if du.abs() > 1e-9 { ((uc - u0) / du).clamp(0.0, 1.0) } else { 0.5 };
         let vc = v0 + t * dv;
-        let (va, vb) = (((vc - reach).floor() as i32).max(0), ((vc + reach).ceil() as i32).min(nv));
+        let (va, vb) = (((vc - reach).floor() as i32).max(vlo), ((vc + reach).ceil() as i32).min(vhi));
         for v in va..vb {
             let (px, py) = if x_major { (u, v) } else { (v, u) };
             let d = segment_distance(px as f64 + 0.5, py as f64 + 0.5, x0, y0, x1, y1);
@@ -159,7 +219,8 @@ pub fn line(cv: &mut impl Canvas, x0: f64, y0: f64, x1: f64, y1: f64, width: f64
         return;
     }
     cv.touch(bx0, by0, bx1, by1);
-    segment_pixels(size, (x0, y0, x1, y1), width, |x, y, a| cv.blend(x, y, c, a));
+    let rows = cv.rows();
+    segment_pixels(size, rows, (x0, y0, x1, y1), width, |x, y, a| cv.blend(x, y, c, a));
 }
 
 /// Coverage of a pixel whose centre is `d` from the centre of a dot `diameter` wide.
@@ -173,7 +234,8 @@ pub fn disc(cv: &mut impl Canvas, cx: f64, cy: f64, diameter: f64, c: u32) {
     let (w, h) = cv.size();
     let r = diameter.max(1.0) * 0.5 + 1.0;
     let (xa, xb) = (((cx - r).floor() as i32).max(0), ((cx + r).ceil() as i32).min(w));
-    let (ya, yb) = (((cy - r).floor() as i32).max(0), ((cy + r).ceil() as i32).min(h));
+    let rows = cv.rows();
+    let (ya, yb) = (((cy - r).floor() as i32).max(rows.0.max(0)), ((cy + r).ceil() as i32).min(rows.1.min(h)));
     if xa >= xb || ya >= yb {
         return;
     }
@@ -206,7 +268,7 @@ impl Mask {
     /// A segment `width` wide with round ends (consecutive segments join smoothly).
     pub fn line(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, width: f64) {
         let (w, a, rows, touched) = (self.w, &mut self.a, &mut self.rows, &mut self.touched);
-        segment_pixels((self.w, self.h), (x0, y0, x1, y1), width, |x, y, c| {
+        segment_pixels((self.w, self.h), (0, self.h), (x0, y0, x1, y1), width, |x, y, c| {
             let i = (y * w + x) as usize;
             let p = &mut a[i];
             if *p == 0.0 {
@@ -272,6 +334,45 @@ mod tests {
         for i in 0..s.pixels().len() {
             assert_eq!(s.pixels()[i], a.pixels()[i].max(b.pixels()[i]), "pixel {i}");
         }
+    }
+
+    /// Bands on threads draw exactly what one pass does.
+    #[test]
+    fn draw_par_matches_drawing_in_order() {
+        let (w, h) = (301, 203);
+        let mut seed = 12345u32;
+        let mut r = |n: f64| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 8) as f64 / (1u32 << 24) as f64 * n - n * 0.1
+        };
+        let ops: Vec<Op> = (0..400)
+            .map(|i| {
+                let c = (i * 0x10_3050) & 0xff_ffff;
+                if i % 3 == 0 {
+                    Op::Disc { cx: r(w as f64), cy: r(h as f64), diameter: 0.5 + r(9.0).abs(), c }
+                } else {
+                    Op::Line {
+                        x0: r(w as f64),
+                        y0: r(h as f64),
+                        x1: r(w as f64),
+                        y1: r(h as f64),
+                        width: 0.3 + r(6.0).abs(),
+                        c,
+                    }
+                }
+            })
+            .collect();
+        let mut one = Surface::new(w, h);
+        for op in &ops {
+            match *op {
+                Op::Line { x0, y0, x1, y1, width, c } => line(&mut one, x0, y0, x1, y1, width, c),
+                Op::Disc { cx, cy, diameter, c } => disc(&mut one, cx, cy, diameter, c),
+            }
+        }
+        let mut par = Surface::new(w, h);
+        draw_par(&mut par, &ops);
+        assert!(one.pixels() == par.pixels());
+        assert!(one.pixels().iter().filter(|&&p| p != 0).count() > w * h / 4);
     }
 
     #[test]

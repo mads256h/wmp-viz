@@ -130,9 +130,9 @@ impl HiCanvas {
                 if sy0.max(sy1) < top || sy0.min(sy1) > bottom {
                     continue;
                 }
-                let o = y0 as f64;
-                raster::segment_pixels((w as i32, bh as i32), (x0, sy0 - o, x1, sy1 - o), k, |x, y, a| {
-                    let i = y as usize * w + x as usize;
+                let rows = (y0 as i32, (y0 + bh) as i32);
+                raster::segment_pixels((w as i32, self.hi.nh), rows, (x0, sy0, x1, sy1), k, |x, y, a| {
+                    let i = (y as usize - y0) * w + x as usize;
                     let p = &mut band[i][3];
                     if *p == 0.0 {
                         touched.push(i);

@@ -123,13 +123,40 @@ The browser (1080p window, wasm, one thread; render + draw per frame):
 
 The canvas draw (`putImageData`) measures 0.3–1.7 ms, but compositing is not counted.
 
-**1. CPU: parallel passes and no spikes.** These help native at once and the browser's fallback later.
-- Run `Blur::run`, `remap`, Spikes' and Bars' full-frame passes, and the RGB conversion over row bands
-  (`par_bands`). Each pixel is independent, so the output stays identical.
-- Build movement maps ahead of time: the map a preset or movement will need, made on a worker thread as soon
-  as it is chosen (or computed in parallel and cached per preset and size). No more 100–200 ms frames.
-- Expected on the development machine at 1440p: Battery and Ambience from 33–37 ms to about 4–6 ms; Spikes under
-  2 ms. That is the fallback's level, not the target: on the reference machine it would still be 15–25 ms.
+**1. CPU: parallel passes and no spikes. ✅ Done.** Every change keeps the output: the enhanced goldens are
+unchanged with 1, 3, 7 and 12 threads, and all 182 captures still match the DLLs.
+- `hires::Blur::run` and `remap` (Battery, Ambience) on row bands; the indexed present (`present_indexed`,
+  a 256-entry table) on row bands.
+- Map builds on threads: each entry is pure, so the deterministic part runs on threads and only the
+  `rand()` part stays in order. Battery: `finish_rows` computes the original's base positions in parallel,
+  then jitters and stores in the original order; enhanced rows draw Swirl's jitter values first, then
+  compute the rows in parallel, and the synchronous build does all remaining rows in one call (the same
+  `rand()` calls). Ambience: `Geom::polar` by rows, `hires::upsample` by rows.
+- Shapes on threads: `raster::draw_par` replays recorded shapes (`raster::Op`) on each band, clipped to its
+  rows (`Canvas::rows`, `segment_pixels`' row range) without moving the coordinates, so each pixel gets the
+  same shapes in the same order and the same coverage (a test compares it with drawing in order). Spikes
+  draws its rays this way. Alchemy's and Plenoptic's banded lines now clip the same way; they used to shift
+  the coordinates by the band's first row, which is not exact in `f64` and so could have depended on the
+  number of threads.
+- `visbench --preset N` times one preset.
+
+Results, enhanced at 1440p (mean, worst in brackets), on the development machine:
+
+| | before | all threads | 4 cores |
+|---|---|---|---|
+| Battery | 33 ms (196) | 5.0 ms (28) | 9.7 ms (65) |
+| Ambience | 38 ms (155) | 6.2 ms (16) | 11.6 ms (39) |
+| Spikes | 7.7 ms (19) | 2.5 ms (4.8) | 3.7 ms (6.5) |
+| Alchemy | 14 ms (32) | 15 ms (36), unchanged | 24 ms (47) |
+| Plenoptic | 13 ms (35) | 11.6 ms (24) | 14.7 ms (34) |
+| Bars, Particle | 2.1, 0.6 ms | the same | the same |
+
+Map builds: Battery's synchronous enhanced build 96 → 11.5 ms; original mode Battery 28 → 3.2 ms, Ambience
+15.5 → 1.5 ms (no more original-mode hitches); Ambience's enhanced build + upsample 53 + 32 → 6 + 3.5 ms.
+
+Left for the next phases: Alchemy's and Plenoptic's blur (`fblur`, four `f32` per pixel: memory-bound at
+1440p, 7 ms), Battery's synchronous enhanced build on few cores (still a 65 ms frame on 4), Bars' full-frame
+fill and copy (1–2 ms). The browser is unchanged (one thread).
 
 **2. Display separated from steps, GPU presentation (wgpu, native and web).**
 - Steps at the original rate on their own clock; presentation at the display's rate with vsync (FIFO or

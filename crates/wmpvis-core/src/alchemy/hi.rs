@@ -249,9 +249,10 @@ impl AlchemyHi {
                 if sy0.max(sy1) < top || sy0.min(sy1) > bottom {
                     continue;
                 }
-                let o = y0 as f64;
-                crate::raster::segment_pixels((w as i32, bh as i32), (x0, sy0 - o, x1, sy1 - o), 3.0 * k, |x, y, _| {
-                    let (px, py) = (x as f64 + 0.5, (y0 + y as usize) as f64 + 0.5);
+                let rows = (y0 as i32, (y0 + bh) as i32);
+                crate::raster::segment_pixels((w as i32, hi.nh), rows, (x0, sy0, x1, sy1), 3.0 * k, |x, y, _| {
+                    let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+                    let y = y - y0 as i32;
                     if px < x_lo || px >= x_hi || py < y_lo || py >= y_hi {
                         return;
                     }

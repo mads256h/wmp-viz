@@ -181,6 +181,8 @@ impl Spikes {
         let k = (w as f64 / REFERENCE.0).min(h as f64 / REFERENCE.1);
         let dots = self.settings.dots;
         let step = std::f64::consts::PI / RAYS as f64;
+        // The rays in drawing order, then drawn on bands of rows on threads.
+        let mut ops = Vec::with_capacity(RAYS * 2);
         for i in 0..RAYS {
             let a = (i as f64 + 0.5) * step;
             let chans: &[(usize, f64)] = if self.channels > 1 { &[(0, 1.0), (1, -1.0)] } else { &[(0, 1.0)] };
@@ -192,14 +194,15 @@ impl Spikes {
                 let dy = a.sin() * r;
                 let ys = if self.channels > 1 { [cy - sign * dy, f64::NAN] } else { [cy - dy, cy + dy] };
                 for y in ys.into_iter().filter(|y| !y.is_nan()) {
-                    if dots {
-                        raster::disc(out, x, y, k, c);
+                    ops.push(if dots {
+                        raster::Op::Disc { cx: x, cy: y, diameter: k, c }
                     } else {
-                        raster::line(out, cx, cy, x, y, k, c);
-                    }
+                        raster::Op::Line { x0: cx, y0: cy, x1: x, y1: y, width: k, c }
+                    });
                 }
             }
         }
+        raster::draw_par(out, &ops);
     }
 }
 

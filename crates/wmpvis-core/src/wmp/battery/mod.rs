@@ -606,15 +606,10 @@ impl Battery {
     fn present(&mut self, pal: &[u32; 256], fill: bool) {
         let _t = crate::profile::span("present");
         let rgb = |c: u32| (c & 0xff) << 16 | (c & 0xff00) | (c >> 16) & 0xff;
-        let (w, h) = self.e.dims();
-        let w = w as usize;
-        let px1 = rgb(pal[1]);
-        for y in 0..h as usize {
-            let src = &self.e.a[y * w..][..w];
-            for (d, &s) in self.out.row_mut(y).iter_mut().zip(src) {
-                *d = if fill { px1 } else { rgb(pal[s as usize]) };
-            }
-        }
+        let lut: [u32; 256] = core::array::from_fn(|i| rgb(pal[i]));
+        let w = self.e.dims().0 as usize;
+        let fill = fill.then_some(lut[1]);
+        crate::wmp::hires::present_indexed(&self.e.a, w, false, &lut, fill, self.out.pixels_mut());
     }
 }
 

@@ -268,7 +268,7 @@ impl Movements {
                 _ => None,
             };
             let m = &mut self.list[i];
-            m.build_rows_hi(rng, fill.as_deref());
+            m.build_rows_hi(rng, fill.as_deref(), 3);
             if let (Some(old), Some(p)) = (fill, m.prev) {
                 self.list[p].fmap = old;
             }
@@ -398,8 +398,10 @@ impl Movement {
     fn sync_build(&mut self, rng: &mut MsvcRand, cache: &mut MapCache) {
         let _t = crate::profile::span("map build (sync)");
         if self.hi.is_some() {
-            while !self.built {
-                self.build_rows_hi(rng, None);
+            // All the rest in one go: the same `rand()` calls in the same order.
+            if !self.built {
+                let rest = self.hi.expect("enhanced").rh;
+                self.build_rows_hi(rng, None, rest);
             }
             return;
         }
@@ -417,9 +419,7 @@ impl Movement {
             }
         }
         let whole = self.row == 0;
-        while !self.built {
-            self.build_rows(rng, None);
-        }
+        self.finish_rows(rng);
         if whole && self.cacheable {
             cache.insert(self.key(), core::mem::take(&mut self.rec));
         }
@@ -448,6 +448,37 @@ impl Movement {
                 return;
             }
         }
+    }
+
+    /// The rest of the map at once, as [`Movement::build_rows`] would make it: the base
+    /// positions (pure) on threads, then the jitter and stores in its order, so
+    /// `rand()` is called as often and in the same order.
+    fn finish_rows(&mut self, rng: &mut MsvcRand) {
+        if self.row == 0 {
+            self.rec.clear();
+        }
+        let (w, r0) = (self.w as usize, self.row.max(0) as usize);
+        let rows = (self.h as usize).saturating_sub(r0);
+        let mut bases = vec![(0, 0); rows * w];
+        let me = &*self;
+        crate::wmp::hires::par_bands_of(&mut bases, w, 2, |y0, band| {
+            for (k, row) in band.chunks_mut(w).enumerate() {
+                let y = (r0 + y0 + k) as i32;
+                for (x, b) in row.iter_mut().enumerate() {
+                    *b = me.base(x as i32, y);
+                }
+            }
+        });
+        for (i, &b) in bases.iter().enumerate() {
+            let (x, y) = ((i % w) as i32, (r0 + i / w) as i32);
+            if self.cacheable {
+                self.rec.push(b);
+            }
+            let (sx, sy) = self.jitter(x, y, b, rng);
+            self.store(x, y, sx, sy, None);
+        }
+        self.row = self.h;
+        self.built = true;
     }
 
     /// Base positions only (no jitter, no map), up to `rows` rows; true when done.
@@ -524,45 +555,59 @@ impl Movement {
     /// formulas at its logical position, as many native rows as the original's three
     /// rows are of its surface, so the build takes as many frames. Swirl makes the
     /// original's `rand()` calls for them (one a pixel of the reference surface).
-    fn build_rows_hi(&mut self, rng: &mut MsvcRand, old: Option<&[[f32; 2]]>) {
+    fn build_rows_hi(&mut self, rng: &mut MsvcRand, old: Option<&[[f32; 2]]>, lrows: i32) {
         let _t = crate::profile::span("map rows (hi)");
         let hi = self.hi.expect("enhanced");
-        let target = (self.lrow + 3).min(hi.rh);
+        let target = (self.lrow + lrows).min(hi.rh);
         if self.kind == Kind::Swirl {
             for _ in 0..(target - self.lrow) * hi.rw {
                 rng.rand();
             }
         }
         let end = if target >= hi.rh { hi.nh } else { (hi.nh as i64 * target as i64 / hi.rh as i64) as i32 };
-        while self.row < end {
-            let ny = self.row;
-            let y = hi.ly(ny);
-            for nx in 0..hi.nw {
-                let x = hi.lx(nx);
-                let (mut sx, mut sy) = self.base_f(x, y);
-                if self.kind == Kind::Swirl {
-                    // One value for both axes, uniform with the original's mean
-                    // (−0.5) and variance (1.25).
-                    let d = self.jitter_rng.rand() as f64 / 32768.0 * 3.872983346207417 - 2.4364916731037085;
-                    sy += if y < self.cy as f64 { -d } else { d };
-                    sx += if x < self.cx as f64 { -d } else { d };
-                }
-                // Off the surface as the original's truncated position would be.
-                let (w, h) = (self.w as f64, self.h as f64);
-                if sx <= -1.0 || sx >= w {
-                    sx = if self.keep_oob { x } else { self.oob.0 as f64 };
-                }
-                if sy <= -1.0 || sy >= h {
-                    sy = if self.keep_oob { y } else { self.oob.1 as f64 };
-                }
-                let i = (ny * hi.nw + nx) as usize;
-                self.fmap[i] = [((sx + 0.5) * hi.kx - 0.5) as f32, ((sy + 0.5) * hi.ky - 0.5) as f32];
-                if let Some(old) = old {
-                    self.fold[i] = old[i];
+        let (nw, r0) = (hi.nw as usize, self.row.max(0) as usize);
+        let span = r0 * nw..(end.max(self.row) as usize) * nw;
+        // Swirl's jitter, one value a pixel in row order (its own generator), then the
+        // rows on threads: each pixel is its own.
+        let jitter: Vec<f64> = if self.kind == Kind::Swirl {
+            // One value for both axes, uniform with the original's mean (−0.5) and
+            // variance (1.25).
+            span.clone()
+                .map(|_| self.jitter_rng.rand() as f64 / 32768.0 * 3.872983346207417 - 2.4364916731037085)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut fmap = core::mem::take(&mut self.fmap);
+        let me = &*self;
+        crate::wmp::hires::par_bands_of(&mut fmap[span.clone()], nw, 2, |y0, band| {
+            for (k, row) in band.chunks_mut(nw).enumerate() {
+                let ny = (r0 + y0 + k) as i32;
+                let y = hi.ly(ny);
+                for (nx, out) in row.iter_mut().enumerate() {
+                    let x = hi.lx(nx as i32);
+                    let (mut sx, mut sy) = me.base_f(x, y);
+                    if let Some(&d) = jitter.get((y0 + k) * nw + nx) {
+                        sy += if y < me.cy as f64 { -d } else { d };
+                        sx += if x < me.cx as f64 { -d } else { d };
+                    }
+                    // Off the surface as the original's truncated position would be.
+                    let (w, h) = (me.w as f64, me.h as f64);
+                    if sx <= -1.0 || sx >= w {
+                        sx = if me.keep_oob { x } else { me.oob.0 as f64 };
+                    }
+                    if sy <= -1.0 || sy >= h {
+                        sy = if me.keep_oob { y } else { me.oob.1 as f64 };
+                    }
+                    *out = [((sx + 0.5) * hi.kx - 0.5) as f32, ((sy + 0.5) * hi.ky - 0.5) as f32];
                 }
             }
-            self.row += 1;
+        });
+        self.fmap = fmap;
+        if let Some(old) = old {
+            self.fold[span.clone()].copy_from_slice(&old[span]);
         }
+        self.row = end.max(self.row);
         self.lrow = target;
         if self.lrow >= hi.rh {
             self.built = true;
