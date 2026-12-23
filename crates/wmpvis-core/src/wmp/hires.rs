@@ -68,14 +68,31 @@ impl Hi {
     }
 }
 
-/// Runs `f(first_row, band)` over bands of `buf`'s rows (`w` long) on up to 12
-/// threads; on one where there are none (wasm).
+/// How many threads to split `h` rows over: up to 12, at least 32 rows each; one
+/// where there are none (wasm). `WMPVIS_THREADS` caps it (1 to time the
+/// single-threaded browser build natively).
+pub(crate) fn threads(h: usize) -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let cap = *CAP.get_or_init(|| {
+            let env = std::env::var("WMPVIS_THREADS").ok().and_then(|v| v.parse().ok());
+            env.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()).min(12))
+        });
+        cap.min(h / 32).max(1)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = h;
+        1
+    }
+}
+
+/// Runs `f(first_row, band)` over bands of `buf`'s rows (`w` long) on
+/// [`threads`] threads.
 pub(crate) fn par_bands<T: Send>(buf: &mut [T], w: usize, f: impl Fn(usize, &mut [T]) + Sync) {
     let h = buf.len() / w.max(1);
-    #[cfg(not(target_arch = "wasm32"))]
-    let n = std::thread::available_parallelism().map_or(1, |n| n.get()).min(12).min(h / 32).max(1);
-    #[cfg(target_arch = "wasm32")]
-    let n = 1;
+    let n = threads(h);
     if n <= 1 {
         return f(0, buf);
     }

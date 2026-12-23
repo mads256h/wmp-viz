@@ -18,9 +18,8 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
 use wmpvis_core::alchemy::Alchemy;
-use wmpvis_core::debug::Scope;
+use wmpvis_core::catalog::Kind;
 use wmpvis_core::live::LiveAnalyzer;
-use wmpvis_core::wmp::{Ambience, Bars, Battery, Particle, Plenoptic, Spikes};
 use wmpvis_core::{PlayState, TimedLevel, Visualization};
 
 const USAGE: &str = "\
@@ -53,92 +52,24 @@ usage: wmpvis [options]
 
 keys: V next visualization, P next preset, R next render size (Battery), E enhanced mode, F / F11 / double click fullscreen, Esc leave fullscreen, Q quit";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum VisKind {
-    Alchemy,
-    Bars,
-    Spikes,
-    Particle,
-    Plenoptic,
-    Ambience,
-    Battery,
-    Scope,
-}
-
-impl VisKind {
-    const ALL: [VisKind; 8] = [
-        VisKind::Alchemy,
-        VisKind::Bars,
-        VisKind::Spikes,
-        VisKind::Particle,
-        VisKind::Plenoptic,
-        VisKind::Ambience,
-        VisKind::Battery,
-        VisKind::Scope,
-    ];
-
-    fn create(self, seed: u32, effects: Option<u32>, preset: usize) -> Box<dyn Visualization> {
-        match self {
-            VisKind::Alchemy => {
-                let mut a = Alchemy::new(seed);
-                if let Some(mask) = effects {
-                    // Like the harness's --effects: an unused type, so no render step picks them.
-                    for (i, e) in a.effects.iter_mut().enumerate() {
-                        if mask & (1 << i) == 0 {
-                            e.base_mut().kind = 0x7fff;
-                        }
-                    }
-                }
-                Box::new(a)
+/// The visualization `kind` as `catalog::Kind::create` makes it, Alchemy limited to
+/// the effects in `effects` (a bit mask of registry indices) if given.
+fn create(kind: Kind, seed: u32, effects: Option<u32>, preset: usize) -> Box<dyn Visualization> {
+    if let (Kind::Alchemy, Some(mask)) = (kind, effects) {
+        let mut a = Alchemy::new(seed);
+        // Like the harness's --effects: an unused type, so no render step picks them.
+        for (i, e) in a.effects.iter_mut().enumerate() {
+            if mask & (1 << i) == 0 {
+                e.base_mut().kind = 0x7fff;
             }
-            VisKind::Bars => {
-                // The window size arrives with the first tick.
-                let mut b = Bars::new(384, 288);
-                b.media_info(2); // the capture is always stereo
-                b.select_preset(preset);
-                Box::new(b)
-            }
-            VisKind::Spikes => {
-                let mut s = Spikes::new(384, 288);
-                s.media_info(2);
-                s.select_preset(preset);
-                Box::new(s)
-            }
-            VisKind::Particle => {
-                let mut p = Particle::new(384, 288);
-                p.media_info(2);
-                p.select_preset(preset);
-                Box::new(p)
-            }
-            VisKind::Plenoptic => {
-                // Random's picks come from rand(), whose state WMP shares with other code.
-                let mut p = Plenoptic::with_rand_state(seed);
-                p.media_info(2);
-                p.select_preset(preset);
-                Box::new(p)
-            }
-            VisKind::Ambience => {
-                // Palette changes and Random's picks come from rand(); Random reseeds it
-                // with time().
-                let mut a = Ambience::with_rand_state(seed);
-                a.set_time(seed);
-                a.media_info(2);
-                a.select_preset(preset);
-                Box::new(a)
-            }
-            VisKind::Battery => {
-                // Palette changes come from rand(), seeded with time() on creation.
-                let mut b = Battery::with_rand_state(seed);
-                b.select_preset(preset);
-                Box::new(b)
-            }
-            VisKind::Scope => Box::new(Scope::new(384, 288)),
         }
+        return Box::new(a);
     }
+    kind.create(seed, preset)
 }
 
 struct Options {
-    vis: VisKind,
+    vis: Kind,
     seed: Option<u32>,
     /// Bit mask of Alchemy registry indices to keep.
     effects: Option<u32>,
@@ -160,7 +91,7 @@ struct Options {
 
 fn parse_args() -> Result<Option<Options>, String> {
     let mut o = Options {
-        vis: VisKind::Alchemy,
+        vis: Kind::Alchemy,
         seed: None,
         effects: None,
         preset: 0,
@@ -177,17 +108,8 @@ fn parse_args() -> Result<Option<Options>, String> {
         let mut value = || args.next().ok_or(format!("{a} needs a value"));
         match a.as_str() {
             "--vis" => {
-                o.vis = match value()?.as_str() {
-                    "alchemy" => VisKind::Alchemy,
-                    "bars" => VisKind::Bars,
-                    "spikes" => VisKind::Spikes,
-                    "particle" => VisKind::Particle,
-                    "plenoptic" => VisKind::Plenoptic,
-                    "ambience" => VisKind::Ambience,
-                    "battery" => VisKind::Battery,
-                    "scope" => VisKind::Scope,
-                    v => return Err(format!("unknown visualization {v:?}")),
-                }
+                let v = value()?;
+                o.vis = Kind::from_id(&v).ok_or(format!("unknown visualization {v:?}"))?;
             }
             "--seed" => o.seed = Some(value()?.parse().map_err(|_| "bad --seed")?),
             "--bass-bounce" => o.bass_bounce = true,
@@ -236,7 +158,7 @@ struct App {
     options: Options,
     capture: Result<Capture, String>,
     vis: Box<dyn Visualization>,
-    kind: VisKind,
+    kind: Kind,
     /// WMP's analysis, fed with the captured audio.
     live: Option<LiveAnalyzer>,
     levels: TimedLevel,
@@ -276,7 +198,7 @@ impl App {
             }
         };
         let kind = options.vis;
-        let mut vis = kind.create(options.seed.unwrap_or_else(time_seed), options.effects, options.preset);
+        let mut vis = create(kind, options.seed.unwrap_or_else(time_seed), options.effects, options.preset);
         if let Some(r) = options.resolution {
             vis.set_resolution(r);
         }
@@ -370,9 +292,9 @@ impl App {
     }
 
     fn next_vis(&mut self) {
-        let i = VisKind::ALL.iter().position(|&k| k == self.kind).unwrap_or(0);
-        self.kind = VisKind::ALL[(i + 1) % VisKind::ALL.len()];
-        self.vis = self.kind.create(time_seed(), self.options.effects, 0);
+        let i = Kind::ALL.iter().position(|&k| k == self.kind).unwrap_or(0);
+        self.kind = Kind::ALL[(i + 1) % Kind::ALL.len()];
+        self.vis = create(self.kind, time_seed(), self.options.effects, 0);
         self.vis.set_enhanced(self.options.enhanced);
         self.update_title();
     }
