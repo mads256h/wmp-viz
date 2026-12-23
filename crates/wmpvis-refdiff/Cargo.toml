@@ -8,3 +8,6 @@ publish.workspace = true
 
 [dependencies]
 wmpvis-core = { path = "../wmpvis-core" }
+
+[features]
+profile = ["wmpvis-core/profile"]

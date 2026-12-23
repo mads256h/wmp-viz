@@ -396,6 +396,7 @@ impl Movement {
 
     /// The loop in 0x4b8bf73e, from the cache when the build has not started.
     fn sync_build(&mut self, rng: &mut MsvcRand, cache: &mut MapCache) {
+        let _t = crate::profile::span("map build (sync)");
         if self.hi.is_some() {
             while !self.built {
                 self.build_rows_hi(rng, None);
@@ -524,6 +525,7 @@ impl Movement {
     /// rows are of its surface, so the build takes as many frames. Swirl makes the
     /// original's `rand()` calls for them (one a pixel of the reference surface).
     fn build_rows_hi(&mut self, rng: &mut MsvcRand, old: Option<&[[f32; 2]]>) {
+        let _t = crate::profile::span("map rows (hi)");
         let hi = self.hi.expect("enhanced");
         let target = (self.lrow + 3).min(hi.rh);
         if self.kind == Kind::Swirl {

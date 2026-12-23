@@ -68,6 +68,7 @@ impl HiCanvas {
     /// 0x4b8cf117 scaled: the main canvas blurred into the layer canvas
     /// (`in_place` false) or into itself, each channel less the pass's loss.
     pub fn blur(&mut self, fade: u8, in_place: bool) {
+        let _t = crate::profile::span("blur (plenoptic)");
         let (w, h) = (self.hi.nw as usize, self.hi.nh as usize);
         let loss = if in_place { 2.0 * fade as f32 + 0.75 } else { fade as f32 + 0.375 };
         if !in_place && self.c.len() != w * h {
@@ -82,6 +83,7 @@ impl HiCanvas {
     /// 0x4b8cefa5 between pixels: the layer canvas magnified by `zoom` about the
     /// centre into the main canvas.
     pub fn zoom(&mut self, zoom: f64) {
+        let _t = crate::profile::span("zoom");
         let (w, h) = (self.hi.nw as usize, self.hi.nh as usize);
         let [cx, cy] = self.hi.native((self.lw / 2) as f64, (self.lh / 2) as f64);
         let (cx, cy, inv) = (cx as f64, cy as f64, 1.0 / zoom);
@@ -113,6 +115,7 @@ impl HiCanvas {
     /// canvas, each pixel once by its largest coverage (gathered in the unused alpha
     /// lane). Bands of rows run in parallel, each drawing its part of every segment.
     fn polyline(&mut self, pts: &[(f64, f64)], c: u32, op: Op) {
+        let _t = crate::profile::span("polyline");
         let (kx, ky, k) = (self.hi.kx, self.hi.ky, self.hi.k());
         let segs: Vec<[f64; 4]> =
             pts.windows(2).map(|p| [p[0].0 * kx, p[0].1 * ky, p[1].0 * kx, p[1].1 * ky]).collect();
@@ -193,6 +196,7 @@ impl HiCanvas {
     /// Vox's spectrum (0x4b8d02fd) per native column: bins spread over the surface's
     /// width, bars the reference height, every second row plotted (half strength).
     pub fn spectrum(&mut self, a: &Audio) {
+        let _t = crate::profile::span("spectrum");
         let (c0, c1) = (lanes(0xffffa000), lanes(0xffffff00));
         let hi = self.hi;
         let scale = 2048.0 / self.lw as f64;
@@ -233,6 +237,7 @@ impl HiCanvas {
     /// The particles' sprites: an orange cone `rw / 32` across at each, a grey one
     /// at its reflection, added tinted (0x4b8cf528, mode Add).
     pub fn particles(&mut self, p: &Particles) {
+        let _t = crate::profile::span("particles");
         let hi = self.hi;
         let (ox, oy) = self.origin();
         let (rw, rh) = (hi.rw as f64, hi.rh as f64);
@@ -282,6 +287,7 @@ impl HiCanvas {
 
     /// The black frame (0x4b8d1255): the outermost logical pixel all round.
     pub fn frame(&mut self) {
+        let _t = crate::profile::span("present");
         let hi = self.hi;
         let w = hi.nw as usize;
         // How much of native pixel n lies in the first or last logical pixel.

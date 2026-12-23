@@ -16,10 +16,12 @@ pub mod catalog;
 pub mod debug;
 pub mod gdi;
 pub mod live;
+pub mod profile;
 pub mod raster;
 pub mod rng;
 pub mod sa;
 pub mod surface;
+pub mod synth;
 pub mod wmp;
 pub mod x87;
 

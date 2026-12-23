@@ -116,6 +116,7 @@ impl AlchemyHi {
     /// `CToleranceShiftData::PerformShift` (MMX path) at native size: `table`
     /// (`lw`×`lh`, `dst[i] = src[table[i]]`) applied two rows down, blurred.
     pub fn shift(&mut self, table: &[u32]) {
+        let _t = crate::profile::span("shift");
         let hi = self.hi;
         let (lw, lh) = (self.lw as usize, self.lh as usize);
         let (w, h) = (hi.nw as usize, hi.nh as usize);
@@ -212,6 +213,7 @@ impl AlchemyHi {
     /// pixel once (by the segment that covers it most), inside `margin` logical
     /// pixels of the edges.
     pub fn stroke(&mut self, mode: i32, blend: f32, margin: i32) {
+        let _t = crate::profile::span("stroke");
         if self.segs.is_empty() {
             return;
         }
@@ -292,6 +294,7 @@ impl AlchemyHi {
     /// `CTStrongRenderAtomBalls::DrawBall` at full precision: centre and radius in
     /// logical pixels (points).
     pub fn ball(&mut self, cx: f64, cy: f64, r: f64, strength: f32, color: u32, rim: u32) {
+        let _t = crate::profile::span("ball");
         if r <= 0.0 {
             return;
         }
@@ -341,6 +344,7 @@ impl AlchemyHi {
 
     /// The picture into `out`.
     pub fn present(&mut self) {
+        let _t = crate::profile::span("present");
         let w = self.hi.nw as usize;
         let cur = &self.cur;
         par_bands(self.out.pixels_mut(), w, |y0, band| {

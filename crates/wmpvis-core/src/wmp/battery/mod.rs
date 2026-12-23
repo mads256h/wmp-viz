@@ -398,6 +398,7 @@ impl Battery {
     /// Builds a few rows of the base map of a preset near the current one whose
     /// map is not cached yet, so that switching to it does not stall.
     fn warm_maps(&mut self, rows: usize) {
+        let _t = crate::profile::span("map warming");
         if self.e.hi.is_some() {
             return;
         }
@@ -603,6 +604,7 @@ impl Battery {
 
     /// StretchBlt of the picture through `pal` (no flip).
     fn present(&mut self, pal: &[u32; 256], fill: bool) {
+        let _t = crate::profile::span("present");
         let rgb = |c: u32| (c & 0xff) << 16 | (c & 0xff00) | (c >> 16) & 0xff;
         let (w, h) = self.e.dims();
         let w = w as usize;

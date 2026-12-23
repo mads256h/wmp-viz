@@ -317,14 +317,20 @@ function draw() {
   ctx.putImageData(new ImageData(rgba, w, hh), 0, 0);
 }
 
-let next = performance.now(), frames = 0, renderMs = 0, statsAt = performance.now();
+let next = performance.now(), frames = 0, renderMs = 0, drawMs = 0, worstMs = 0, statsAt = performance.now();
+// The last second's frame times, for web/perf.py and anyone curious (devtools).
+window.wmpvisPerf = null;
 function tick(now) {
   if (now >= next || needsFrame) {
     feedAudio();
     const t0 = performance.now();
     wasm.wmpvis_render(h, playState());
-    renderMs += performance.now() - t0;
+    const t1 = performance.now();
     draw();
+    const t2 = performance.now();
+    renderMs += t1 - t0;
+    drawMs += t2 - t1;
+    worstMs = Math.max(worstMs, t2 - t0);
     needsFrame = false;
     frames++;
     // One frame per period; after a stall, skip ahead rather than render a burst.
@@ -334,12 +340,16 @@ function tick(now) {
   if (now - statsAt >= 1000) {
     const [w, hh] = [wasm.wmpvis_frame_width(h), wasm.wmpvis_frame_height(h)];
     const ms = renderMs / Math.max(frames, 1);
+    const dms = drawMs / Math.max(frames, 1);
     const k = renderScale();
     const scale = k < 1 ? ` (${Math.round(k * 100)}%)` : "";
-    ui.stats.textContent = `${w}×${hh}${scale} · ${frames} fps · ${ms.toFixed(1)} ms`;
-    if (frames) adaptScale(ms);
+    ui.stats.textContent = `${w}×${hh}${scale} · ${frames} fps · ${ms.toFixed(1)} + ${dms.toFixed(1)} ms`;
+    window.wmpvisPerf = { width: w, height: hh, scale: k, fps: frames, renderMs: ms, drawMs: dms, worstMs };
+    if (frames) adaptScale(ms + dms);
     frames = 0;
     renderMs = 0;
+    drawMs = 0;
+    worstMs = 0;
     statsAt = now;
   }
   requestAnimationFrame(tick);

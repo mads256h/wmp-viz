@@ -154,6 +154,7 @@ impl Blur {
     /// `sum / 5` is on average, then through `ring`. The edges wrap round (`wrap`,
     /// as Battery's do) or repeat.
     pub fn run(&mut self, hi: Hi, src: &[u8], dst: &mut [u8], ring: &[u8; 0x500], wrap: bool) {
+        let _t = crate::profile::span("blur (hires)");
         if self.kernels.as_ref().is_none_or(|(k, _, _)| *k != hi) {
             self.kernels = Some((hi, kernel(0.4 * hi.kx * hi.kx), kernel(0.4 * hi.ky * hi.ky)));
         }
@@ -206,6 +207,7 @@ impl Blur {
 /// `src`, between pixels; during a transition, `t` of the way from the old map's
 /// position to the new one's.
 pub(crate) fn remap(hi: Hi, src: &[u8], dst: &mut [u8], map: &[[f32; 2]], old: Option<(&[[f32; 2]], f32)>) {
+    let _t = crate::profile::span("remap");
     let (w, h) = (hi.nw as usize, hi.nh as usize);
     let (mx, my) = ((w - 1) as f32, (h - 1) as f32);
     for (i, d) in dst.iter_mut().enumerate() {
@@ -232,6 +234,7 @@ pub(crate) fn remap(hi: Hi, src: &[u8], dst: &mut [u8], map: &[[f32; 2]], old: O
 /// seams). The truncations' coherent part (whole regions moving a pixel more, which
 /// shapes some movements) stays; their pixel-to-pixel noise averages out.
 pub(crate) fn upsample(hi: Hi, w: i32, h: i32, map: &[i32]) -> Vec<[f32; 2]> {
+    let _t = crate::profile::span("map upsample");
     let d: Vec<[f32; 2]> = map
         .iter()
         .enumerate()

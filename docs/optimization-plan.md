@@ -84,11 +84,44 @@ Rendering the original at 144 calls a second would run them about 5× too fast, 
 
 ## Phases
 
-**0. Measure and pin down (first).**
-- `visbench` (done) plus per-stage timers behind a feature, and a frame-time overlay in the app.
-- `visbench` in CI on the runners, and a throttled-CPU run of the web page (see "Target hardware").
-- **Enhanced goldens:** frame hashes of every visualization and preset in enhanced mode at a few sizes. Phases
-  1–2 must keep them; phase 3 changes them once, on purpose.
+**0. Measure and pin down. ✅ Done.**
+- **`visbench`** (`crates/wmpvis-refdiff/src/bin/visbench.rs`): fed `wmpvis_core::synth`, a portable
+  music-like signal through WMP's analysis, so it needs no captures. Options: `--markdown`, `--vis`, `--frames`,
+  `--levels`. With `--features profile` it prints each stage's time (`wmpvis_core::profile`; the spans compile
+  to nothing without the feature).
+- **CI job `bench`:** runs it on the GitHub runner into the job summary, with all threads and with one.
+- **Browser:** `web/perf.py` runs the page in headless Chromium with Chrome's CPU throttling. It reads the page's
+  `window.wmpvisPerf` (render and draw ms, worst frame); the page's stats line now shows the draw time too.
+- **Desktop app:** the window title shows render and present ms (mean and worst) each second.
+- **Enhanced goldens** (`crates/wmpvis-core/tests/enhanced_goldens.rs`, `enhanced-goldens.txt`): every
+  visualization and preset at 960×540, 405×720 and 641×361, at least 400 frames each, hashed per 40 frames:
+  270 hashes, the same with 1 thread or 12. `WMPVIS_BLESS=1` rewrites them. Pinned on x86-64 Linux (the
+  platform's `sin`/`cos` round differently elsewhere).
+
+What it showed (1440p; stage times per frame on the development machine, one thread where marked):
+
+| | where the time goes |
+|---|---|
+| Battery | `remap` 17 ms + blur 12.6 ms (one thread each), present 1.6; a synchronous map build 96 ms (the 200 ms frames) |
+| Ambience | `remap` 17 ms + blur 17 ms (one thread each), present 1.6; map build + upsample 53 ms (7 per 600 frames) |
+| Alchemy | `shift` 10.9 ms (its blur 7.2 of it), strokes 1.6, balls 1.5, present 1.3 |
+| Plenoptic | blur 6.6 ms, polylines 1.2, zoom 1.0, particles 0.8 |
+| Spikes | all anti-aliased rays (7.5 ms): geometry, but long lines over many pixels; a GPU rasterising job, not a list of pixel writes |
+| original mode | Battery's synchronous map build 28 ms, Ambience's 15 ms: hitches even in original mode on a slow machine |
+
+The browser (1080p window, wasm, one thread; render + draw per frame):
+
+| | 1× | 4× slower CPU |
+|---|---|---|
+| Battery enhanced | 27 ms (30 fps) | 109 ms (9 fps) |
+| Ambience enhanced | 30 ms | 120 ms (8 fps) |
+| Plenoptic enhanced | 30 ms | 118 ms (9 fps) |
+| Alchemy enhanced | 41 ms (24 fps) | 165 ms (6 fps) |
+| Spikes enhanced | 9 ms | 40 ms |
+| Bars, Particle enhanced | 2–3 ms | 7–10 ms |
+| original mode (Battery, 6× slower) | 2.6 ms | 11 ms, worst 21: mostly the stretch to the window on the CPU |
+
+The canvas draw (`putImageData`) measures 0.3–1.7 ms, but compositing is not counted.
 
 **1. CPU: parallel passes and no spikes.** These help native at once and the browser's fallback later.
 - Run `Blur::run`, `remap`, Spikes' and Bars' full-frame passes, and the RGB conversion over row bands

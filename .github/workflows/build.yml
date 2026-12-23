@@ -97,6 +97,33 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
       - run: cargo test --release --locked --workspace
 
+  # Render timings on a GitHub runner: a few server vCPUs, much slower per core than a
+  # desktop, so closer to an ordinary machine (docs/optimization-plan.md). In the job
+  # summary; informational, it never fails the build.
+  bench:
+    name: benchmark (visbench)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bench
+      - run: cargo build --release --locked -p wmpvis-refdiff --bin visbench
+      - name: Run
+        run: |
+          {
+            echo "## visbench on \`$(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -1)\`, $(nproc) threads"
+            echo
+            echo "Render time per frame; budget for 144 fps: 6.9 ms with presentation."
+            echo
+            target/release/visbench --markdown --frames 300 1920x1080 2560x1440
+            echo
+            echo "### One thread (as the browser build)"
+            echo
+            WMPVIS_THREADS=1 target/release/visbench --markdown --frames 300 2560x1440
+          } >> "$GITHUB_STEP_SUMMARY"
+
   web:
     name: web (wasm)
     runs-on: ubuntu-latest
