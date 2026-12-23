@@ -3,7 +3,7 @@ CFLAGS  := -O2 -fno-omit-frame-pointer -std=c11 -Wall -Wextra -Wno-unused-parame
 LDLIBS  := -lole32 -loleaut32 -luuid -lgdi32 -luser32 -ladvapi32
 BUILD   := ../build/harness
 
-all: $(BUILD)/harness.exe $(BUILD)/sa_harness.exe $(BUILD)/stretch_probe.exe
+all: $(BUILD)/harness.exe $(BUILD)/sa_harness.exe $(BUILD)/stretch_probe.exe $(BUILD)/wmpdbg.exe
 
 $(BUILD)/harness.exe: harness.c wmpeffects.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ harness.c $(LDLIBS)
@@ -21,3 +21,6 @@ clean:
 	rm -rf $(BUILD)
 
 .PHONY: all clean
+
+$(BUILD)/wmpdbg.exe: wmpdbg.c | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ wmpdbg.c

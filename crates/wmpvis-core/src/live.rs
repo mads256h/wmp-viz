@@ -14,8 +14,9 @@
 //!   newest finished frame, and holds still while no audio arrives.
 //!
 //! The analysis itself is the DMO's, bit for bit. What differs from WMP is only when a
-//! frame is shown: about one window (46 ms at 44.1 kHz) plus up to a hop later than
-//! WMP would have, since WMP's window started at the sound being heard.
+//! frame is shown: one window (46 ms at 44.1 kHz) plus up to a hop later than WMP
+//! would have. WMP's player left the latency at 0, so its window started 0 to one hop
+//! after the sound being heard (traced in a real WMP9: docs/re/wmp-spectrum.md).
 
 use crate::sa::{Clock, FormatError, SpectrumAnalyzer, WINDOW};
 use crate::{PlayState, TimedLevel};

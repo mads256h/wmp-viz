@@ -106,6 +106,11 @@ identical**, so Wine + the port match XP. With 192 MB, Battery's Randomization c
 `stretch_probe.exe SW SH DW DH ...` prints which source pixel `StretchBlt` (`COLORONCOLOR`) copies to each
 destination pixel, for 32- and 8-bit sources.
 
+`wmpdbg.exe OUT.txt SECONDS WMPLAYER.EXE FILE` runs the real player under a small debugger for that long and logs
+what it does with the Spectrum Analyzer DMO: latency set/get calls, the clock and the frame list at every
+`GetTimedLevel`, and every `ProcessInput` (`docs/re/wmp-spectrum.md`, "In a real WMP9"). It plays the file, so
+mute the VM's audio output first.
+
 ## Audio analysis (wmp.dll's Spectrum Analyzer DMO)
 
 `sa_harness.exe` pushes PCM through the player's own analysis and dumps every frame it makes, so

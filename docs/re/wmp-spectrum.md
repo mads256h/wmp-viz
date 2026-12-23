@@ -158,9 +158,22 @@ the flag get **spectrum B**, at the audio's own bin spacing (`rate/2048`, from b
 get A, resampled to 44.1 kHz spacing. That is the opposite of what the name suggests. **Alchemy (capabilities 0)
 gets B.** At 44.1 kHz B is A shifted by one bin; at 48 kHz bin k of B is 23.4·k Hz instead of 21.5·k Hz.
 
-The latency the player sets is not known: the DMO starts at 0 and nothing in the visualization host calls the
-setter. It may come from the player core (the method is only reached through the vtable). A breakpoint on
-0x4b7e1b4e in a real WMP9 would settle it.
+### In a real WMP9
+
+`harness/wmpdbg.c` runs `wmplayer.exe` under a small debugger with breakpoints on the latency setter and getter,
+on `GetTimedLevel` just after `GetTime`, and on `ProcessInput`. One run on XP SP3 (a 40 s 44.1 kHz 16-bit stereo
+WAV, Battery in Now Playing, 25 s traced: 620 renders, 314 buffers):
+- **Latency: 0.** Neither the setter nor the getter is ever called; every `GetTimedLevel` sees latency 0.
+- **The clock** (`GetTime`) is the playback position: from 0 at the start of the file, keeping to real time
+  within 8 ms. `GetState` was never 0 (every call got as far as `GetTime`).
+- **Input** comes 1.1–1.3 s ahead of the clock, with `DMO_INPUT_DATA_BUFFERF_TIME | TIMELENGTH` (flags 6):
+  buffers of 100, 100 and 50 ms in turn (from this WAV source), so frames come every hop (333 333) with a 500 001
+  step after each 50 ms buffer, as the framing rules above say. The list holds ~35 frames.
+- **So each render gets the frame whose window starts 0 to one hop after the sound being heard**: the picture
+  leads the sound by about half a window. A live host can only use windows that end at the newest sample (see
+  below); a file player could match WMP by delaying its output by one window plus one hop (2048 + rate/30
+  samples, 80 ms at 44.1 kHz).
+- Renders came every 40 ms (25 fps) for Battery here.
 
 ## Live hosts (`wmpvis_core::live`)
 
@@ -219,5 +232,5 @@ mantissa step of the dB table.
 
 ## Still to decode
 
-The double-precision path (>16-bit, 0x4b7e1321); the latency the player core sets (see above); how the clock is
-installed and what it reports in practice (renderer time vs stream time).
+The double-precision path (>16-bit, 0x4b7e1321); how the clock is installed (it reports the playback position:
+see "In a real WMP9").
