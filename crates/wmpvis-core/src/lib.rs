@@ -19,6 +19,7 @@ pub mod live;
 pub mod present;
 pub mod profile;
 pub mod raster;
+pub mod record;
 pub mod rng;
 pub mod sa;
 pub mod surface;
@@ -92,4 +93,16 @@ pub trait Visualization {
     /// later preset switch would otherwise compute all at once. Hosts call it after
     /// each frame; one call does about a millisecond of work.
     fn idle(&mut self) {}
+    /// Enhanced mode on the GPU (see [`record`]): with `on`, enhanced renders record
+    /// a [`record::Script`] instead of drawing, and [`frame`](Self::frame) is not
+    /// kept up to date while they do. Starting or stopping clears the picture.
+    /// Returns false, changing nothing, if the visualization cannot.
+    fn set_recording(&mut self, _on: bool) -> bool {
+        false
+    }
+    /// What the renders since the last call recorded; `None` while they draw on the
+    /// CPU (recording off, or not in enhanced mode).
+    fn take_script(&mut self) -> Option<record::Script> {
+        None
+    }
 }

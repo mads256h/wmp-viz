@@ -5,7 +5,7 @@
 | `wmpvis-core` | the visualizations: deterministic, no platform dependencies |
 | `wmpvis-web` | WebAssembly build of the core with a plain C ABI; used by `web/` |
 | `wmpvis-app` | desktop app (`wmpvis`): captures the audio that is playing and shows a visualization in a window |
-| `wmpvis-gpu` | puts a frame on screen with wgpu: XP's `StretchBlt` pick in a shader, the same pixels as `wmpvis_core::present` (a test reads them back) |
+| `wmpvis-gpu` | puts a frame on screen with wgpu: XP's `StretchBlt` pick in a shader, the same pixels as `wmpvis_core::present` (a test reads them back); runs enhanced mode's full-frame passes in compute shaders, exactly as the CPU does (`gpudiff` compares them on any adapter, `gpubench` times them) |
 | `wmpvis-refdiff` | replays a `harness/run.sh` capture through the port and diffs the frames |
 
 Everything below runs inside `nix develop`.
@@ -28,6 +28,9 @@ on screen, scaled in a shader; softbuffer on the CPU when there is no usable GPU
 or with `--cpu-present`; the pixels are the same) and cpal (audio), so it is meant
 to build for Linux, macOS and Windows. It takes the fast GPU by default;
 `WGPU_POWER_PREF=low` picks an integrated one, `WGPU_BACKEND` a backend.
+Where the adapter has compute shaders and passes a short self-test against the
+CPU (`wmpvis_gpu::check::selftest`, at start), enhanced Battery's passes run on the
+GPU (`[enhanced, GPU]` in the title); `--cpu-passes` keeps them on the CPU.
 The one platform-specific piece is choosing the device that carries what is
 playing (`crates/wmpvis-app/src/capture.rs`):
 

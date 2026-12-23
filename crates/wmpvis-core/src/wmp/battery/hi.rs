@@ -3,8 +3,9 @@
 
 use super::engine::Engine;
 use crate::raster::Canvas;
+use crate::record::{Map, Pass};
 pub(super) use crate::wmp::hires::Hi;
-use crate::wmp::hires::{Pen, Pos, remap};
+use crate::wmp::hires::{Pen, Target, remap};
 
 impl Engine {
     fn hi(&self) -> Hi {
@@ -13,7 +14,12 @@ impl Engine {
 
     /// Drawing on the picture in logical coordinates.
     pub fn pen(&mut self) -> Pen<'_> {
-        Pen { hi: self.hi(), w: self.w, h: self.h, px: &mut self.a }
+        let hi = self.hi();
+        let px = match &mut self.rec {
+            Some(rec) => Target::Rec(rec),
+            None => Target::Px(&mut self.a),
+        };
+        Pen { hi, w: self.w, h: self.h, px }
     }
 
     /// Pixel `(x, y)`'s whole square.
@@ -134,14 +140,20 @@ impl Engine {
 
     /// The blur at native size, wrapping round the edges as the original does.
     pub fn hi_blur(&mut self, ring: &[u8; 0x500]) {
-        core::mem::swap(&mut self.a, &mut self.b);
         let hi = self.hi();
+        if let Some(rec) = &mut self.rec {
+            return rec.pass(self.blur.pass(hi, ring, true));
+        }
+        core::mem::swap(&mut self.a, &mut self.b);
         self.blur.run(hi, &self.b, &mut self.a, ring, true);
     }
 
     /// The movement at native size (see `hires::remap`).
-    pub fn hi_remap(&mut self, map: &[Pos], old: Option<(&[Pos], u32)>) {
+    pub fn hi_remap(&mut self, map: &Map, old: Option<(&Map, u32)>) {
+        if let Some(rec) = &mut self.rec {
+            return rec.pass(Pass::Remap { map: map.clone(), old: old.map(|(m, t)| (m.clone(), t)) });
+        }
         core::mem::swap(&mut self.a, &mut self.b);
-        remap(self.hi(), &self.b, &mut self.a, map, old);
+        remap(self.hi(), &self.b, &mut self.a, map, old.map(|(m, t)| (m.as_slice(), t)));
     }
 }

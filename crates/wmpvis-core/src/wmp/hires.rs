@@ -23,7 +23,10 @@
 //! 1/4096 ([`kernel_fixed`]), bilinear weights in 1/256 ([`bilerp`]). The tables
 //! (maps, kernels) are made on the CPU, in floating point.
 
-use crate::raster::{self, Bytes};
+use std::sync::Arc;
+
+use crate::raster::{self, Bytes, Canvas};
+use crate::record::{Kernel, Pass, Rec, Recorder};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Hi {
@@ -225,7 +228,7 @@ pub(crate) fn kernel_fixed(var: f64) -> Vec<u32> {
 #[derive(Default)]
 pub(crate) struct Blur {
     /// Horizontal and vertical kernels (1/4096), and the size they were made for.
-    kernels: Option<(Hi, Vec<u32>, Vec<u32>)>,
+    kernels: Option<(Hi, Kernel, Kernel)>,
     /// The intermediate rows, in 1/4096.
     tmp: Vec<u32>,
 }
@@ -237,10 +240,7 @@ impl Blur {
     /// as Battery's do) or repeat.
     pub fn run(&mut self, hi: Hi, src: &[u8], dst: &mut [u8], ring: &[u8; 0x500], wrap: bool) {
         let _t = crate::profile::span("blur (hires)");
-        if self.kernels.as_ref().is_none_or(|(k, _, _)| *k != hi) {
-            self.kernels = Some((hi, kernel_fixed(0.4 * hi.kx * hi.kx), kernel_fixed(0.4 * hi.ky * hi.ky)));
-        }
-        let (_, kh, kv) = self.kernels.as_ref().expect("made");
+        let (kh, kv) = self.kernels(hi);
         let (w, h) = (hi.nw as usize, hi.nh as usize);
         self.tmp.resize(w * h, 0);
         let edge = move |i: isize, n: usize| {
@@ -288,6 +288,24 @@ impl Blur {
                 }
             }
         });
+    }
+}
+
+impl Blur {
+    /// The kernels for `hi`, across and down.
+    fn kernels(&mut self, hi: Hi) -> (Kernel, Kernel) {
+        if self.kernels.as_ref().is_none_or(|(k, _, _)| *k != hi) {
+            let k = |k: f64| Arc::new(kernel_fixed(0.4 * k * k));
+            self.kernels = Some((hi, k(hi.kx), k(hi.ky)));
+        }
+        let (_, kh, kv) = self.kernels.as_ref().expect("made");
+        (kh.clone(), kv.clone())
+    }
+
+    /// [`run`](Self::run), recorded.
+    pub fn pass(&mut self, hi: Hi, ring: &[u8; 0x500], wrap: bool) -> Pass {
+        let (kh, kv) = self.kernels(hi);
+        Pass::Blur { kh, kv, ring: Box::new(core::array::from_fn(|i| ring[i * 5])), wrap }
     }
 }
 
@@ -363,17 +381,50 @@ pub(crate) fn upsample(hi: Hi, w: i32, h: i32, map: &[i32]) -> Vec<Pos> {
     out
 }
 
+/// A native picture: its pixels, or (on the GPU) what is done to them recorded.
+pub(crate) enum Target<'a> {
+    Px(&'a mut [u8]),
+    Rec(&'a mut Recorder),
+}
+
+/// A [`Target`] to draw on.
+pub(crate) enum Ink<'a> {
+    Px(Bytes<'a>),
+    Rec(Rec<'a>),
+}
+
+impl Canvas for Ink<'_> {
+    fn size(&self) -> (i32, i32) {
+        match self {
+            Ink::Px(b) => b.size(),
+            Ink::Rec(r) => r.size(),
+        }
+    }
+
+    #[inline]
+    fn blend(&mut self, x: i32, y: i32, c: u32, a: f32) {
+        match self {
+            Ink::Px(b) => b.blend(x, y, c, a),
+            Ink::Rec(r) => r.blend(x, y, c, a),
+        }
+    }
+}
+
 /// Drawing on a native picture in logical coordinates, `w`×`h` logical pixels.
 pub(crate) struct Pen<'a> {
     pub hi: Hi,
     pub w: i32,
     pub h: i32,
-    pub px: &'a mut [u8],
+    pub px: Target<'a>,
 }
 
 impl Pen<'_> {
-    pub fn bytes(&mut self) -> Bytes<'_> {
-        Bytes { w: self.hi.nw, h: self.hi.nh, px: self.px }
+    pub fn bytes(&mut self) -> Ink<'_> {
+        let (w, h) = (self.hi.nw, self.hi.nh);
+        match &mut self.px {
+            Target::Px(px) => Ink::Px(Bytes { w, h, px }),
+            Target::Rec(rec) => Ink::Rec(Rec { w, h, rec }),
+        }
     }
 
     /// A point the original truncates to a pixel, in native coordinates.
@@ -435,8 +486,14 @@ impl Pen<'_> {
         let hi = self.hi;
         let (w, h) = (hi.nw as usize, hi.nh as usize);
         let (rows, cols) = ((hi.ky.round() as usize).clamp(1, h), (hi.kx.round() as usize).clamp(1, w));
+        let px = match &mut self.px {
+            Target::Px(px) => px,
+            Target::Rec(rec) => {
+                return rec.pass(Pass::Lut { lut: Box::new(*lut), rows: rows as u32, cols: cols as u32 });
+            }
+        };
         for y in 0..h {
-            let row = &mut self.px[y * w..][..w];
+            let row = &mut px[y * w..][..w];
             if y < rows || y >= h - rows {
                 row.iter_mut().for_each(|p| *p = lut[*p as usize]);
             } else {

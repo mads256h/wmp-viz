@@ -47,13 +47,32 @@ impl Canvas for Bytes<'_> {
     }
 
     fn blend(&mut self, x: i32, y: i32, c: u32, a: f32) {
-        let d = &mut self.px[(y * self.w + x) as usize];
-        if a >= 1.0 {
-            *d = c as u8;
-        } else if a > 0.0 {
-            *d = (*d as f32 + (c as u8 as f32 - *d as f32) * a + 0.5) as u8;
+        let a = cov16(a);
+        if a > 0 {
+            let d = &mut self.px[(y * self.w + x) as usize];
+            *d = blend8(*d, c as u8, a);
         }
     }
+}
+
+/// Coverage (0..=1) in 1/65536, rounded; 0 for none (or NaN).
+#[inline]
+pub fn cov16(a: f32) -> u32 {
+    if a >= 1.0 {
+        65536
+    } else if a > 0.0 {
+        (a * 65536.0 + 0.5) as u32
+    } else {
+        0
+    }
+}
+
+/// An 8-bit value `d` moved towards `c` by `a` (1/65536), rounded: integers only,
+/// so a GPU repeats it exactly (`record`); 65536 gives `c`.
+#[inline]
+pub fn blend8(d: u8, c: u8, a: u32) -> u8 {
+    let d = d as i32;
+    ((d * 65536 + (c as i32 - d) * a as i32 + 32768) >> 16) as u8
 }
 
 /// One band of a 0x00RRGGBB picture (`w` × `h`), from row `y0`: drawing on it touches

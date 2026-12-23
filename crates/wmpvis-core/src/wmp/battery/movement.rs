@@ -6,6 +6,7 @@
 
 use super::engine::Engine;
 use super::hi::Hi;
+use crate::record::Map;
 use crate::wmp::hires::{Pos, trunc_mean};
 use crate::x87::{fcos, fpatan, fsin, fsin_fcos, ftol};
 use crate::{MsvcRand, Rand};
@@ -136,8 +137,8 @@ pub(super) struct Movement {
     /// Enhanced mode: the map is per native pixel (`fmap`, source positions in
     /// native pixels) and a transition goes from `fold`; `row` counts native rows.
     hi: Option<Hi>,
-    fmap: Vec<Pos>,
-    fold: Vec<Pos>,
+    fmap: Map,
+    fold: Map,
     /// Enhanced: the build's progress in the reference surface's rows, and Swirl's
     /// jitter (its own, so the shared `rand()` sees the original's calls and
     /// Randomization makes the original's choices).
@@ -205,7 +206,7 @@ impl Movements {
         }
         if m.allocated() {
             m.map = Vec::new();
-            m.fmap = Vec::new();
+            m.fmap = Map::default();
             m.free_transitions();
             m.prev = None;
         }
@@ -216,10 +217,10 @@ impl Movements {
         }
         if let Some(hi) = hi {
             let n = (hi.nw * hi.nh).max(1) as usize;
-            m.fmap = vec![[0; 2]; n];
+            m.fmap = Map::new(vec![[0; 2]; n]);
             if trans {
                 m.step = 0;
-                m.fold = vec![[0; 2]; n];
+                m.fold = Map::new(vec![[0; 2]; n]);
             } else {
                 m.step = STEPS;
             }
@@ -268,7 +269,7 @@ impl Movements {
                 _ => None,
             };
             let m = &mut self.list[i];
-            m.build_rows_hi(rng, fill.as_deref(), 3);
+            m.build_rows_hi(rng, fill.as_deref().map(Vec::as_slice), 3);
             if let (Some(old), Some(p)) = (fill, m.prev) {
                 self.list[p].fmap = old;
             }
@@ -309,7 +310,7 @@ impl Movements {
         if m.hi.is_some() {
             // In 1/65536, rounded.
             let t = m.advance(rng).map(|s| (((s + 1) as u32 * 65536) + (STEPS + 1) as u32 / 2) / (STEPS + 1) as u32);
-            let old = if t.is_some() && !m.fold.is_empty() { Some(m.fold.as_slice()) } else { None };
+            let old = if t.is_some() && !m.fold.is_empty() { Some(&m.fold) } else { None };
             e.hi_remap(&m.fmap, old.zip(t));
             return;
         }
@@ -346,8 +347,8 @@ impl Movement {
             cacheable: false,
             rec: Vec::new(),
             hi: None,
-            fmap: Vec::new(),
-            fold: Vec::new(),
+            fmap: Map::default(),
+            fold: Map::default(),
             lrow: 0,
             jitter_rng: MsvcRand::with_seed(1),
         }
@@ -391,7 +392,7 @@ impl Movement {
     /// 0x4b8bf474.
     fn free_transitions(&mut self) {
         self.trans = Vec::new();
-        self.fold = Vec::new();
+        self.fold = Map::default();
         self.step = STEPS;
     }
 
@@ -579,9 +580,10 @@ impl Movement {
         } else {
             Vec::new()
         };
+        // A map a host still holds (on the GPU) is copied first.
         let mut fmap = core::mem::take(&mut self.fmap);
         let me = &*self;
-        crate::wmp::hires::par_bands_of(&mut fmap[span.clone()], nw, 2, |y0, band| {
+        crate::wmp::hires::par_bands_of(&mut Map::make_mut(&mut fmap)[span.clone()], nw, 2, |y0, band| {
             for (k, row) in band.chunks_mut(nw).enumerate() {
                 let ny = (r0 + y0 + k) as i32;
                 let y = hi.ly(ny);
@@ -606,7 +608,7 @@ impl Movement {
         });
         self.fmap = fmap;
         if let Some(old) = old {
-            self.fold[span.clone()].copy_from_slice(&old[span]);
+            Map::make_mut(&mut self.fold)[span.clone()].copy_from_slice(&old[span]);
         }
         self.row = end.max(self.row);
         self.lrow = target;

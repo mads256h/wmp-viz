@@ -49,7 +49,12 @@ fn c(v: i32) -> f64 {
 
 impl Ambience {
     pub(super) fn pen(&mut self) -> Pen<'_> {
-        Pen { hi: self.hi.expect("enhanced"), w: self.g.w, h: self.g.h, px: &mut self.a.px }
+        Pen {
+            hi: self.hi.expect("enhanced"),
+            w: self.g.w,
+            h: self.g.h,
+            px: crate::wmp::hires::Target::Px(&mut self.a.px),
+        }
     }
 
     /// The geometry sizes that set a scale are taken from: the reference one when

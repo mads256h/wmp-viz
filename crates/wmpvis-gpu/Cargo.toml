@@ -1,6 +1,6 @@
 [package]
 name = "wmpvis-gpu"
-description = "GPU presentation (wgpu): frames to the window with XP's StretchBlt pixel rule, exactly"
+description = "The GPU (wgpu): frames to the window with XP's StretchBlt pixel rule, and enhanced mode's passes, exactly as the CPU"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,3 +13,6 @@ bytemuck = "1"
 
 
 
+
+[features]
+profile = ["wmpvis-core/profile"]

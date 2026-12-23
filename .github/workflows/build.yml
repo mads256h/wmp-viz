@@ -54,7 +54,7 @@ jobs:
           cargo build --release --locked --workspace --bins
           mkdir -p dist
           ext=""; [ "$RUNNER_OS" = Windows ] && ext=".exe"
-          for b in wmpvis wmpvis-refdiff sadiff; do cp "target/release/$b$ext" dist/; done
+          for b in wmpvis wmpvis-refdiff sadiff gpudiff; do cp "target/release/$b$ext" dist/; done
 
       - name: Build (macOS, universal)
         if: runner.os == 'macOS'
@@ -63,7 +63,7 @@ jobs:
             cargo build --release --locked --workspace --bins --target "$t"
           done
           mkdir -p dist
-          for b in wmpvis wmpvis-refdiff sadiff; do
+          for b in wmpvis wmpvis-refdiff sadiff gpudiff; do
             lipo -create -output "dist/$b" \
               "target/aarch64-apple-darwin/release/$b" "target/x86_64-apple-darwin/release/$b"
           done
