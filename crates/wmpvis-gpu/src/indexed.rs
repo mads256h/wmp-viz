@@ -39,6 +39,8 @@ pub struct Indexed {
     /// keeps the address from being reused. Dropped once the visualization has.
     maps: HashMap<usize, (Map, wgpu::Buffer)>,
     present: Option<Present>,
+    /// Where each pixel's writes start (rebased, and where the last ends).
+    runs: Vec<u32>,
 }
 
 /// Whether the adapter can run [`Indexed`] (compute shaders, and storage buffers
@@ -76,6 +78,7 @@ impl Indexed {
             pics: None,
             maps: HashMap::new(),
             present: None,
+            runs: Vec::new(),
         }
     }
 
@@ -90,7 +93,13 @@ impl Indexed {
         for pass in &script.passes {
             match pass {
                 Pass::Reset { w, h } => self.reset(device, *w, *h),
-                Pass::Writes(range) => self.writes(device, encoder, &script.writes[range.clone()]),
+                Pass::Writes { writes, runs } => self.writes(
+                    device,
+                    encoder,
+                    &script.writes[writes.clone()],
+                    &script.runs[runs.clone()],
+                    writes.start,
+                ),
                 Pass::Remap { map, old } => {
                     let Some(p) = &self.pics else { continue };
                     let (w, h) = (p.w, p.h);
@@ -123,14 +132,9 @@ impl Indexed {
                     dispatch_2d(encoder, &self.down, &group, [p.w.div_ceil(32), p.h.div_ceil(8)]);
                     p.cur = 1 - p.cur;
                 }
-                Pass::Lut { lut, rows, cols } => {
-                    let Some(p) = &self.pics else { continue };
-                    let data: Vec<u32> =
-                        [p.w, p.h, *rows, *cols].into_iter().chain(lut.iter().map(|&v| v as u32)).collect();
-                    let data = storage(device, "lut", &data);
-                    let group = bind(device, &self.lut, &[&data, &p.pic[p.cur]]);
-                    dispatch(encoder, &self.lut, &group, p.w * p.h);
-                }
+                // A fill is the table pass over every row with every entry `c`.
+                Pass::Fill(c) => self.lut(device, encoder, &[*c; 256], u32::MAX, 0),
+                Pass::Lut { lut, rows, cols } => self.lut(device, encoder, lut, *rows, *cols),
             }
         }
         if let Some(present) = &script.present {
@@ -138,6 +142,23 @@ impl Indexed {
         }
         // Maps the visualization no longer holds can never come again.
         self.maps.retain(|_, (m, _)| Map::strong_count(m) > 1);
+    }
+
+    /// The edge strips (`rows` at the top and bottom, `cols` at the sides) through `lut`.
+    fn lut(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        lut: &[u8; 256],
+        rows: u32,
+        cols: u32,
+    ) {
+        let Some(p) = &self.pics else { return };
+        let rows = rows.min(p.h);
+        let data: Vec<u32> = [p.w, p.h, rows, cols].into_iter().chain(lut.iter().map(|&v| v as u32)).collect();
+        let data = storage(device, "lut", &data);
+        let group = bind(device, &self.lut, &[&data, &p.pic[p.cur]]);
+        dispatch(encoder, &self.lut, &group, p.w * p.h);
     }
 
     fn reset(&mut self, device: &wgpu::Device, w: u32, h: u32) {
@@ -179,29 +200,32 @@ impl Indexed {
         buf.clone()
     }
 
-    /// Pixel writes, in order: sorted by pixel (each pixel's in the order drawn),
-    /// then one invocation a pixel.
-    fn writes(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, writes: &[[u32; 2]]) {
+    /// Pixel writes, sorted by pixel (each pixel's in the order drawn; `runs`, from
+    /// `base`, where each pixel's start): one invocation a pixel.
+    fn writes(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        writes: &[[u32; 2]],
+        runs: &[u32],
+        base: usize,
+    ) {
         let Some(p) = &self.pics else { return };
         if writes.is_empty() {
             return;
         }
-        let sorted = sort_writes(writes, p.w, p.h);
-        let mut runs: Vec<u32> = Vec::new();
-        for (i, w) in sorted.iter().enumerate() {
-            if i == 0 || sorted[i - 1][0] != w[0] {
-                runs.push(i as u32);
-            }
-        }
+        let _t = wmpvis_core::profile::span("gpu: writes");
         let count = runs.len() as u32;
-        runs.push(sorted.len() as u32);
+        self.runs.clear();
+        self.runs.extend(runs.iter().map(|&r| r - base as u32));
+        self.runs.push(writes.len() as u32);
         let data = storage(device, "writes", &[0, count]);
         let w = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("writes"),
-            contents: bytemuck::cast_slice(&sorted),
+            contents: bytemuck::cast_slice(writes),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let r = storage(device, "runs", &runs);
+        let r = storage(device, "runs", &self.runs);
         let group = bind(device, &self.writes, &[&data, &w, &r, &p.pic[p.cur]]);
         dispatch(encoder, &self.writes, &group, count);
     }
@@ -210,11 +234,7 @@ impl Indexed {
     /// it); false if there is nothing to show yet.
     pub fn colour(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, presenter: &mut Presenter) -> bool {
         let (Some(p), Some(present)) = (&self.pics, &self.present) else { return false };
-        let data: Vec<u32> = [p.w, p.h, p.stride / 4, present.fill.is_some() as u32, present.fill.unwrap_or(0)]
-            .into_iter()
-            .chain(present.lut.iter().copied())
-            .collect();
-        let data = storage(device, "colour", &data);
+        let data = storage(device, "colour", &colour_data(p, present));
         let group = bind(device, &self.colour, &[&data, &p.pic[p.cur], &p.out]);
         dispatch(encoder, &self.colour, &group, p.w * p.h);
         presenter.copy_frame(device, encoder, &p.out, p.stride, [p.w, p.h]);
@@ -232,11 +252,7 @@ impl Indexed {
     /// 0x00RRGGBB pixels.
     pub fn read_frame(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Vec<u32>> {
         let (p, present) = (self.pics.as_ref()?, self.present.as_ref()?);
-        let data: Vec<u32> = [p.w, p.h, p.stride / 4, present.fill.is_some() as u32, present.fill.unwrap_or(0)]
-            .into_iter()
-            .chain(present.lut.iter().copied())
-            .collect();
-        let data = storage(device, "colour", &data);
+        let data = storage(device, "colour", &colour_data(p, present));
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("colour") });
         let group = bind(device, &self.colour, &[&data, &p.pic[p.cur], &p.out]);
         dispatch(&mut encoder, &self.colour, &group, p.w * p.h);
@@ -247,32 +263,13 @@ impl Indexed {
     }
 }
 
-/// `writes` by pixel, each pixel's in their order (those off the picture dropped):
-/// a stable counting sort by column, then by row.
-fn sort_writes(writes: &[[u32; 2]], w: u32, h: u32) -> Vec<[u32; 2]> {
-    let _t = wmpvis_core::profile::span("gpu: sort writes");
-    let n = w * h;
-    let mut a: Vec<[u32; 2]> = writes.iter().copied().filter(|v| v[0] < n).collect();
-    let mut b = vec![[0; 2]; a.len()];
-    by(&a, &mut b, w, |p| p % w);
-    by(&b, &mut a, h, |p| p / w);
-    a
-}
-
-/// `src` into `dst` by `key` (below `buckets`), stably.
-fn by(src: &[[u32; 2]], dst: &mut [[u32; 2]], buckets: u32, key: impl Fn(u32) -> u32) {
-    let mut at = vec![0u32; buckets as usize + 1];
-    for v in src {
-        at[key(v[0]) as usize + 1] += 1;
-    }
-    for i in 1..at.len() {
-        at[i] += at[i - 1];
-    }
-    for v in src {
-        let k = &mut at[key(v[0]) as usize];
-        dst[*k as usize] = *v;
-        *k += 1;
-    }
+/// The colour pass's data: w, h, stride (words), fill?, fill, flip, the palette.
+fn colour_data(p: &Pics, present: &Present) -> Vec<u32> {
+    let fill = present.fill;
+    [p.w, p.h, p.stride / 4, fill.is_some() as u32, fill.unwrap_or(0), present.flip as u32]
+        .into_iter()
+        .chain(present.lut.iter().copied())
+        .collect()
 }
 
 /// A read-only storage buffer of `data`.
@@ -343,22 +340,4 @@ fn read(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer, size:
     device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
     let data = slice.get_mapped_range().expect("mapped");
     bytemuck::cast_slice(&data).to_vec()
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn writes_sort_by_pixel_keeping_their_order() {
-        let (w, h) = (7u32, 5u32);
-        let mut state = 12345u32;
-        let writes: Vec<[u32; 2]> = (0..500)
-            .map(|i| {
-                state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
-                [(state >> 16) % (w * h + 3), i]
-            })
-            .collect();
-        let mut want: Vec<[u32; 2]> = writes.iter().copied().filter(|v| v[0] < w * h).collect();
-        want.sort_by_key(|v| v[0]);
-        assert_eq!(super::sort_writes(&writes, w, h), want);
-    }
 }

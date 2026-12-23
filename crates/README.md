@@ -29,7 +29,7 @@ or with `--cpu-present`; the pixels are the same) and cpal (audio), so it is mea
 to build for Linux, macOS and Windows. It takes the fast GPU by default;
 `WGPU_POWER_PREF=low` picks an integrated one, `WGPU_BACKEND` a backend.
 Where the adapter has compute shaders and passes a short self-test against the
-CPU (`wmpvis_gpu::check::selftest`, at start), enhanced Battery's passes run on the
+CPU (`wmpvis_gpu::check::selftest`, at start), enhanced Battery's and Ambience's passes run on the
 GPU (`[enhanced, GPU]` in the title); `--cpu-passes` keeps them on the CPU.
 The one platform-specific piece is choosing the device that carries what is
 playing (`crates/wmpvis-app/src/capture.rs`):

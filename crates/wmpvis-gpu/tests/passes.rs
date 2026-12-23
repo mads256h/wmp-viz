@@ -1,8 +1,8 @@
-//! Enhanced Battery on the GPU gives the CPU's frames (`check`), every preset, on
+//! Enhanced mode on the GPU gives the CPU's frames (`check`), every visualization
+//! that records (`check::KINDS`) and every preset, on
 //! whatever adapter is there (skipped without one unless `WMPVIS_REQUIRE_GPU` is
-//! set): playing, paused, then stopped (the fade to the border, then the fill).
+//! set): playing, paused, then stopped (the fade, then the fill).
 
-use wmpvis_core::catalog::Kind;
 use wmpvis_core::{PlayState, TimedLevel, synth};
 use wmpvis_gpu::check;
 
@@ -18,11 +18,13 @@ fn every_preset_matches_the_cpu() {
     let with = |state| TimedLevel { state, ..TimedLevel::default() };
     levels.extend((0..5).map(|_| with(PlayState::Paused)));
     levels.extend((0..305).map(|_| with(PlayState::Stopped)));
-    let n = Kind::Battery.create(7, 0).preset_names().len();
-    for p in 0..n {
-        // An odd size (the rows are not a multiple of the copy alignment).
-        let r = check::compare_preset(&device, &queue, Kind::Battery, p, (203, 117), &levels, 7);
-        assert!(r.is_ok(), "preset {p}: {}", r.unwrap_err());
+    for kind in check::KINDS {
+        let n = kind.create(7, 0).preset_names().len();
+        for p in 0..n {
+            // An odd size (the rows are not a multiple of the copy alignment).
+            let r = check::compare_preset(&device, &queue, kind, p, (203, 117), &levels, 7);
+            assert!(r.is_ok(), "{} preset {p}: {}", kind.id(), r.unwrap_err());
+        }
     }
 }
 

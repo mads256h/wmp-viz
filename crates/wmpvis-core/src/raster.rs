@@ -149,8 +149,9 @@ fn overlap(p: i32, a: f64, b: f64) -> f32 {
 /// The rectangle `[x0, x1) × [y0, y1)`, edges shaded by the share they cover.
 pub fn fill_rect(cv: &mut impl Canvas, x0: f64, y0: f64, x1: f64, y1: f64, c: u32) {
     let (w, h) = cv.size();
+    let rows = cv.rows();
     let (xa, xb) = ((x0.floor() as i32).max(0), (x1.ceil() as i32).min(w));
-    let (ya, yb) = ((y0.floor() as i32).max(0), (y1.ceil() as i32).min(h));
+    let (ya, yb) = ((y0.floor() as i32).max(rows.0.max(0)), (y1.ceil() as i32).min(rows.1.min(h)));
     if xa >= xb || ya >= yb {
         return;
     }

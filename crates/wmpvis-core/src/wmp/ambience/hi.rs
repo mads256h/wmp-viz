@@ -8,7 +8,8 @@
 
 use super::{Ambience, Audio, Geom};
 use crate::Rand;
-use crate::wmp::hires::{Hi, Pen, remap, upsample};
+use crate::record::{Pass, Present};
+use crate::wmp::hires::{Hi, Pen, Target, remap, upsample};
 use core::f64::consts::PI;
 
 /// A warp map and its parameters (the builders M1..M9, see `draw::Geom`).
@@ -49,11 +50,18 @@ fn c(v: i32) -> f64 {
 
 impl Ambience {
     pub(super) fn pen(&mut self) -> Pen<'_> {
-        Pen {
-            hi: self.hi.expect("enhanced"),
-            w: self.g.w,
-            h: self.g.h,
-            px: crate::wmp::hires::Target::Px(&mut self.a.px),
+        let px = match &mut self.rec {
+            Some(rec) => Target::Rec(rec),
+            None => Target::Px(&mut self.a.px),
+        };
+        Pen { hi: self.hi.expect("enhanced"), w: self.g.w, h: self.g.h, px }
+    }
+
+    /// The picture all `c`.
+    pub(super) fn fill(&mut self, c: u8) {
+        match &mut self.rec {
+            Some(rec) => rec.pass(Pass::Fill(c)),
+            None => self.a.fill(c),
         }
     }
 
@@ -69,7 +77,7 @@ impl Ambience {
             Some(hi) => {
                 // The original's map on the logical surface (scales from the
                 // reference size, see `Geom::sw`), interpolated to native pixels.
-                self.fmaps[i] = upsample(hi, self.g.w, self.g.h, &m.build(&self.g));
+                self.fmaps[i] = crate::record::Map::new(upsample(hi, self.g.w, self.g.h, &m.build(&self.g)));
             }
             None => self.maps[i] = m.build(&self.g),
         }
@@ -111,12 +119,18 @@ impl Ambience {
 
     /// Enhanced warp, A into B then swap.
     pub(super) fn warp_hi(&mut self, m: usize, hi: Hi) {
+        if let Some(rec) = &mut self.rec {
+            return rec.pass(Pass::Remap { map: self.fmaps[m].clone(), old: None });
+        }
         remap(hi, &self.a.px, &mut self.b.px, &self.fmaps[m], None);
         self.swap();
     }
 
     /// Enhanced blur, A into B then swap; the edges repeat.
     pub(super) fn blur_hi(&mut self, hi: Hi) {
+        if let Some(rec) = &mut self.rec {
+            return rec.pass(self.blur.pass(hi, &self.ring, false));
+        }
         self.blur.run(hi, &self.a.px, &mut self.b.px, &self.ring, false);
         self.swap();
     }
@@ -238,6 +252,9 @@ impl Ambience {
         let rgb = |e: [u8; 3]| (e[0] as u32) << 16 | (e[1] as u32) << 8 | e[2] as u32;
         let lut: [u32; 256] = core::array::from_fn(|i| rgb(self.pal[i]));
         let fill = fill.then_some(lut[1]);
+        if let Some(rec) = &mut self.rec {
+            return rec.present(Present { lut: Box::new(lut), fill, flip: true });
+        }
         crate::wmp::hires::present_indexed(&self.a.px, hi.nw as usize, true, &lut, fill, self.out.pixels_mut());
     }
 }
