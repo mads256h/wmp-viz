@@ -50,12 +50,14 @@ struct Div {
     m: u32,
     s: u32,
     half: u32,
+    /// The divisor.
+    n: u32,
 }
 
 impl Div {
     fn new(n: u64) -> Self {
         let s = 31 + n.next_power_of_two().trailing_zeros();
-        Self { m: (1u64 << s).div_ceil(n) as u32, s, half: (n / 2) as u32 }
+        Self { m: (1u64 << s).div_ceil(n) as u32, s, half: (n / 2) as u32, n: n as u32 }
     }
 
     #[inline(always)]
@@ -108,6 +110,8 @@ struct Op {
 /// The blur along one axis: its stages.
 struct Axis {
     ops: Vec<Op>,
+    /// The stages for a recording (`record::Pass::CBlur`).
+    rec: crate::record::Stages,
 }
 
 impl Axis {
@@ -131,7 +135,11 @@ impl Axis {
         }
         let last = ops.len() - 1;
         ops[last].div = Some(Div::new(scale));
-        Self { ops }
+        let rec = ops
+            .iter()
+            .map(|o| crate::record::Stage { weights: o.weights.clone(), n: o.n as u32, div: o.div.map_or(0, |d| d.n) })
+            .collect();
+        Self { ops, rec: std::sync::Arc::new(rec) }
     }
 
     /// Fresh stages to run it down rows `w` long.
@@ -324,16 +332,11 @@ fn widen(src: &[Px], dst: &mut [Acc]) {
     }
 }
 
-/// What happens to each channel after the blur.
-#[derive(Clone, Copy)]
-pub(crate) enum Finish {
-    /// Less a fixed amount (an average rounding loss and a fade; in 1/256 of a
-    /// level), floored at 0.
-    Loss(u16),
-    /// Rounded down to a whole level, as the original's integer sums are: flat
-    /// areas keep their level, gradients and detail lose some each pass.
-    Floor,
-}
+/// What happens to each channel after the blur: less a fixed amount (an average
+/// rounding loss and a fade; in 1/256 of a level), floored at 0; or rounded down to
+/// a whole level, as the original's integer sums are (flat areas keep their level,
+/// gradients and detail lose some each pass).
+pub(crate) use crate::record::Finish;
 
 /// The blur for one pair of variances (native pixels², across and down).
 pub(crate) struct FBlur {
@@ -346,6 +349,18 @@ pub(crate) struct FBlur {
 impl FBlur {
     pub fn new(var_x: f64, var_y: f64, wrap: bool) -> Self {
         Self { across: Axis::new(var_x), down: Axis::new(var_y), wrap }
+    }
+
+    /// The pass for a recording: picture `src` blurred into `dst`.
+    pub fn pass(&self, src: u8, dst: u8, finish: Finish) -> crate::record::Pass {
+        crate::record::Pass::CBlur {
+            src,
+            dst,
+            across: self.across.rec.clone(),
+            down: self.down.rec.clone(),
+            wrap: self.wrap,
+            finish,
+        }
     }
 
     /// `src` blurred across into `s1`; rows `w` long.
@@ -385,9 +400,13 @@ impl FBlur {
             let mut st = down.stages(w);
             let reach: usize = st.iter().map(Stage::reach).sum();
             let mut input = vec![[0u32; 4]; w];
+            // Wrapped, rows are numbered from `base` (a multiple of `h` past the
+            // reach), and the stages told the picture is that much taller each way:
+            // they see no edge, and the rows beyond come from the other end.
+            let base = h * (reach / h + 1);
             let mut feed = |st: &mut [Stage], i: usize, v: usize| {
                 widen(&s1[v * w..][..w], &mut input);
-                push(st, 0, i, if wrap { 3 * h } else { h }, Some(&input))
+                push(st, 0, i, if wrap { 2 * base + h } else { h }, Some(&input))
             };
             let mut emit = |j: Option<usize>, st: &[Stage]| {
                 if let Some(j) = j.filter(|j| (y0..y1).contains(j)) {
@@ -401,12 +420,9 @@ impl FBlur {
                 }
             };
             if wrap {
-                // Rows numbered from `h` (those above the top are `h − 1` down to 0),
-                // the stages told the picture is three times as tall: they see no
-                // edge, and the rows beyond come from the other end.
-                for v in y0 + h - reach..y1 + h + reach {
+                for v in y0 + base - reach..y1 + base + reach {
                     let j = feed(&mut st, v, v % h);
-                    emit(j.and_then(|j| j.checked_sub(h)), &st);
+                    emit(j.and_then(|j| j.checked_sub(base)), &st);
                 }
                 return;
             }

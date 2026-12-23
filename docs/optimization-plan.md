@@ -235,7 +235,7 @@ for the division, and an `f64` division was worse still (65 ms). Not done: SSE2,
 packed 32-bit multiply, so the integer bilinear and kernel passes run partly scalar. A `target-cpu` build or
 runtime dispatch would vectorise them, but phase 4 moves them to the GPU anyway.
 
-**4. GPU compute for the full-frame passes.** 🔶 Battery and Ambience done (native); Plenoptic, Alchemy and
+**4. GPU compute for the full-frame passes.** 🔶 Battery, Ambience and Plenoptic done (native); Alchemy and
 the browser (WebGPU) to come.
 - Surfaces live on the GPU between steps. WGSL compute shaders for the phase 3 passes, one dispatch each.
 - CPU geometry is recorded as pixel writes (pixel, coverage, colour, operation), sorted by pixel (stable),
@@ -252,7 +252,20 @@ How it is built:
   rows, each covered pixel a write (pixel, colour, coverage in 1/65536), and each band sorts its writes by
   pixel, keeping their order (counting sorts by column, then row), so the bands join in order. Drawing
   per band gives each pixel the same shapes in the same order (`tests::recorded_shapes_replay_as_drawn`).
-  The band buffers are kept from frame to frame; fresh ones cost more in page faults than the sort.
+  There are four bands a thread, taken in turn: drawings often fill some rows and leave others (Smokey
+  Circles' rings: 8.3 → 5.7 ms at 4 threads). The band buffers are kept from frame to frame; fresh ones
+  cost more in page faults than the sort.
+- Colour pictures (Plenoptic's: four 16-bit channels) have their own passes: reset, blur (`wmp::fblur`'s
+  stages, each recorded with its divisor), sampling between pixels (the zoom), writes, cones, bars. Their
+  drawing is painters: closures that, given a band of rows, give its writes (add, blend, scale). The CPU
+  runs the same painters and applies their writes at once (`record::paint_now`), so both paths draw from
+  one piece of code. The lines' blend is integer now (`record::blend16`). Saturating additions give the
+  same in any order, so each band sums them per pixel and writes each pixel once. Particles and Vox's bars
+  were the most writes (2 and 0.45 million a frame at 1440p). They are passes of their own now, in
+  integers on both paths: cone positions in 1/64 of a logical pixel, brightness from a table by distance
+  squared, added with atomics on the GPU; each bar's ends and its colour ramp in 1/256. Fountain went
+  from 35 to 1 ms a frame (one thread). Enhanced Plenoptic changed by rounding (goldens re-blessed, only
+  Plenoptic's).
   Maps and kernels are shared (`Arc`), so the GPU keeps one as long as the visualization does and uploads
   it once.
 - Shape blending on 8-bit pictures is integer arithmetic now (`raster::blend8`, coverage in 1/65536) on the
@@ -263,13 +276,18 @@ How it is built:
   blur works on tiles in workgroup memory, pairs the symmetric kernel's taps, and has no integer remainder:
   on the Ryzen's 2-CU iGPU a 1440p blur went from 60 to 7 ms. Writes are applied one invocation per pixel,
   in order. A fill is the table pass with one value. The palette pass writes the frame's pixels, and a
-  buffer-to-texture copy gives them to phase 2's presenter.
+  buffer-to-texture copy gives them to phase 2's presenter. Colour pictures are two words a pixel
+  (`indexed/rgb/*.wgsl`). Each blur stage is a dispatch (sums between stages: 16 bytes a pixel, so 4K fits
+  a 128 MiB binding; larger pictures than the device holds make the app draw that one on the CPU).
 - `wmpvis_gpu::check` / `gpudiff`: two copies of a visualization, one on each path, compared frame by
   frame. `tests/passes.rs` covers every preset at an odd size, playing, paused and stopped (the fade and
-  the fill); CI runs it on lavapipe. The app runs `check::selftest` (7 presets, 200×150, about 0.3 s) on
-  its adapter before recording, and keeps the CPU path if it fails. Identical on the RTX 4070, RADV
-  (Raphael iGPU) and lavapipe: Battery's 26 presets and Ambience's 14, 300 frames, at 643×361 and
-  1921×1081. A one-unit change in any pass is caught.
+  the fill); CI runs it on lavapipe. `colour_blurs_match_the_cpu` takes the colour blur where no preset
+  does (stages dividing early, wrapping more than once, rounding down to levels; it found the CPU's
+  wrapped blur failing when it reaches past the whole picture, fixed). The app runs `check::selftest` (10
+  presets, 200×150, about 0.5 s) on its adapter before recording, and keeps the CPU path if it fails.
+  Identical on the RTX 4070, RADV (Raphael iGPU) and lavapipe: Battery's 26 presets, Ambience's 14 and
+  Plenoptic's 7, 300 frames at 643×361 and 200 at 1921×1081 (Plenoptic also at 4K and 1100×2400). A
+  one-unit change in any pass is caught.
 
 Results at 1440p (`gpubench`, `visbench`; ms per frame, mean / p99; the GPU path on the RTX 4070, its
 CPU part and the whole frame waited for):
@@ -282,10 +300,18 @@ CPU part and the whole frame waited for):
 | Ambience, 1 thread | 34.9 / 41.5 | 5.2 / 18.8 | 6.2 / 19.9 |
 | Ambience, 4 threads | 11.7 / 18.3 | 3.4 / 11.4 | 4.3 / 12.5 |
 | Ambience, 12 threads | 6.0 / 12.2 | 2.7 / 8.0 | 3.6 / 9.1 |
+| Plenoptic, 1 thread | 44.1 / 80.8 | 4.9 / 45.2 | 7.5 / 47.6 |
+| Plenoptic, 4 threads | 16.2 / 34.3 | 2.4 / 17.5 | 4.9 / 19.8 |
+| Plenoptic, 12 threads | 8.6 / 19.6 | 1.7 / 11.8 | 4.2 / 14.3 |
 
-The GPU's own work is under 1 ms on the RTX 4070 and about 10 ms (Battery) to 15 ms (Ambience) on the
-Ryzen's display-only 2-CU iGPU. What stays on the CPU: drawing the shapes (Battery about 125k pixel writes
-a frame on average, Ambience 350k; Swirl's spokes and Battery's busiest presets up to 1.5 million) and the
+Plenoptic per preset, GPU path's CPU part, one thread / 12: Smokey Circles 11.5 / 4.0, Smokey Lines (in
+Random) 10.0 / 2.7, Vox, Flame, Fountain, Spyro about 1 / 0.6. The CPU path's Plenoptic row is the mean of
+its four main presets (Circles, Vox, Fountain, Spyro; visbench per preset) and their worst p99.
+
+The GPU's own work is under 1 ms (Plenoptic about 2.5 ms) on the RTX 4070 and about 10 ms (Battery) to
+15 ms (Ambience) on the Ryzen's display-only 2-CU iGPU. What stays on the CPU: drawing the shapes (Battery
+about 125k pixel writes a frame on average, Ambience 350k; Swirl's spokes and Battery's busiest presets up
+to 1.5 million), Plenoptic's anti-aliased waveform lines (up to 1.3 million writes when loud) and the
 maps, built when a movement changes. Those are the p99s.
 
 **5. The browser's CPU fallback.**

@@ -1,7 +1,7 @@
 //! Times enhanced mode with its passes on the GPU, as `visbench` times the CPU's:
 //! presets cycled every 120 frames (5 apart), the synthetic signal, 600 frames.
 //!
-//!     gpubench [--vis ID] [--frames N] [WxH ...]
+//!     gpubench [--vis ID] [--preset P] [--frames N] [WxH ...]
 //!
 //! Per frame: the CPU's part (render, recording the passes, submitting them) and
 //! the whole, until the GPU has coloured the frame (each frame waited for, so the
@@ -14,11 +14,13 @@ use wmpvis_gpu::{Indexed, Presenter, check};
 fn main() {
     let mut args = std::env::args().skip(1);
     let (mut frames, mut only, mut sizes, mut passes) = (600usize, None, Vec::new(), false);
+    let mut preset: Option<usize> = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--frames" => frames = args.next().and_then(|v| v.parse().ok()).expect("--frames N"),
             "--vis" => only = args.next(),
             "--passes" => passes = true,
+            "--preset" => preset = args.next().and_then(|v| v.parse().ok()),
             s => {
                 let (w, h) = s.split_once('x').expect("WxH");
                 sizes.push((w.parse::<usize>().expect("width"), h.parse::<usize>().expect("height")));
@@ -52,14 +54,14 @@ fn main() {
             wmpvis_core::profile::take();
             for (f, tl) in levels.iter().enumerate() {
                 if f % 120 == 0 {
-                    v.select_preset(f / 120 * 5 % presets);
+                    v.select_preset(preset.unwrap_or(f / 120 * 5 % presets));
                 }
                 let t = Instant::now();
                 v.render(tl);
                 let script = v.take_script().expect("recording");
-                writes.push((script.writes.len(), f / 120 * 5 % presets));
+                writes.push((script.writes.len() + script.cwrites.len(), preset.unwrap_or(f / 120 * 5 % presets)));
                 let mut encoder = device.create_command_encoder(&Default::default());
-                ix.run(&device, &mut encoder, &script);
+                ix.run(&device, &mut encoder, &script).expect("runs");
                 ix.colour(&device, &mut encoder, &mut presenter);
                 queue.submit([encoder.finish()]);
                 cpu.push(t.elapsed().as_secs_f64() * 1e3);
@@ -76,6 +78,15 @@ fn main() {
                     v[v.len() - 1]
                 )
             };
+            // Each preset's mean CPU part and writes.
+            let mut per: std::collections::BTreeMap<usize, (f64, usize, usize)> = Default::default();
+            for (&ms, &(n, p)) in cpu.iter().zip(&writes) {
+                let e = per.entry(p).or_default();
+                *e = (e.0 + ms, e.1 + n, e.2 + 1);
+            }
+            for (p, (ms, n, c)) in per {
+                println!("{:10} preset {p}: cpu {:6.2} ms, {} writes a frame", "", ms / c as f64, n / c);
+            }
             println!("{:10} {w}x{h}  cpu {}", kind.id(), stats(&mut cpu));
             println!("{:10} {w}x{h}  all {}", "", stats(&mut all));
             let total: usize = writes.iter().map(|w| w.0).sum();
@@ -183,14 +194,14 @@ fn each_pass(device: &wgpu::Device, queue: &wgpu::Queue, sizes: &[(usize, usize)
             let mut ix = Indexed::new(device);
             let reset = Script { passes: vec![Pass::Reset { w, h }], ..Default::default() };
             let mut e = device.create_command_encoder(&Default::default());
-            ix.run(device, &mut e, &reset);
-            ix.run(device, &mut e, &script);
+            ix.run(device, &mut e, &reset).expect("runs");
+            ix.run(device, &mut e, &script).expect("runs");
             queue.submit([e.finish()]);
             device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
             let t = Instant::now();
             for _ in 0..50 {
                 let mut e = device.create_command_encoder(&Default::default());
-                ix.run(device, &mut e, &script);
+                ix.run(device, &mut e, &script).expect("runs");
                 queue.submit([e.finish()]);
             }
             device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
