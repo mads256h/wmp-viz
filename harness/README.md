@@ -29,6 +29,7 @@ are found by name. Run `harness.exe --help`-style usage (any bad flag) for all o
 | file | content |
 |---|---|
 | `frames.raw` | `W*H*4` bytes per frame, BGRX, top-down |
+| `frames.hash` | with `--hash-frames`, instead of `frames.raw`: each frame's 64-bit FNV-1a hash, a hex line each |
 | `levels.raw` | the 4096-byte input of every frame |
 | `zoom.raw` | Alchemy only: RenderData's RECT at +0x48 per frame (16 bytes), which BassBounce writes and the frames can't show; `wmpvis-refdiff` compares it |
 | `trace.txt` | frame, virtual ms, HRESULT, rand calls (+ surface diff with `--alchemy-check`) |
@@ -73,8 +74,37 @@ are found by name. Run `harness.exe --help`-style usage (any bad flag) for all o
   `pow`/`acos`/`floor`/`_ftol` agree here. Set `WMPVIZ_WINE_CRT=1` to use Wine's.
   `WMPVIZ_CRT_BUILTIN=fn1,fn2` binds individual functions back to Wine's msvcrt, to bisect differences.
 - Real WMP9 usually ran Alchemy through **Direct3D 8**. D3D8 switches the FPU to 24-bit precision unless
-  the device is created with `D3DCREATE_FPU_PRESERVE`. Whether `CToleranceVis::DoCreateDevice` passes that
-  flag decides which precision "real" Alchemy used. This is still to be checked.
+  the device is created with `D3DCREATE_FPU_PRESERVE`. `CToleranceVis::DoCreateDevice` (0x4b0da5fa) passes
+  behaviour flags `0x22` (software vertex processing | FPU_PRESERVE), so D3D Alchemy ran at 53 bits too.
+- **Stretching:** a visualization that draws at its own size into a window of another size (Battery's
+  Present; Alchemy's GDI path) calls `StretchBlt` with `COLORONCOLOR`. XP's and Wine's GDI pick different
+  source pixels, so under Wine the harness replaces the DLL's `StretchBlt` with XP's rule (`hook
+  gdi32.dll!StretchBlt` in `meta.txt`; measured with `stretch_probe.exe`, see `wmpvis_core::gdi`). On XP
+  itself the hook stays off. `wmpvis-refdiff` stretches the port's picture the same way.
+- **Memory:** Battery's Randomization blends between movements only on a machine with 500 MB of RAM or
+  more (`docs/re/wmp-battery.md`). `meta.txt` records `mem_total_phys`/`mem_avail_phys`, and
+  `wmpvis-refdiff` gives the port the same.
+
+## On a real Windows XP
+
+`harness/xp_check.py` replays captures in a VirtualBox XP (with Guest Additions) against the real
+`mpvis.dll`, `wmp.dll`, C runtime, GDI and DirectDraw, and compares them frame by frame:
+
+```sh
+make -C harness
+python3 harness/xp_check.py captures/full-3 captures/bat-p0 ...   # --vm, --user, --password, --max-frames
+```
+
+Each run gets the capture's options (from `meta.txt`) and its exact input (`levels.raw`); the VM writes a
+hash per frame (`harness.exe --hash-frames`), compared with the capture's frames (hashed by
+`fnvframes.c`). Results go to `captures/xp/NAME/`. A blank-password account needs
+`HKLM\SYSTEM\CurrentControlSet\Control\Lsa\limitblankpassworduse` = 0 for VirtualBox to log on with it.
+Nothing plays: the harness feeds levels. Last run (1 GB VM): **all 182 captures, 128 894 frames,
+identical**, so Wine + the port match XP. With 192 MB, Battery's Randomization captures differ as expected
+(no transitions), and the port with that memory matches XP again.
+
+`stretch_probe.exe SW SH DW DH ...` prints which source pixel `StretchBlt` (`COLORONCOLOR`) copies to each
+destination pixel, for 32- and 8-bit sources.
 
 ## Audio analysis (wmp.dll's Spectrum Analyzer DMO)
 

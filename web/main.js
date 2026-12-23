@@ -105,7 +105,7 @@ ui.enhanced.onchange = () => setEnhanced(ui.enhanced.checked);
 
 // The visualization gets the stage's size in device pixels: wmp.dll's GDI ones draw at
 // the window's size, and enhanced mode renders at native resolution. The others render
-// at their fixed size, which the canvas shows scaled (nearest neighbour, as WMP did).
+// at their fixed size, which the module stretches to fit as XP's StretchBlt did.
 let stageSize = [384, 288];
 // Enhanced mode renders at native resolution on one thread here, which a big or
 // high-density screen can make too slow: it can render smaller, and the browser
@@ -121,7 +121,8 @@ let renderSize = [0, 0];
 function applySize() {
   const k = renderScale();
   const size = stageSize.map((v) => Math.max(1, Math.round(v * k)));
-  // Original frames are scaled as WMP did (nearest neighbour); enhanced ones smoothly.
+  // Original frames arrive stretched to fit (shown 1:1); enhanced ones may be smaller and
+  // are scaled up smoothly.
   canvas.classList.toggle("smooth", ui.enhanced.checked);
   if (size[0] === renderSize[0] && size[1] === renderSize[1]) return;
   renderSize = size;

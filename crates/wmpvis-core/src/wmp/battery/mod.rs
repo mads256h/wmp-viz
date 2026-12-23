@@ -75,9 +75,13 @@ enum Effect {
     JiggyScribble,
 }
 
-/// E+0x3a: movement transitions. WMP turns them on with 500 MB of memory or more
-/// (`PlayerTransitions`), so always here.
-const TRANSITIONS: bool = true;
+/// E+0x3a, movement transitions (`PlayerTransitions`): without the registry value,
+/// on when the machine has `TotalPhys` ≥ 500001 KiB and `AvailPhys` > `w·h·0x48`
+/// bytes when the surfaces are made (0x4b8be347). Any machine now has that; a real
+/// XP with less memory (a 192 MB VM) ran Randomization without transitions.
+fn transitions(memory: Option<(u64, u64)>, w: i32, h: i32) -> bool {
+    memory.is_none_or(|(total, avail)| total / 1024 >= 500_001 && avail > (w * h) as u64 * 0x48)
+}
 
 /// The `1/32767` (f32 3.051851e-05) the randomizers scale `rand()` by.
 const RK: f64 = 3.0518509447574615e-05;
@@ -283,6 +287,9 @@ pub struct Battery {
     /// Enhanced mode (see `hi`), and the window's size in pixels for it.
     enhanced: bool,
     window: (usize, usize),
+    /// The machine's physical memory, total and available, in bytes, for the
+    /// transitions default (see `transitions`); `None`: plenty.
+    memory: Option<(u64, u64)>,
 }
 
 impl Default for Battery {
@@ -331,7 +338,15 @@ impl Battery {
             out: Surface::new(w as usize, h as usize),
             enhanced: false,
             window: (0, 0),
+            memory: None,
         }
+    }
+
+    /// The machine's physical memory (`GlobalMemoryStatus`'s `dwTotalPhys` and
+    /// `dwAvailPhys`, bytes), which decides whether Randomization's movements
+    /// transition; without it they do, as on any machine with 500 MB or more.
+    pub fn set_memory(&mut self, total: u64, avail: u64) {
+        self.memory = Some((total, avail));
     }
 
     /// 0x4b8be347: the resolution from the registry (`GetResolution`, 0x4b8bd6c7),
@@ -487,7 +502,8 @@ impl Battery {
             }
         };
         self.next = Some(next);
-        self.movements.resize(next, self.e.w, self.e.h, TRANSITIONS, self.e.hi);
+        let tr = transitions(self.memory, self.e.w, self.e.h);
+        self.movements.resize(next, self.e.w, self.e.h, tr, self.e.hi);
         let m = &mut self.movements.list[next];
         m.randomize(&mut self.rng);
         m.params_changed();

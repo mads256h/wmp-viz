@@ -14,6 +14,7 @@ pub mod alchemy;
 pub mod audio;
 pub mod catalog;
 pub mod debug;
+pub mod gdi;
 pub mod live;
 pub mod raster;
 pub mod rng;
