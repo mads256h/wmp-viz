@@ -49,9 +49,90 @@ pub struct Alchemy {
     record: bool,
     /// Smooth motion ([`Visualization::set_step`]).
     pace: Pace,
+    /// The schedule's numbers and the effects' weights before a panel's first edit,
+    /// put back by selecting the preset.
+    unedited: Option<Tuning>,
+}
+
+/// What a panel edits (`params`): the cycle's length in frames, each step's
+/// effect count and frames (both `min..=max`), the effects' weights.
+#[derive(Clone, PartialEq)]
+struct Tuning {
+    cycle: [i32; 2],
+    steps: Vec<[i32; 4]>,
+    weights: Vec<f32>,
+}
+
+/// One parameter of `Alchemy::knobs`.
+#[derive(Clone, Copy)]
+enum Knob {
+    Cycle(usize),
+    Step(usize, usize),
+    Weight(usize),
 }
 
 impl Alchemy {
+    fn tuning(&self) -> Tuning {
+        let c = &self.schedule.cycles[0];
+        Tuning {
+            cycle: [c.min_frames, c.max_frames],
+            steps: c.steps.iter().map(|s| [s.min_count, s.max_count, s.min_frames, s.max_frames]).collect(),
+            weights: self.effects.iter().map(|e| e.base().weight).collect(),
+        }
+    }
+
+    /// Sets the numbers; what the steps have running stays.
+    fn set_tuning(&mut self, t: &Tuning) {
+        let c = &mut self.schedule.cycles[0];
+        [c.min_frames, c.max_frames] = t.cycle;
+        for (s, v) in c.steps.iter_mut().zip(&t.steps) {
+            [s.min_count, s.max_count, s.min_frames, s.max_frames] = *v;
+        }
+        for (e, w) in self.effects.iter_mut().zip(&t.weights) {
+            e.base_mut().weight = *w;
+        }
+    }
+
+    /// The cycle, the steps of kinds some drawing effect has (the shipped cycle's
+    /// others pick from no effects), and the drawing effects' weights (Blur and
+    /// SwitchBlur are not used).
+    fn knobs(&self) -> Vec<(crate::params::Param, Knob)> {
+        use crate::params::{Kind::*, Param};
+        let frames = Int { min: 0, max: 20000 };
+        let mut v = vec![
+            (Param::new("cycle_min", "Shortest (frames)", "Cycle", frames.clone()), Knob::Cycle(0)),
+            (Param::new("cycle_max", "Longest (frames)", "Cycle", frames.clone()), Knob::Cycle(1)),
+        ];
+        let mut n = [0; 8];
+        for (i, s) in self.schedule.cycles[0].steps.iter().enumerate() {
+            let name = match s.kind {
+                effect::kind::SHIFT => "Shift",
+                effect::kind::FOREGROUND => "Foreground",
+                effect::kind::BASS => "Bass",
+                _ => continue,
+            };
+            n[s.kind as usize] += 1;
+            let g =
+                if s.kind == effect::kind::FOREGROUND { format!("{name} {}", n[s.kind as usize]) } else { name.into() };
+            let id = format!("step{}", i + 1);
+            let count = Int { min: 0, max: 8 };
+            v.push((Param::new(format!("{id}.count_min"), "Fewest effects", &g, count.clone()), Knob::Step(i, 0)));
+            v.push((Param::new(format!("{id}.count_max"), "Most effects", &g, count), Knob::Step(i, 1)));
+            v.push((Param::new(format!("{id}.frames_min"), "Shortest (frames)", &g, frames.clone()), Knob::Step(i, 2)));
+            v.push((Param::new(format!("{id}.frames_max"), "Longest (frames)", &g, frames.clone()), Knob::Step(i, 3)));
+        }
+        for (i, s) in effects::REGISTRY.iter().enumerate() {
+            if s.kind == effect::kind::BLUR {
+                continue;
+            }
+            let id = format!("weight.{}", s.display_name.to_lowercase().replace(' ', "_"));
+            v.push((
+                Param::new(id, s.display_name, "Chance of being picked", Float { min: 0.0, max: 1.0 }),
+                Knob::Weight(i),
+            ));
+        }
+        v
+    }
     /// Creates Alchemy at the DirectDraw resolution. `seed` stands in for
     /// `time(NULL)`, which the original passes to `srand`.
     pub fn new(seed: u32) -> Self {
@@ -74,6 +155,7 @@ impl Alchemy {
             window: (0, 0),
             record: false,
             pace: Pace::default(),
+            unedited: None,
         }
     }
 
@@ -189,6 +271,57 @@ impl Visualization for Alchemy {
 
     fn set_step(&mut self, step: f64) -> bool {
         self.pace.set(step);
+        true
+    }
+
+    /// One preset, the original's schedule: selecting it undoes a panel's edits.
+    fn preset_names(&self) -> &[&'static str] {
+        &["Standard"]
+    }
+
+    fn select_preset(&mut self, index: usize) -> bool {
+        if index != 0 {
+            return false;
+        }
+        if let Some(t) = self.unedited.take() {
+            self.set_tuning(&t);
+        }
+        true
+    }
+
+    fn params(&self) -> Vec<crate::params::Param> {
+        self.knobs().into_iter().map(|(p, _)| p).collect()
+    }
+
+    fn param(&self, index: usize) -> Option<f64> {
+        let (_, k) = *self.knobs().get(index)?;
+        let c = &self.schedule.cycles[0];
+        Some(match k {
+            Knob::Cycle(0) => c.min_frames as f64,
+            Knob::Cycle(_) => c.max_frames as f64,
+            Knob::Step(i, j) => {
+                let s = &c.steps[i];
+                [s.min_count, s.max_count, s.min_frames, s.max_frames][j] as f64
+            }
+            Knob::Weight(i) => self.effects[i].base().weight as f64,
+        })
+    }
+
+    fn set_param(&mut self, index: usize, value: f64) -> bool {
+        let knobs = self.knobs();
+        let Some((p, k)) = knobs.get(index) else { return false };
+        let Some(v) = p.clamp(value) else { return false };
+        if self.param(index) == Some(v) {
+            return true;
+        }
+        let mut t = self.tuning();
+        self.unedited.get_or_insert_with(|| t.clone());
+        match *k {
+            Knob::Cycle(j) => t.cycle[j] = v as i32,
+            Knob::Step(i, j) => t.steps[i][j] = v as i32,
+            Knob::Weight(i) => t.weights[i] = v as f32,
+        }
+        self.set_tuning(&t);
         true
     }
 }

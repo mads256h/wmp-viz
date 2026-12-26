@@ -52,7 +52,10 @@ impl Hi {
     pub fn fit(nw: i32, nh: i32, (rw, rh): (i32, i32)) -> (i32, i32, Hi) {
         let k = (nw as f64 / rw as f64).min(nh as f64 / rh as f64);
         let even = |v: f64| ((v * 0.5).round() as i32 * 2).max(8);
-        let (lw, lh) = (even(nw as f64 / k), even(nh as f64 / k));
+        // At most 4× the reference either way: a window of extreme shape (2×300,
+        // 641×17) would otherwise ask for a logical picture tens of thousands of
+        // pixels long. Beyond that the picture is stretched instead.
+        let (lw, lh) = (even(nw as f64 / k).min(4 * rw), even(nh as f64 / k).min(4 * rh));
         (lw, lh, Hi { nw, nh, kx: nw as f64 / lw as f64, ky: nh as f64 / lh as f64, rw, rh })
     }
 
@@ -583,6 +586,8 @@ mod tests {
         assert_eq!((w, h), (384, 424));
         let (w, h, _) = Hi::fit(1920, 1080, (256, 192));
         assert_eq!((w, h), (342, 192));
+        let (w, h, _) = Hi::fit(2, 300, (384, 288));
+        assert_eq!((w, h), (384, 1152));
     }
 
     #[test]

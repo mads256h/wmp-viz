@@ -167,8 +167,10 @@ impl DotPlane {
                 bin = next;
             }
             self.row += 1;
+            // (The same as `row -= n` for a steady size; a grid made smaller or empty
+            // in a panel would leave the row past the array.)
             if self.row >= n {
-                self.row -= n;
+                self.row = if n > 0 { self.row % n } else { 0 };
             }
             // Every row but the new one, oldest first.
             let mut r = self.row;

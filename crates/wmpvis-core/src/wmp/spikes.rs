@@ -154,9 +154,13 @@ impl Spikes {
     }
 }
 
-/// 0x4b8d332a: one pixel, unchecked (callers stay inside).
+/// 0x4b8d332a: one pixel, unchecked: the original's callers stay inside. Outside
+/// (spikes growing without end, from a negative decay set in a panel) nothing is
+/// drawn.
 fn plot(s: &mut Surface, x: i32, y: i32, c: u32) {
-    s.row_mut(y as usize)[x as usize] = c;
+    if (0..s.width() as i32).contains(&x) && (0..s.height() as i32).contains(&y) {
+        s.row_mut(y as usize)[x as usize] = c;
+    }
 }
 
 /// 0x4b8d36d0: a line from the centre, its end clamped to the surface.

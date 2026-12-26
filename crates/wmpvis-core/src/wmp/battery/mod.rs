@@ -491,6 +491,7 @@ impl Battery {
         (self.e.w, self.e.h) = (w, h);
         self.e.rec = (self.record && self.e.hi.is_some()).then(Default::default);
         self.e.create_surfaces();
+        self.e.flow = None;
         let (nw, nh) = self.e.dims();
         self.out = Surface::new(nw as usize, nh as usize);
         // The Randomizer's size handler (0x4b8c2ef3) stores the size, ends a message

@@ -322,3 +322,19 @@ See `docs/re/wmp-battery.md`.
 | **Randomization keeps the last preset's palette lock**: its activate never clears E+0x7c | after a locked stock preset, Randomization's palette is frozen | unlock on activation |
 | **`CGalaxy`'s `dbl2` is randomized but never read** | a dead parameter (one or two `rand()` calls) | drop it, or use it |
 | **`CGalaxy`, `CThingusShift`, `CZoomShift`, `CTrigShift`, `CSinShimmerShift`, `CEdgeFalloffShift`, `CTrigStretchShift` and the second `CLinearShift` appear in no stock preset** | only Randomization shows them | stock presets that use them |
+
+## Values only a parameter panel reaches
+
+The originals never produce these values; a panel (`wmpvis_core::params`) can set
+them. The port keeps them in bounds instead of reproducing the crash or the hang.
+For every value the originals use, the port's output is unchanged.
+
+| Quirk | Original | Port |
+|---|---|---|
+| Battery `CEdgeTrace` with `dbl1` < 1 | divides by 0 (`% step`), or loops forever (`p += step`) | step at least 1; marks off the surface (steps 1, 2) are not drawn |
+| Battery `CCircleWaveform`'s smoothing `dbl3` < 1 | divides by 0 | draws nothing, as for `dbl3` > 15 |
+| Battery `CCircleWaveform`'s circle count, `CJiggyScribble`'s point count | any count; millions take seconds a frame | at most 32 circles, 8192 points (the randomizer picks 1..3 and 300..1300) |
+| Spikes with a negative shrink | spikes grow without end and are plotted off the surface | points outside are not drawn |
+| Ambience Blender's ring width 0 (M8) | divides by 0 | rings at least 1 pixel wide |
+| Plenoptic's zoom below 1 | reads outside its canvas | zoom kept in 1..8; ring radii in ±4 heights |
+| x87 `fsin`/`fcos`/`fptan` of \|x\| ≥ 2^63 (huge Battery movement parameters) | the FPU leaves the operand unchanged (C2 set); ±∞ gives NaN | modelled the same way (arguments from 2^31 up are reduced approximately) |
