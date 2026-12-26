@@ -4,6 +4,7 @@
 //! interface at +0; `IWMPEffects` is at +0x10).
 
 use super::dib::{Dib, pixel_of};
+use crate::pace::Pace;
 use crate::raster;
 use crate::rng::{MsvcRand, Rand};
 use crate::sa::DbTables;
@@ -85,6 +86,9 @@ struct Falling {
     speed: f32,
     /// Peaks only: frames held so far.
     held: i32,
+    /// Smooth motion: the height in pixels and (peaks) the frames held, unrounded.
+    pos: f64,
+    held_t: f64,
 }
 
 pub struct Bars {
@@ -113,6 +117,13 @@ pub struct Bars {
     power: [f32; 256],
     /// Enhanced mode (see [`Visualization::set_enhanced`]).
     enhanced: bool,
+    /// Smooth motion ([`Visualization::set_step`]): the pace, whole frames this
+    /// render completes, the trails' shift not yet applied (pixels) and each bar's
+    /// jitter (held for a frame).
+    pace: Pace,
+    whole: u32,
+    shift_acc: f64,
+    jitter: Vec<i32>,
 }
 
 impl Bars {
@@ -136,7 +147,16 @@ impl Bars {
             db: DbTables::new(),
             power: power_table(),
             enhanced: false,
+            pace: Pace::default(),
+            whole: 1,
+            shift_acc: 0.0,
+            jitter: vec![0; 2 * MAX_BARS],
         }
+    }
+
+    /// Whether renders are smooth: enhanced, at less than a frame each.
+    fn smooth(&self) -> bool {
+        self.enhanced && self.pace.smooth()
     }
 
     /// Enhanced mode: pixels per original pixel at the current size; 1 otherwise.
@@ -283,6 +303,20 @@ impl Bars {
     /// height before this frame's fall.
     fn bar_value(&mut self, v: i32, i: usize) -> i32 {
         let (speed, accel) = self.speeds(self.settings.bar_speed, self.settings.bar_accel);
+        if self.smooth() {
+            // The same fall, a step at a time: speed·s, then the speed grows by accel·s.
+            let s = self.pace.step();
+            let b = &mut self.bars[i];
+            if b.pos < v as f64 {
+                b.pos = v as f64;
+                b.speed = speed;
+                return v;
+            }
+            let old = b.pos;
+            b.pos -= b.speed as f64 * s;
+            b.speed = (b.speed as f64 + accel as f64 * s) as f32;
+            return old.max(0.0) as i32;
+        }
         let b = &mut self.bars[i];
         if b.value < v {
             b.value = v;
@@ -309,6 +343,29 @@ impl Bars {
     fn peak_value(&mut self, v: i32, i: usize) -> i32 {
         let (speed, accel) = self.speeds(self.settings.peak_speed, self.settings.peak_accel);
         let hold = self.settings.peak_hold;
+        if self.smooth() {
+            // Held for `hold` frames' time, then the same fall a step at a time.
+            let s = self.pace.step();
+            let p = &mut self.peaks[i];
+            if p.pos < v as f64 {
+                p.pos = v as f64;
+                if v < 1 {
+                    p.speed = 0.0;
+                } else {
+                    p.held_t = 0.0;
+                    p.speed = speed;
+                }
+                return v;
+            }
+            let old = p.pos;
+            if (hold as f64) < p.held_t {
+                p.pos -= p.speed as f64 * s;
+                p.speed = (p.speed as f64 + accel as f64 * s) as f32;
+                return old.max(0.0) as i32;
+            }
+            p.held_t += s;
+            return old as i32;
+        }
         let p = &mut self.peaks[i];
         if p.value < v {
             p.value = v;
@@ -442,19 +499,24 @@ impl Bars {
         let bg = pixel_of(self.settings.background);
         let gain = self.settings.gain as f64;
         let scale = (1.0f32 / 255.0) as f64;
+        // Smooth motion: a new jitter once a frame, not every render.
+        let fresh_jitter = self.whole > 0;
         #[allow(clippy::needless_range_loop)] // indexes both channels' bands and the state
         for i in 0..count as usize {
-            let height = |rng: &mut MsvcRand, b: u8| {
+            let height = |rng: &mut MsvcRand, held: &mut i32, b: u8| {
                 let mut v = ftol((b as i32 * h) as f64 * scale * gain);
                 if v > 0 {
-                    let jitter = rng.rand() * 20 / 0x7fff - 10;
+                    if fresh_jitter {
+                        *held = rng.rand() * 20 / 0x7fff - 10;
+                    }
+                    let jitter = *held;
                     v += if k == 1.0 { jitter } else { (jitter as f64 * k).round() as i32 };
                 }
                 v
             };
-            let mut v = height(&mut self.rng, band[0][i]);
+            let mut v = height(&mut self.rng, &mut self.jitter[2 * i], band[0][i]);
             if stereo {
-                v = v.max(height(&mut self.rng, band[1][i]));
+                v = v.max(height(&mut self.rng, &mut self.jitter[2 * i + 1], band[1][i]));
             }
             let v = self.bar_value(v, i);
             let lx0 = (gap + bw) * i as i32 + margin;
@@ -549,6 +611,32 @@ impl Bars {
         }
     }
 
+    /// Smooth motion's [`begin_frame`](Self::begin_frame): the trails move down by
+    /// their pixel a frame spread over the renders, and take a new slot once a frame.
+    fn begin_render_smooth(&mut self, dib: &mut Dib) {
+        let s = &self.settings;
+        let (w, h) = (dib.width(), dib.height());
+        if w < h * w && s.fade_step != 0xff && s.fade != 0 && matches!(s.fade, 1..=4) {
+            if s.fade != 4 {
+                self.shift_acc += self.pace.of(self.px(1) as f64);
+                let shift = self.shift_acc.floor();
+                self.shift_acc -= shift;
+                if shift > 0.0 {
+                    for e in &mut self.history[..self.trail_elems * TRAIL] {
+                        if (0..h).contains(e) {
+                            *e -= shift as i32;
+                        }
+                    }
+                }
+            }
+            for _ in 0..self.whole.min(TRAIL as u32) {
+                self.ring = (self.ring + TRAIL - 1) % TRAIL;
+            }
+            self.trails = true;
+        }
+        dib.fill(self.settings.background, true);
+    }
+
     /// 0x4b8c9a1c: clears the surface, starting a trail step when trails are on.
     fn begin_frame(&mut self, dib: &mut Dib) {
         let s = &self.settings;
@@ -583,7 +671,8 @@ impl Visualization for Bars {
             self.out.pixels_mut().fill(pixel_of(self.settings.background) & 0xffffff);
             return;
         }
-        let skip = levels.state == PlayState::Paused || levels.time_stamp == self.last_time;
+        let smooth = self.smooth();
+        let skip = levels.state == PlayState::Paused || (!smooth && levels.time_stamp == self.last_time);
         let mut dib = match self.dib.take() {
             Some(d) if (d.width(), d.height()) == (w as i32, h as i32) => d,
             _ => {
@@ -594,7 +683,13 @@ impl Visualization for Bars {
             }
         };
         if !skip {
-            self.begin_frame(&mut dib);
+            self.whole = self.pace.tick();
+            if smooth {
+                self.begin_render_smooth(&mut dib);
+            } else {
+                self.whole = 1;
+                self.begin_frame(&mut dib);
+            }
             match self.settings.mode {
                 0 => self.draw_bars(&mut dib, levels, 20),
                 1 => self.draw_bars(&mut dib, levels, 50),
@@ -637,6 +732,11 @@ impl Visualization for Bars {
 
     fn enhanced(&self) -> bool {
         self.enhanced
+    }
+
+    fn set_step(&mut self, step: f64) -> bool {
+        self.pace.set(step);
+        true
     }
 
     fn preset_names(&self) -> &[&'static str] {

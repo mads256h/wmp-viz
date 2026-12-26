@@ -19,6 +19,9 @@ struct P {
     acc: V3,
     age: f64,
     life: f64,
+    /// Smooth motion: the position and age before the latest step.
+    prev: V3,
+    prev_age: f64,
 }
 
 /// 0x4b8d097e: `sqrt((x² + y²) + z²)`.
@@ -44,6 +47,8 @@ fn scale(v: &mut V3, s: f64) {
 impl P {
     /// 0x4b8d0aa0: Euler step.
     fn step(&mut self, dt: f64) {
+        self.prev = self.pos;
+        self.prev_age = self.age;
         self.age += dt;
         for k in 0..3 {
             self.vel[k] += self.acc[k] * dt;
@@ -137,6 +142,7 @@ fn apply(m: &[f64; 16], v: &V3) -> V3 {
 
 /// The camera at +0x20b70 (+0x20b88 in Spyro), set up by 0x4b8d2f25 for a 1×1
 /// viewport.
+#[derive(Clone)]
 struct Camera {
     /// +0: projection.
     proj: [f64; 16],
@@ -240,6 +246,10 @@ pub struct Particles {
     spin: f64,
     turn: f64,
     angle: f64,
+    /// Smooth motion: the camera before the latest frame, and how far between it
+    /// and now the sprites are drawn (1: now).
+    prev_cam: Camera,
+    frac: f64,
 }
 
 impl Particles {
@@ -257,6 +267,8 @@ impl Particles {
             sprite: Canvas::default(),
             mirror: Canvas::default(),
             cam: Camera::new(0.0),
+            prev_cam: Camera::new(0.0),
+            frac: 1.0,
             spin: 0.5,
             turn: 0.1,
             angle: 0.0,
@@ -290,10 +302,12 @@ impl Particles {
         gradient(0xff000000, 0xff0000ff, 0x80, &mut self.pal);
         self.cam = Camera::new(if self.kind == Kind::Fountain { -0.7 } else { -0.9 });
         self.cam.rotate(&[0.7, 0.0, 0.0]);
+        self.prev_cam = self.cam.clone();
     }
 
     /// The layer's own part of the frame: emitting, moving, the camera.
     pub fn simulate(&mut self, level: f64, dt: f64, rng: &mut MsvcRand) {
+        self.prev_cam.clone_from(&self.cam);
         match self.kind {
             Kind::Flame => self.flame(level, dt, rng),
             Kind::Fountain => self.fountain(level, dt, rng),
@@ -305,14 +319,29 @@ impl Particles {
         self.list.p.len()
     }
 
+    /// Smooth motion: sprites are drawn `frac` of the way from the frame before the
+    /// latest to it (1: at it, as the original).
+    pub fn set_frac(&mut self, frac: f64) {
+        self.frac = frac;
+    }
+
     /// Particle `i`'s two sprites: the viewport position (corner) and tint of its
     /// own, then of its reflection's (`true`).
     pub fn sprites(&self, i: usize) -> [(f64, f64, u32, bool); 2] {
         let mut p = self.list.p[i];
-        let (x, y) = self.cam.project(&p.pos);
-        let idx = if p.life == 0.0 { 0x7f } else { ftol((p.life - p.age) / p.life * 127.0) as u8 as usize };
+        let (mut x, mut y) = self.cam.project(&p.pos);
+        let f = self.frac;
+        let age = if f < 1.0 { p.prev_age + (p.age - p.prev_age) * f } else { p.age };
+        let idx = if p.life == 0.0 { 0x7f } else { ftol((p.life - age) / p.life * 127.0) as u8 as usize };
         p.pos[1] *= -1.0;
-        let (mx, my) = self.cam.project(&p.pos);
+        let (mut mx, mut my) = self.cam.project(&p.pos);
+        if f < 1.0 {
+            let lerp = |a: f64, b: f64| a + (b - a) * f;
+            let (px, py) = self.prev_cam.project(&p.prev);
+            p.prev[1] *= -1.0;
+            let (pmx, pmy) = self.prev_cam.project(&p.prev);
+            (x, y, mx, my) = (lerp(px, x), lerp(py, y), lerp(pmx, mx), lerp(pmy, my));
+        }
         [(x, y, self.pal[idx], false), (mx, my, self.pal[idx + 0x80], true)]
     }
 

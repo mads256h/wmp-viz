@@ -40,6 +40,12 @@ pub(super) struct Engine {
     /// Enhanced mode: the surfaces are at this native size (see `hi`).
     pub hi: Option<super::hi::Hi>,
     pub blur: crate::wmp::hires::Blur,
+    /// Enhanced mode on the GPU: what is done to the picture, recorded (the
+    /// surfaces are then empty).
+    pub rec: Option<crate::record::Recorder>,
+    /// Smooth motion: the latest frame's movement (map and transition), which renders
+    /// between frames flow the picture on along (`hi_view`).
+    pub flow: Option<(crate::record::Map, Option<(crate::record::Map, u32)>)>,
 }
 
 impl Engine {
@@ -63,6 +69,8 @@ impl Engine {
             target: [0; 256],
             hi: None,
             blur: Default::default(),
+            rec: None,
+            flow: None,
         }
     }
 
@@ -80,6 +88,10 @@ impl Engine {
     /// Creating the surfaces (0x4b8be06e): both filled with index 0.
     pub fn create_surfaces(&mut self) {
         let (w, h) = self.dims();
+        if let Some(rec) = &mut self.rec {
+            (self.a, self.b) = (Vec::new(), Vec::new());
+            return rec.pass(crate::record::Pass::Reset { w: w as u32, h: h as u32 });
+        }
         let n = (w * h) as usize;
         self.a = vec![0; n];
         self.b = vec![0; n];

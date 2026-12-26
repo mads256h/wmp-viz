@@ -4,26 +4,82 @@
 //
 // URL parameters (kept up to date, so a reload keeps the settings): vis (alchemy,
 // bars, spikes, particle, plenoptic, ambience, battery, scope), preset, res (Battery's
-// render size), enhanced=1, scale (enhanced mode's render scale: auto, 1, 0.75, 0.5),
-// seed, source=mic (start the microphone at once).
+// render size), enhanced=1, unlocked=1 (enhanced mode at the display's refresh rate),
+// scale (enhanced mode's render scale: auto, 1, 0.75, 0.5),
+// seed, source=mic (start the microphone at once), gpu=0 (no WebGPU: enhanced
+// passes on the CPU, frames shown with WebGL2), selftest=0 (WebGPU shows the frames
+// only; enhanced passes on the CPU).
 
 // WMP9 rendered visualizations at up to 30 frames a second, and they advance per frame.
+// Unlocked (enhanced mode), the page renders at the display's rate instead, each render
+// a step of 30/rate of a frame (wmpvis_core::pace), so nothing moves faster.
 const FPS = 30;
+
+// wmpvis_core::pace::Pacer: from when frames are shown, the renders each takes and
+// their step (30 / the measured rate: the median interval over the last second).
+class Pacer {
+  constructor(hz) {
+    this.step = Pacer.stepFor(hz);
+    this.owed = 0;
+    this.last = null;
+    this.intervals = [];
+  }
+  static stepFor(hz) {
+    return hz > 0 && Number.isFinite(hz) ? Math.min(1, Math.max(30 / 360, 30 / hz)) : 1;
+  }
+  get rate() {
+    return 30 / this.step;
+  }
+  // A frame shown at `now` (seconds): [renders, the new step or null].
+  frame(now) {
+    const last = this.last;
+    this.last = now;
+    if (last === null) return [1, null];
+    const dt = now - last;
+    if (!(dt >= 0 && dt < 0.25)) {
+      this.owed = 0;
+      return [1, null];
+    }
+    this.owed += dt * 30;
+    let changed = null;
+    this.intervals.push(dt);
+    if (this.intervals.reduce((a, b) => a + b, 0) >= 1) {
+      const v = this.intervals.sort((a, b) => a - b);
+      const step = Pacer.stepFor(1 / v[v.length >> 1]);
+      if (Math.abs(step - this.step) > 0.05 * this.step) {
+        this.step = step;
+        changed = step;
+      }
+      this.intervals = [];
+    }
+    const n = Math.min(3, Math.max(0, Math.floor(this.owed / this.step + 0.5)));
+    this.owed = Math.min(2 * this.step, Math.max(-this.step, this.owed - n * this.step));
+    return [n, changed];
+  }
+}
+
+import { createPresenter, layout } from "./present.js";
+import { check, gpuPresenter, initGpu, selftestCases } from "./gpu.js";
 
 const { instance } = await WebAssembly.instantiateStreaming(fetch("pkg/wmpvis.wasm"));
 const wasm = instance.exports;
 const h = wasm.wmpvis_new();
 
 const $ = (id) => document.getElementById(id);
-const canvas = $("canvas"), ctx = canvas.getContext("2d");
+const canvas = $("canvas");
 const ui = {
-  vis: $("vis"), preset: $("preset"), res: $("res"), enhanced: $("enhanced"),
+  vis: $("vis"), preset: $("preset"), res: $("res"), enhanced: $("enhanced"), unlocked: $("unlocked"),
   file: $("file"), mic: $("mic"), share: $("share"), fullscreen: $("fullscreen"),
   scale: $("scale"), player: $("player"), source: $("source"), stats: $("stats"), hint: $("hint"), stage: $("stage"),
 };
 
 const decoder = new TextDecoder();
-const text = (len) => decoder.decode(new Uint8Array(wasm.memory.buffer, wasm.wmpvis_text_ptr(h), len));
+// A module call can grow its memory, which detaches views of the old buffer: call
+// first, then view wasm.memory.buffer.
+const text = (len) => {
+  const ptr = wasm.wmpvis_text_ptr(h);
+  return decoder.decode(new Uint8Array(wasm.memory.buffer, ptr, len));
+};
 
 const params = new URLSearchParams(location.search);
 let needsFrame = true;
@@ -38,6 +94,62 @@ for (let k = 0; k < wasm.wmpvis_kind_count(); k++) {
   kinds.push({ id: text(wasm.wmpvis_kind_id(h, k)), title: text(wasm.wmpvis_kind_title(h, k)) });
   ui.vis.add(new Option(kinds[k].title, k));
 }
+const kindIndex = (id) => kinds.findIndex((k) => k.id === id);
+
+// WebGPU, if the browser has it (gpu.js): it shows the frames (else WebGL2 does), and
+// once its self-test gives the CPU's frames, enhanced passes run on it.
+const params0 = new URLSearchParams(location.search);
+let gpu = null, gpuNote = "no WebGPU", gpuPasses = false;
+if (params0.get("gpu") !== "0") {
+  try {
+    gpu = await initGpu(wasm, h);
+  } catch (e) {
+    console.warn("WebGPU:", e.message);
+    gpuNote = `WebGPU failed (${e.message})`;
+  }
+} else {
+  gpuNote = "WebGPU off (gpu=0)";
+}
+const presenter = gpu ? gpuPresenter(canvas, gpu, wasm, h, (w, hh) => layout(wasm, h, w, hh)) : createPresenter(canvas, wasm, h);
+// The self-test runs beside the frame loop (on the CPU meanwhile). Resolves when done.
+const gpuReady = (async () => {
+  if (gpu && params0.get("selftest") === "0") gpuNote = "WebGPU shows the frames (selftest=0)";
+  else if (gpu) {
+    const t = performance.now();
+    const err = await check(gpu, wasm, selftestCases(kindIndex));
+    if (err) {
+      console.warn("WebGPU self-test:", err);
+      gpuNote = `WebGPU shows the frames; its passes differ from the CPU's (${err}): not used`;
+    } else {
+      gpuNote = `WebGPU (self-test ${Math.round(performance.now() - t)} ms)`;
+      gpuPasses = true;
+      wasm.wmpvis_gpu_start(h, gpu.maxBinding);
+      // A visualization records from its start: an enhanced one starts again.
+      if (ui.enhanced.checked) {
+        const preset = wasm.wmpvis_current_preset(h), res = params.get("res");
+        setVis(Number(ui.vis.value), preset);
+        if (preset) params.set("preset", preset);
+        if (res !== null) setResolution(Number(res));
+        saveParams();
+      }
+    }
+  }
+  window.wmpvisGpu = { note: gpuNote, presenter: presenter.kind, passes: gpuPasses, errors: gpu?.errors };
+})();
+// For web/perf.py --gpu-check: cases of {vis, preset, w, h, frames, every}, run on
+// this page's GPU and CPU; null if alike, else what differed.
+window.wmpvisPresetCount = (vis) => {
+  const s = wasm.wmpvis_new();
+  wasm.wmpvis_set_vis(s, kindIndex(vis), 7, 0);
+  const n = wasm.wmpvis_preset_count(s);
+  wasm.wmpvis_free(s);
+  return n;
+};
+window.wmpvisGpuCheck = async (cases) => {
+  await gpuReady;
+  if (!gpu) return `no GPU: ${gpuNote}`;
+  return check(gpu, wasm, cases.map((c) => ({ label: `${c.vis} preset ${c.preset}`, kind: kindIndex(c.vis), ...c })));
+};
 
 function fillSelect(select, count, name, current) {
   select.replaceChildren();
@@ -54,6 +166,25 @@ function refreshOptions() {
   const on = ui.enhanced.checked, has = wasm.wmpvis_enhanced(h);
   ui.enhanced.parentElement.title = on && !has ? "No enhanced mode for this visualization yet: original shown" : "";
   ui.enhanced.parentElement.classList.toggle("unavailable", on && !has);
+  applyPace();
+}
+
+// Unlocked frame rate: applies only in enhanced mode, where the visualization has it.
+let pacer = null;
+function applyPace() {
+  ui.unlocked.parentElement.hidden = !ui.enhanced.checked;
+  const on = ui.unlocked.checked && ui.enhanced.checked && wasm.wmpvis_enhanced(h);
+  if (on && !pacer) pacer = new Pacer(60);
+  if (!on) pacer = null;
+  wasm.wmpvis_set_step(h, pacer ? pacer.step : 1);
+  needsFrame = true;
+}
+
+function setUnlocked(on) {
+  ui.unlocked.checked = on;
+  if (on) params.set("unlocked", 1); else params.delete("unlocked");
+  saveParams();
+  applyPace();
 }
 
 function setVis(k, preset = 0) {
@@ -100,6 +231,7 @@ ui.vis.onchange = () => setVis(Number(ui.vis.value));
 ui.preset.onchange = () => setPreset(Number(ui.preset.value));
 ui.res.onchange = () => setResolution(Number(ui.res.value));
 ui.enhanced.onchange = () => setEnhanced(ui.enhanced.checked);
+ui.unlocked.onchange = () => setUnlocked(ui.unlocked.checked);
 
 // --- Canvas size ---------------------------------------------------------------------
 
@@ -121,9 +253,6 @@ let renderSize = [0, 0];
 function applySize() {
   const k = renderScale();
   const size = stageSize.map((v) => Math.max(1, Math.round(v * k)));
-  // Original frames arrive stretched to fit (shown 1:1); enhanced ones may be smaller and
-  // are scaled up smoothly.
-  canvas.classList.toggle("smooth", ui.enhanced.checked);
   if (size[0] === renderSize[0] && size[1] === renderSize[1]) return;
   renderSize = size;
   wasm.wmpvis_resize(h, size[0], size[1]);
@@ -280,7 +409,8 @@ function feedAudio() {
   for (const block of queue) {
     wasm.wmpvis_audio_ptr(h, block.length);
     // (The pointer is read again after the call: it may have grown the memory.)
-    new Float32Array(wasm.memory.buffer, wasm.wmpvis_audio_ptr(h, block.length), block.length).set(block);
+    const ptr = wasm.wmpvis_audio_ptr(h, block.length);
+    new Float32Array(wasm.memory.buffer, ptr, block.length).set(block);
     wasm.wmpvis_push_audio(h, block.length);
   }
   queue.length = 0;
@@ -299,6 +429,7 @@ addEventListener("keydown", (e) => {
     case "p": if (ui.preset.options.length > 1) setPreset(cycle(ui.preset)); break;
     case "r": if (ui.res.options.length > 1) setResolution(cycle(ui.res)); break;
     case "e": setEnhanced(!ui.enhanced.checked); break;
+    case "u": if (ui.enhanced.checked) setUnlocked(!ui.unlocked.checked); break;
     case "f": toggleFullscreen(); break;
     default: return;
   }
@@ -307,39 +438,91 @@ addEventListener("keydown", (e) => {
 
 // --- Frame loop ----------------------------------------------------------------------
 
+// The canvas is the stage's size in device pixels; the presenter lays the frame out
+// in it (present.js).
+let drawnSize = [0, 0];
 function draw() {
-  const w = wasm.wmpvis_frame_width(h), hh = wasm.wmpvis_frame_height(h);
-  if (canvas.width !== w || canvas.height !== hh) {
-    canvas.width = w;
-    canvas.height = hh;
-  }
-  const rgba = new Uint8ClampedArray(wasm.memory.buffer, wasm.wmpvis_frame_ptr(h), w * hh * 4);
-  ctx.putImageData(new ImageData(rgba, w, hh), 0, 0);
+  presenter.draw(stageSize[0], stageSize[1]);
+  drawnSize = stageSize;
 }
 
-let next = performance.now(), frames = 0, renderMs = 0, statsAt = performance.now();
-function tick(now) {
-  if (now >= next || needsFrame) {
-    feedAudio();
-    const t0 = performance.now();
+// For web/perf.py --check: the presenter's pixels against the module's CPU reference
+// (not for frames from the GPU's passes: the CPU has not drawn those; --gpu-check
+// compares them).
+window.wmpvisCheck = async () => {
+  if (!presenter.read || presenter.scripted) return { presenter: presenter.kind, scripted: !!presenter.scripted };
+  const [w, hh] = stageSize;
+  // The reference first: the frame loop may render again while the canvas is read.
+  // (The pointer before the memory: the call may grow it.)
+  const ptr = wasm.wmpvis_shown_rgba(h, w, hh);
+  const want = new Uint8Array(wasm.memory.buffer, ptr, w * hh * 4).slice();
+  const frame = [wasm.wmpvis_frame_width(h), wasm.wmpvis_frame_height(h)];
+  const smooth = layout(wasm, h, w, hh)[10];
+  draw();
+  const got = await presenter.read();
+  let bad = 0, first = null;
+  for (let k = 0; k < got.length; k += 4) {
+    if (got[k] !== want[k] || got[k + 1] !== want[k + 1] || got[k + 2] !== want[k + 2]) {
+      if (!bad) first = { x: (k / 4) % w, y: Math.floor(k / 4 / w), got: [...got.subarray(k, k + 3)], want: [...want.subarray(k, k + 3)] };
+      bad++;
+    }
+  }
+  return { presenter: presenter.kind, canvas: [w, hh], frame, smooth, bad, first };
+};
+
+let next = performance.now(), frames = 0, renderMs = 0, drawMs = 0, worstMs = 0, statsAt = performance.now();
+// The last second's frame times, for web/perf.py and anyone curious (devtools).
+window.wmpvisPerf = null;
+// Renders `n` steps and shows the last.
+function renderFrame(n) {
+  feedAudio();
+  let r = 0;
+  const t0 = performance.now();
+  for (let i = 0; i < n; i++) {
+    const t = performance.now();
     wasm.wmpvis_render(h, playState());
-    renderMs += performance.now() - t0;
-    draw();
-    needsFrame = false;
-    frames++;
+    r += performance.now() - t;
+    presenter.upload();
+  }
+  draw();
+  const t2 = performance.now();
+  renderMs += r;
+  drawMs += t2 - t0 - r;
+  worstMs = Math.max(worstMs, t2 - t0);
+  needsFrame = false;
+  frames++;
+}
+
+function tick(now) {
+  if (pacer) {
+    // Unlocked: every display refresh, as many steps as the time asks (usually one).
+    const [n, changed] = pacer.frame(now / 1000);
+    if (changed) wasm.wmpvis_set_step(h, changed);
+    if (n || needsFrame) renderFrame(Math.max(n, 1));
+    else if (drawnSize !== stageSize) draw();
+  } else if (now >= next || needsFrame) {
+    renderFrame(1);
     // One frame per period; after a stall, skip ahead rather than render a burst.
     next += 1000 / FPS;
     if (next < now) next = now + 1000 / FPS;
+  } else if (drawnSize !== stageSize) {
+    draw();
   }
   if (now - statsAt >= 1000) {
     const [w, hh] = [wasm.wmpvis_frame_width(h), wasm.wmpvis_frame_height(h)];
     const ms = renderMs / Math.max(frames, 1);
+    const dms = drawMs / Math.max(frames, 1);
     const k = renderScale();
     const scale = k < 1 ? ` (${Math.round(k * 100)}%)` : "";
-    ui.stats.textContent = `${w}×${hh}${scale} · ${frames} fps · ${ms.toFixed(1)} ms`;
-    if (frames) adaptScale(ms);
+    const on = presenter.scripted ? " · GPU" : "";
+    ui.stats.textContent = `${w}×${hh}${scale} · ${frames} fps · ${ms.toFixed(1)} + ${dms.toFixed(1)} ms${on}`;
+    ui.stats.title = gpuNote;
+    window.wmpvisPerf = { width: w, height: hh, scale: k, fps: frames, renderMs: ms, drawMs: dms, worstMs, gpu: !!presenter.scripted };
+    if (frames) adaptScale(ms + dms);
     frames = 0;
     renderMs = 0;
+    drawMs = 0;
+    worstMs = 0;
     statsAt = now;
   }
   requestAnimationFrame(tick);
@@ -350,6 +533,7 @@ function tick(now) {
 const startKind = Math.max(0, kinds.findIndex((k) => k.id === params.get("vis")));
 const startPreset = Number(params.get("preset") ?? 0);
 const startRes = params.get("res");
+ui.unlocked.checked = params.get("unlocked") === "1";
 setEnhanced(params.get("enhanced") === "1");
 setVis(startKind, startPreset);
 if (startPreset) params.set("preset", startPreset);

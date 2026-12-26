@@ -159,6 +159,31 @@ impl SpectrumAnalyzer {
         self.analyse(pcm, &mut frame, &mut emit);
     }
 
+    /// The frame of one whole window of 16-bit samples, oldest first (one slice
+    /// per channel, `WINDOW` long), starting at `time`: the frame the DMO emits for
+    /// that window once running (its windowing quirk included: the samples it
+    /// carries over from the previous window were windowed there already). Not part
+    /// of the DMO: it is for frames at any moment (smooth motion,
+    /// [`crate::live::LiveAnalyzer::set_fresh`]). Use a separate analyzer from the one
+    /// fed by [`push`](Self::push): this one's windows are overwritten.
+    pub fn frame_of(&mut self, samples: [&[i16]; 2], time: i64, frame: &mut Frame) {
+        frame.time = time;
+        let hop = self.rate as usize / 30;
+        for (ch, src) in samples.iter().enumerate().take(self.channels) {
+            let src = &src[..WINDOW];
+            for (i, &v) in src.iter().enumerate() {
+                let mut x = v as f32;
+                if i + hop < WINDOW {
+                    x *= self.fft.window[i + hop];
+                }
+                self.window[ch][i] = x;
+                self.wave[ch][i] = ((v as u16 >> 8) as u8).wrapping_sub(0x80);
+            }
+            self.spectrum(ch, frame);
+            frame.waveform[ch].copy_from_slice(&self.wave[ch][..BINS]);
+        }
+    }
+
     /// `IWMPSpectrumAnalyzer` method 1 (0x4b7e1b4e): latency in ms, 0..=1000.
     pub fn set_latency_ms(&mut self, ms: i32) -> bool {
         if !(0..=1000).contains(&ms) {

@@ -15,6 +15,7 @@ pub mod superstar;
 pub mod wave;
 pub mod wonderwave;
 
+use crate::pace::Pace;
 use crate::wmp::hires::Hi;
 use crate::{MsvcRand, PlayState, Rand, Surface, TimedLevel, Visualization};
 use effect::Effect;
@@ -44,6 +45,10 @@ pub struct Alchemy {
     pub schedule: Schedule,
     enhanced: bool,
     window: (usize, usize),
+    /// Enhanced mode records its passes for the GPU (`record`).
+    record: bool,
+    /// Smooth motion ([`Visualization::set_step`]).
+    pace: Pace,
 }
 
 impl Alchemy {
@@ -60,7 +65,16 @@ impl Alchemy {
         let render_data = RenderData::new(width, height);
         let effects = effects::standard_effects(&mut rng);
         rng.srand(seed);
-        Self { rng, render_data, effects, schedule: Schedule::standard(), enhanced: false, window: (0, 0) }
+        Self {
+            rng,
+            render_data,
+            effects,
+            schedule: Schedule::standard(),
+            enhanced: false,
+            window: (0, 0),
+            record: false,
+            pace: Pace::default(),
+        }
     }
 
     /// Enhanced: a native picture for the window, Shift's tables for the logical
@@ -70,12 +84,13 @@ impl Alchemy {
         let (rw, rh) = (rd.width as i32, rd.height as i32);
         let (ww, wh) = self.window;
         let want = (self.enhanced && ww > 0 && wh > 0).then(|| Hi::fit(ww as i32, wh as i32, (rw, rh)));
-        if want.map(|w| w.2) == rd.hi.as_ref().map(|h| h.hi) {
+        let have = rd.hi.as_ref().map(|h| (h.hi, h.rec.is_some()));
+        if want.map(|w| (w.2, self.record)) == have {
             return;
         }
         match want {
             Some((lw, lh, hi)) => {
-                rd.hi = Some(Box::new(AlchemyHi::new(hi, lw, lh)));
+                rd.hi = Some(Box::new(AlchemyHi::new(hi, lw, lh, self.record)));
                 rd.shift_size = (lw as usize, lh as usize);
             }
             None => {
@@ -102,12 +117,31 @@ impl Visualization for Alchemy {
         if levels.state != PlayState::Playing {
             return;
         }
-        self.render_data.set_levels(levels);
-        self.schedule.render(&mut self.effects, &mut self.render_data, &mut self.rng);
-        self.render_data.size_changed = false;
+        // Smooth motion: the original's frames once a frame of time, the picture
+        // shown flowing on between them (`hi`).
+        let smooth = self.enhanced && self.pace.smooth();
+        let frames = if smooth { self.pace.tick() } else { 1 };
+        for _ in 0..frames {
+            if let Some(h) = self.render_data.hi.as_deref_mut() {
+                h.begin_frame();
+            }
+            self.render_data.set_levels(levels);
+            self.schedule.render(&mut self.effects, &mut self.render_data, &mut self.rng);
+            self.render_data.size_changed = false;
+        }
         if let Some(h) = self.render_data.hi.as_deref_mut() {
+            h.set_view(if smooth { self.pace.frac() } else { 0.0 });
             h.present();
         }
+    }
+
+    fn set_recording(&mut self, on: bool) -> bool {
+        self.record = on;
+        true
+    }
+
+    fn take_script(&mut self) -> Option<crate::record::Script> {
+        self.render_data.hi.as_mut().and_then(|h| h.rec.as_mut()).map(|r| r.take())
     }
 
     fn frame(&self) -> &Surface {
@@ -151,6 +185,11 @@ impl Visualization for Alchemy {
 
     fn enhanced(&self) -> bool {
         self.enhanced
+    }
+
+    fn set_step(&mut self, step: f64) -> bool {
+        self.pace.set(step);
+        true
     }
 }
 

@@ -3,8 +3,9 @@
 
 use super::engine::Engine;
 use crate::raster::Canvas;
+use crate::record::{Map, Pass};
 pub(super) use crate::wmp::hires::Hi;
-use crate::wmp::hires::{Pen, remap};
+use crate::wmp::hires::{Flow, Pen, Target, remap};
 
 impl Engine {
     fn hi(&self) -> Hi {
@@ -13,7 +14,12 @@ impl Engine {
 
     /// Drawing on the picture in logical coordinates.
     pub fn pen(&mut self) -> Pen<'_> {
-        Pen { hi: self.hi(), w: self.w, h: self.h, px: &mut self.a }
+        let hi = self.hi();
+        let px = match &mut self.rec {
+            Some(rec) => Target::Rec(rec),
+            None => Target::Px(&mut self.a),
+        };
+        Pen { hi, w: self.w, h: self.h, px }
     }
 
     /// Pixel `(x, y)`'s whole square.
@@ -134,14 +140,36 @@ impl Engine {
 
     /// The blur at native size, wrapping round the edges as the original does.
     pub fn hi_blur(&mut self, ring: &[u8; 0x500]) {
-        core::mem::swap(&mut self.a, &mut self.b);
         let hi = self.hi();
+        if let Some(rec) = &mut self.rec {
+            return rec.pass(self.blur.pass(hi, ring, true));
+        }
+        core::mem::swap(&mut self.a, &mut self.b);
         self.blur.run(hi, &self.b, &mut self.a, ring, true);
     }
 
     /// The movement at native size (see `hires::remap`).
-    pub fn hi_remap(&mut self, map: &[[f32; 2]], old: Option<(&[[f32; 2]], f32)>) {
+    pub fn hi_remap(&mut self, map: &Map, old: Option<(&Map, u32)>) {
+        let old = old.map(|(m, t)| (m.clone(), t));
+        self.flow = Some((map.clone(), old.clone()));
+        if let Some(rec) = &mut self.rec {
+            return rec.pass(Pass::Remap { map: map.clone(), old, view: None });
+        }
         core::mem::swap(&mut self.a, &mut self.b);
-        remap(self.hi(), &self.b, &mut self.a, map, old);
+        remap(self.hi(), &self.b, &mut self.a, map, old.as_ref().map(|(m, t)| (m.as_slice(), *t)), None);
+    }
+
+    /// Smooth motion: the picture `view`/256 of a frame on along the latest frame's
+    /// movement, into the scratch surface (written whole before it is next read);
+    /// whether there was one.
+    pub fn hi_view(&mut self, view: u32) -> bool {
+        let Some((map, old)) = self.flow.clone().filter(|_| view > 0) else { return false };
+        let f = Flow::new(self.hi(), view);
+        if let Some(rec) = &mut self.rec {
+            rec.pass(Pass::Remap { map, old, view: Some([f.part as i32, f.jump]) });
+            return true;
+        }
+        remap(self.hi(), &self.a, &mut self.b, &map, old.as_ref().map(|(m, t)| (m.as_slice(), *t)), Some(f));
+        true
     }
 }

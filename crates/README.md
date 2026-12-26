@@ -2,9 +2,10 @@
 
 | crate | what |
 |---|---|
-| `wmpvis-core` | the visualizations: deterministic, no platform dependencies |
-| `wmpvis-web` | WebAssembly build of the core with a plain C ABI; used by `web/` |
+| `wmpvis-core` | the visualizations: deterministic, no platform dependencies; enhanced mode's passes recorded (`record`) and planned for a GPU (`plan`, with the WGSL shaders) |
+| `wmpvis-web` | WebAssembly build of the core with a plain C ABI; used by `web/`, which replays the plans with WebGPU (`web/gpu.js`) |
 | `wmpvis-app` | desktop app (`wmpvis`): captures the audio that is playing and shows a visualization in a window |
+| `wmpvis-gpu` | puts a frame on screen with wgpu: XP's `StretchBlt` pick in a shader, the same pixels as `wmpvis_core::present` (a test reads them back); replays enhanced mode's plans in compute shaders, exactly as the CPU does (`gpudiff` compares them on any adapter, `gpubench` times them) |
 | `wmpvis-refdiff` | replays a `harness/run.sh` capture through the port and diffs the frames |
 
 Everything below runs inside `nix develop`.
@@ -22,8 +23,17 @@ cargo run --release -p wmpvis-refdiff -- captures/alchemy --out captures/alchemy
 
 ## Desktop app
 
-`wmpvis` uses winit (window, input), softbuffer (puts the CPU-rendered frame on
-screen) and cpal (audio), so it is meant to build for Linux, macOS and Windows.
+`wmpvis` uses winit (window, input), wgpu (`wmpvis-gpu`: puts the rendered frame
+on screen, scaled in a shader; softbuffer on the CPU when there is no usable GPU,
+or with `--cpu-present`; the pixels are the same) and cpal (audio), so it is meant
+to build for Linux, macOS and Windows. It takes the fast GPU by default;
+`WGPU_POWER_PREF=low` picks an integrated one, `WGPU_BACKEND` a backend.
+Where the adapter has compute shaders and passes a short self-test against the
+CPU (`wmpvis_gpu::check::selftest`, at start), enhanced Battery's, Ambience's, Plenoptic's and Alchemy's passes run on the
+GPU (`[enhanced, GPU]` in the title); `--cpu-passes` keeps them on the CPU.
+`--unlocked` (key U), with enhanced mode, renders at the monitor's refresh rate
+(vsync) instead of 30 fps, with motion at the original's speed (`, unlocked` and
+the measured fps in the title; see `docs/re/enhancements.md`).
 The one platform-specific piece is choosing the device that carries what is
 playing (`crates/wmpvis-app/src/capture.rs`):
 
@@ -42,7 +52,8 @@ preset, R next render size (Battery), F / F11 / double click fullscreen,
 Esc leave fullscreen, Q quit. `--verbose` prints what the visualization is fed;
 `--effects 0,4` limits Alchemy to some effects (here Shift + SuperStar), like the harness option.
 
-In the Nix shell, `LD_LIBRARY_PATH` points at the Wayland/X11 libraries winit loads at runtime.
+In the Nix shell, `LD_LIBRARY_PATH` points at the Wayland/X11 libraries winit loads at runtime,
+and the Vulkan loader and OpenGL/EGL that wgpu loads.
 
 Porting rules (see `PLAN.md`): output must match the original pixel for pixel. Keep
 the original's operation order and integer/float types, model `double` as `f64`

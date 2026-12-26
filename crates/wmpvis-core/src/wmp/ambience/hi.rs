@@ -8,7 +8,8 @@
 
 use super::{Ambience, Audio, Geom};
 use crate::Rand;
-use crate::wmp::hires::{Hi, Pen, remap, upsample};
+use crate::record::{Pass, Present};
+use crate::wmp::hires::{Flow, Hi, Pen, Target, remap, upsample};
 use core::f64::consts::PI;
 
 /// A warp map and its parameters (the builders M1..M9, see `draw::Geom`).
@@ -49,7 +50,19 @@ fn c(v: i32) -> f64 {
 
 impl Ambience {
     pub(super) fn pen(&mut self) -> Pen<'_> {
-        Pen { hi: self.hi.expect("enhanced"), w: self.g.w, h: self.g.h, px: &mut self.a.px }
+        let px = match &mut self.rec {
+            Some(rec) => Target::Rec(rec),
+            None => Target::Px(&mut self.a.px),
+        };
+        Pen { hi: self.hi.expect("enhanced"), w: self.g.w, h: self.g.h, px }
+    }
+
+    /// The picture all `c`.
+    pub(super) fn fill(&mut self, c: u8) {
+        match &mut self.rec {
+            Some(rec) => rec.pass(Pass::Fill(c)),
+            None => self.a.fill(c),
+        }
     }
 
     /// The geometry sizes that set a scale are taken from: the reference one when
@@ -59,11 +72,12 @@ impl Ambience {
     }
 
     pub(super) fn set_map(&mut self, i: usize, m: Map) {
+        let _t = crate::profile::span("map build");
         match self.hi {
             Some(hi) => {
                 // The original's map on the logical surface (scales from the
                 // reference size, see `Geom::sw`), interpolated to native pixels.
-                self.fmaps[i] = upsample(hi, self.g.w, self.g.h, &m.build(&self.g));
+                self.fmaps[i] = crate::record::Map::new(upsample(hi, self.g.w, self.g.h, &m.build(&self.g)));
             }
             None => self.maps[i] = m.build(&self.g),
         }
@@ -105,12 +119,19 @@ impl Ambience {
 
     /// Enhanced warp, A into B then swap.
     pub(super) fn warp_hi(&mut self, m: usize, hi: Hi) {
-        remap(hi, &self.a.px, &mut self.b.px, &self.fmaps[m], None);
+        self.flow_map = Some(m);
+        if let Some(rec) = &mut self.rec {
+            return rec.pass(Pass::Remap { map: self.fmaps[m].clone(), old: None, view: None });
+        }
+        remap(hi, &self.a.px, &mut self.b.px, &self.fmaps[m], None, None);
         self.swap();
     }
 
     /// Enhanced blur, A into B then swap; the edges repeat.
     pub(super) fn blur_hi(&mut self, hi: Hi) {
+        if let Some(rec) = &mut self.rec {
+            return rec.pass(self.blur.pass(hi, &self.ring, false));
+        }
         self.blur.run(hi, &self.a.px, &mut self.b.px, &self.ring, false);
         self.swap();
     }
@@ -227,16 +248,25 @@ impl Ambience {
         }
     }
 
-    /// Presents the native picture (bottom-up) through the palette.
-    pub(super) fn present_hi(&mut self, fill: bool, hi: Hi) {
-        let (w, h) = (hi.nw as usize, hi.nh as usize);
+    /// Presents the native picture (bottom-up) through the palette; smooth motion's
+    /// renders between frames `view`/256 of a frame on along the latest warp, made in
+    /// the scratch surface (written whole before it is next read).
+    pub(super) fn present_hi(&mut self, fill: bool, hi: Hi, view: u32) {
         let rgb = |e: [u8; 3]| (e[0] as u32) << 16 | (e[1] as u32) << 8 | e[2] as u32;
-        let px1 = rgb(self.pal[1]);
-        for y in 0..h {
-            let src = &self.a.px[(h - 1 - y) * w..][..w];
-            for (d, &s) in self.out.row_mut(y).iter_mut().zip(src) {
-                *d = if fill { px1 } else { rgb(self.pal[s as usize]) };
+        let lut: [u32; 256] = core::array::from_fn(|i| rgb(self.pal[i]));
+        let flow = self.flow_map.filter(|_| view > 0 && !fill).map(|m| (m, Flow::new(hi, view)));
+        let fill = fill.then_some(lut[1]);
+        if let Some(rec) = &mut self.rec {
+            if let Some((m, f)) = flow {
+                let view = Some([f.part as i32, f.jump]);
+                rec.pass(Pass::Remap { map: self.fmaps[m].clone(), old: None, view });
             }
+            return rec.present(Present::Indexed { lut: Box::new(lut), fill, flip: true, view: flow.is_some() });
         }
+        if let Some((m, f)) = flow {
+            remap(hi, &self.a.px, &mut self.b.px, &self.fmaps[m], None, Some(f));
+        }
+        let px = if flow.is_some() { &self.b.px } else { &self.a.px };
+        crate::wmp::hires::present_indexed(px, hi.nw as usize, true, &lut, fill, self.out.pixels_mut());
     }
 }

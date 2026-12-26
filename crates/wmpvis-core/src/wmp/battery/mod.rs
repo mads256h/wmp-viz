@@ -24,6 +24,7 @@ use effects::{
 use engine::{Engine, Fade};
 use movement::{Kind, MapCache, MapKey, Movement, Movements};
 
+use crate::pace::Pace;
 use crate::surface::Surface;
 use crate::{MsvcRand, PlayState, Rand, TimedLevel, Visualization};
 
@@ -286,7 +287,14 @@ pub struct Battery {
     out: Surface,
     /// Enhanced mode (see `hi`), and the window's size in pixels for it.
     enhanced: bool,
+    /// Smooth motion ([`Visualization::set_step`]): the frames run once a frame of
+    /// time, the picture shown flowing on between them (`Engine::hi_view`); the
+    /// palette the latest frame showed.
+    pace: Pace,
+    shown: [u32; 256],
     window: (usize, usize),
+    /// Enhanced mode records for the GPU (`record`).
+    record: bool,
     /// The machine's physical memory, total and available, in bytes, for the
     /// transitions default (see `transitions`); `None`: plenty.
     memory: Option<(u64, u64)>,
@@ -337,7 +345,10 @@ impl Battery {
             res_setting: 1,
             out: Surface::new(w as usize, h as usize),
             enhanced: false,
+            pace: Pace::default(),
+            shown: [0; 256],
             window: (0, 0),
+            record: false,
             memory: None,
         }
     }
@@ -362,6 +373,7 @@ impl Battery {
             (w, h, self.e.hi) = (lw, lh, Some(hi));
         }
         (self.e.w, self.e.h) = (w, h);
+        self.e.rec = (self.record && self.e.hi.is_some()).then(Default::default);
         self.e.create_surfaces();
         let (nw, nh) = self.e.dims();
         self.out = Surface::new(nw as usize, nh as usize);
@@ -383,7 +395,7 @@ impl Battery {
         } else {
             None
         };
-        self.created && want != self.e.hi
+        self.created && (want != self.e.hi || (self.record && want.is_some()) != self.e.rec.is_some())
     }
 
     /// Whether every component of preset `index` is ported.
@@ -398,6 +410,7 @@ impl Battery {
     /// Builds a few rows of the base map of a preset near the current one whose
     /// map is not cached yet, so that switching to it does not stall.
     fn warm_maps(&mut self, rows: usize) {
+        let _t = crate::profile::span("map warming");
         if self.e.hi.is_some() {
             return;
         }
@@ -601,18 +614,42 @@ impl Battery {
         self.e.blur(&self.fade.ring);
     }
 
-    /// StretchBlt of the picture through `pal` (no flip).
-    fn present(&mut self, pal: &[u32; 256], fill: bool) {
-        let rgb = |c: u32| (c & 0xff) << 16 | (c & 0xff00) | (c >> 16) & 0xff;
-        let (w, h) = self.e.dims();
-        let w = w as usize;
-        let px1 = rgb(pal[1]);
-        for y in 0..h as usize {
-            let src = &self.e.a[y * w..][..w];
-            for (d, &s) in self.out.row_mut(y).iter_mut().zip(src) {
-                *d = if fill { px1 } else { rgb(pal[s as usize]) };
-            }
+    /// A frame after playback stops: a fresh fade, the same as the presets'
+    /// (0x4b8bfcf9), then lines in index 1 (0x4b8c2a8a) along the top, bottom, left
+    /// and right edges.
+    fn stop_frame(&mut self) {
+        let mut f = Fade::new();
+        f.set_table(0, 255, 1);
+        f.build_ring(true);
+        self.e.blur(&f.ring);
+        self.stop_frames -= 1;
+        if self.e.hi.is_some() {
+            return self.e.hi_border(1);
         }
+        let (w, h) = (self.e.w as usize, self.e.h as usize);
+        let a = &mut self.e.a;
+        a[..w].fill(1);
+        a[(h - 1) * w..].fill(1);
+        for y in 0..h {
+            a[y * w] = 1;
+            a[y * w + w - 1] = 1;
+        }
+    }
+
+    /// StretchBlt of the picture through `pal` (no flip); smooth motion's renders
+    /// between frames `view`/256 of a frame on.
+    fn present(&mut self, pal: &[u32; 256], fill: bool, view: u32) {
+        let _t = crate::profile::span("present");
+        let rgb = |c: u32| (c & 0xff) << 16 | (c & 0xff00) | (c >> 16) & 0xff;
+        let lut: [u32; 256] = core::array::from_fn(|i| rgb(pal[i]));
+        let w = self.e.dims().0 as usize;
+        let view = !fill && view > 0 && self.e.hi.is_some() && self.e.hi_view(view);
+        let fill = fill.then_some(lut[1]);
+        if let Some(rec) = &mut self.e.rec {
+            return rec.present(crate::record::Present::Indexed { lut: Box::new(lut), fill, flip: false, view });
+        }
+        let px = if view { &self.e.b } else { &self.e.a };
+        crate::wmp::hires::present_indexed(px, w, false, &lut, fill, self.out.pixels_mut());
     }
 }
 
@@ -629,47 +666,42 @@ impl Visualization for Battery {
         // Render takes both surfaces' DCs (0x4b8c2a4c) before the palette step, and
         // the DC keeps the colour table it was created with: a palette change shows
         // a frame late.
-        let pal = self.e.pal;
+        // Smooth motion: the frames once a frame of time (`frames` of them now).
+        let smooth = self.e.hi.is_some() && self.pace.smooth();
+        let frames = if smooth { self.pace.tick() } else { 1 };
+        let view = if smooth { crate::wmp::hires::view_part(self.pace.frac()) } else { 0 };
         match levels.state {
             PlayState::Playing => {
-                self.stop_frames = 300;
-                self.e.palette_step(&mut self.rng);
-                if self.preset == 0 {
-                    self.randomizer_frame(levels);
-                } else {
-                    self.frame_step(levels);
+                for _ in 0..frames {
+                    self.shown = self.e.pal;
+                    self.e.flow = None;
+                    self.stop_frames = 300;
+                    self.e.palette_step(&mut self.rng);
+                    if self.preset == 0 {
+                        self.randomizer_frame(levels);
+                    } else {
+                        self.frame_step(levels);
+                    }
                 }
-                self.present(&pal, false);
+                let pal = self.shown;
+                self.present(&pal, false, view);
             }
             PlayState::Stopped => {
-                if self.stop_frames < 1 {
-                    self.present(&pal, true);
-                } else {
-                    // A fresh fade, the same as the presets' (0x4b8bfcf9).
-                    let mut f = Fade::new();
-                    f.set_table(0, 255, 1);
-                    f.build_ring(true);
-                    self.e.blur(&f.ring);
-                    self.stop_frames -= 1;
-                    // Then lines in index 1 (0x4b8c2a8a) along the top, bottom, left
-                    // and right edges.
-                    if self.e.hi.is_some() {
-                        self.e.hi_border(1);
-                        self.present(&pal, false);
-                        return;
+                let mut fill = self.stop_frames < 1;
+                for _ in 0..frames {
+                    self.e.flow = None;
+                    fill = self.stop_frames < 1;
+                    if !fill {
+                        self.stop_frame();
                     }
-                    let (w, h) = (self.e.w as usize, self.e.h as usize);
-                    let a = &mut self.e.a;
-                    a[..w].fill(1);
-                    a[(h - 1) * w..].fill(1);
-                    for y in 0..h {
-                        a[y * w] = 1;
-                        a[y * w + w - 1] = 1;
-                    }
-                    self.present(&pal, false);
                 }
+                let pal = self.e.pal;
+                self.present(&pal, fill, view);
             }
-            PlayState::Paused => self.present(&pal, false),
+            PlayState::Paused => {
+                let pal = self.e.pal;
+                self.present(&pal, false, view);
+            }
         }
     }
 
@@ -717,6 +749,21 @@ impl Visualization for Battery {
 
     fn enhanced(&self) -> bool {
         self.enhanced
+    }
+
+    fn set_step(&mut self, step: f64) -> bool {
+        self.pace.set(step);
+        true
+    }
+
+    /// The surfaces are made again (cleared) at the next render.
+    fn set_recording(&mut self, on: bool) -> bool {
+        self.record = on;
+        true
+    }
+
+    fn take_script(&mut self) -> Option<crate::record::Script> {
+        self.e.rec.as_mut().map(|r| r.take())
     }
 
     fn current_preset(&self) -> usize {

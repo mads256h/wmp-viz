@@ -1,14 +1,16 @@
 //! `wmpvis`: plays the visualizations to whatever audio the system is playing.
 //!
-//! Platform-neutral by construction: winit for the window and input, softbuffer
-//! to put the CPU-rendered frame on screen, cpal for audio. The only
+//! Platform-neutral by construction: winit for the window and input, the GPU
+//! (`wgpu`, `gpu.rs`) to put the frame on screen, or softbuffer where there is no
+//! usable GPU (`present.rs`; both pick the same pixels), cpal for audio. The only
 //! platform-specific code is choosing the loopback device (`capture.rs`).
 
 mod capture;
+mod gpu;
 mod present;
 
 use std::num::NonZeroU32;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use capture::{Capture, Source};
@@ -20,6 +22,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 use wmpvis_core::alchemy::Alchemy;
 use wmpvis_core::catalog::Kind;
 use wmpvis_core::live::LiveAnalyzer;
+use wmpvis_core::pace::Pacer;
 use wmpvis_core::{PlayState, TimedLevel, Visualization};
 
 const USAGE: &str = "\
@@ -45,12 +48,17 @@ usage: wmpvis [options]
   --fixed-bins      enhancement: spectrum bins 21.5 Hz apart whatever the sample rate (WMP gave
                     every visualization bins of rate/2048 Hz; see docs/re/enhancements.md)
   --fps F           render rate (default 30)
+  --unlocked        enhancement, in enhanced mode: render at the display's refresh rate (vsync)
+                    with motion at the original's speed (docs/re/enhancements.md); key U
   --mic             capture the default input device instead of what is playing
   --device TEXT     capture the first input device whose name or id contains TEXT
   --list-devices    list input devices and exit
+  --cpu-present     draw the window on the CPU (softbuffer) instead of the GPU (WGPU_POWER_PREF=low
+                    picks an integrated GPU, WGPU_BACKEND a backend: vulkan, metal, dx12, gl)
+  --cpu-passes      enhanced mode's full-frame passes on the CPU even where the GPU can run them
   --verbose         print audio statistics once per second
 
-keys: V next visualization, P next preset, R next render size (Battery), E enhanced mode, F / F11 / double click fullscreen, Esc leave fullscreen, Q quit";
+keys: V next visualization, P next preset, R next render size (Battery), E enhanced mode, U unlocked frame rate (enhanced), F / F11 / double click fullscreen, Esc leave fullscreen, Q quit";
 
 /// The visualization `kind` as `catalog::Kind::create` makes it, Alchemy limited to
 /// the effects in `effects` (a bit mask of registry indices) if given.
@@ -85,8 +93,12 @@ struct Options {
     /// A) instead of the rate-dependent one WMP gave every visualization.
     fixed_bins: bool,
     fps: f64,
+    /// Smooth motion at the display's rate (applies in enhanced mode).
+    unlocked: bool,
     source: Source,
     verbose: bool,
+    cpu_present: bool,
+    cpu_passes: bool,
 }
 
 fn parse_args() -> Result<Option<Options>, String> {
@@ -100,8 +112,11 @@ fn parse_args() -> Result<Option<Options>, String> {
         fixed_bins: false,
         bass_bounce: false,
         fps: 30.0,
+        unlocked: false,
         source: Source::Playback,
         verbose: false,
+        cpu_present: false,
+        cpu_passes: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -127,7 +142,10 @@ fn parse_args() -> Result<Option<Options>, String> {
             }
             "--fps" => o.fps = value()?.parse().ok().filter(|f: &f64| *f > 0.0).ok_or("bad --fps")?,
             "--mic" => o.source = Source::DefaultInput,
+            "--unlocked" => o.unlocked = true,
             "--verbose" => o.verbose = true,
+            "--cpu-present" => o.cpu_present = true,
+            "--cpu-passes" => o.cpu_passes = true,
             "--device" => o.source = Source::Named(value()?),
             "--list-devices" => {
                 capture::list_devices()?;
@@ -149,9 +167,14 @@ fn time_seed() -> u32 {
 
 /// What exists only while there is a window.
 struct Gfx {
-    window: Rc<Window>,
-    surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
-    scaler: present::Scaler,
+    window: Arc<Window>,
+    screen: Screen,
+}
+
+/// How frames reach the window.
+enum Screen {
+    Gpu(Box<gpu::Gpu>),
+    Cpu { surface: softbuffer::Surface<Arc<Window>, Arc<Window>>, scaler: present::Scaler },
 }
 
 struct App {
@@ -173,6 +196,44 @@ struct App {
     next_tick: Instant,
     gfx: Option<Gfx>,
     last_click: Option<Instant>,
+    /// Render and present times over the current second, for the title.
+    render_ms: Timing,
+    present_ms: Timing,
+    /// The last second's, as shown.
+    timing: String,
+    /// Whether the last step's enhanced passes ran on the GPU.
+    scripted: bool,
+    /// Smooth motion while it applies (unlocked, enhanced): renders per shown frame.
+    pacer: Option<Pacer>,
+    /// When the title's timing was last updated, and the seconds before that
+    /// (the pacer's clock is their sum plus the time since).
+    stats_at: Instant,
+    clock_base: f64,
+    /// Frames shown since then.
+    shown: u32,
+}
+
+/// Frame times collected over a second: mean and worst.
+#[derive(Default)]
+struct Timing {
+    sum: f64,
+    max: f64,
+    n: u32,
+}
+
+impl Timing {
+    fn add(&mut self, since: Instant) {
+        let ms = since.elapsed().as_secs_f64() * 1e3;
+        self.sum += ms;
+        self.max = self.max.max(ms);
+        self.n += 1;
+    }
+
+    /// "mean (max)" in ms, and starts over.
+    fn take(&mut self) -> String {
+        let t = std::mem::take(self);
+        if t.n == 0 { "–".into() } else { format!("{:.1} ms (max {:.1})", t.sum / t.n as f64, t.max) }
+    }
 }
 
 impl App {
@@ -218,7 +279,86 @@ impl App {
             next_tick: Instant::now(),
             gfx: None,
             last_click: None,
+            render_ms: Timing::default(),
+            present_ms: Timing::default(),
+            timing: String::new(),
+            scripted: false,
+            pacer: None,
+            clock_base: 0.0,
+            stats_at: Instant::now(),
+            shown: 0,
             options,
+        }
+    }
+
+    /// Whether smooth motion applies: unlocked, and enhanced mode on and offered.
+    fn unlocked(&self) -> bool {
+        self.options.unlocked && self.options.enhanced && self.vis.enhanced()
+    }
+
+    /// After anything that changes whether smooth motion applies: the step, the
+    /// analysis (a fresh window each render) and the presentation (vsync).
+    fn apply_pace(&mut self) {
+        let on = self.unlocked();
+        if on != self.pacer.is_some() {
+            self.pacer = on.then(|| {
+                let hz = self
+                    .gfx
+                    .as_ref()
+                    .and_then(|g| g.window.current_monitor())
+                    .and_then(|m| m.refresh_rate_millihertz());
+                Pacer::new(hz.map_or(60.0, |mhz| mhz as f64 / 1000.0))
+            });
+        }
+        self.vis.set_step(self.pacer.as_ref().map_or(1.0, |p| p.step()));
+        if let Some(live) = &mut self.live {
+            live.set_fresh(on);
+        }
+        if let Some(Gfx { screen: Screen::Gpu(gpu), .. }) = &mut self.gfx {
+            gpu.set_vsync(on);
+        }
+        if let Some(g) = &self.gfx {
+            g.window.request_redraw();
+        }
+        self.next_tick = Instant::now();
+        self.update_title();
+    }
+
+    /// Unlocked: one shown frame's renders, then the frame (at the display's rate:
+    /// presenting waits for vsync).
+    fn smooth_frame(&mut self) {
+        let Some(p) = &mut self.pacer else { return };
+        let (n, changed) = p.frame(self.stats_at.elapsed().as_secs_f64() + self.clock_base);
+        if let Some(step) = changed {
+            self.vis.set_step(step);
+        }
+        for _ in 0..n {
+            self.tick();
+        }
+        self.redraw();
+        self.shown += 1;
+        self.stats();
+        if self.vsynced()
+            && let Some(g) = &self.gfx
+        {
+            g.window.request_redraw();
+        }
+    }
+
+    /// Once a second: the title's timing (and `--verbose`'s line).
+    fn stats(&mut self) {
+        let t = self.stats_at.elapsed();
+        if t < Duration::from_secs(1) {
+            return;
+        }
+        let (r, p) = (self.render_ms.take(), self.present_ms.take());
+        let fps = std::mem::take(&mut self.shown) as f64 / t.as_secs_f64();
+        self.clock_base += t.as_secs_f64();
+        self.stats_at = Instant::now();
+        self.timing = format!(" — {fps:.0} fps, render {r}, present {p}");
+        self.update_title();
+        if self.options.verbose {
+            self.print_stats();
         }
     }
 
@@ -233,12 +373,14 @@ impl App {
         let preset = self.vis.preset_names().get(self.vis.current_preset()).map(|p| format!(": {p}"));
         let size = self.vis.resolutions().get(self.vis.resolution()).filter(|_| self.vis.resolutions().len() > 1);
         let size = size.map(|(w, h)| format!(" ({w}×{h})")).unwrap_or_default();
+        let unlocked = if self.unlocked() { ", unlocked" } else { "" };
         let mode = match (self.options.enhanced, self.vis.enhanced()) {
-            (true, true) => " [enhanced]",
-            (true, false) => " [enhanced: not available, original shown]",
-            _ => "",
+            (true, true) if self.scripted => format!(" [enhanced, GPU{unlocked}]"),
+            (true, true) => format!(" [enhanced{unlocked}]"),
+            (true, false) => " [enhanced: not available, original shown]".into(),
+            _ => String::new(),
         };
-        format!("{}{}{size}{mode} — {source}", self.vis.title(), preset.unwrap_or_default())
+        format!("{}{}{size}{mode} — {source}{}", self.vis.title(), preset.unwrap_or_default(), self.timing)
     }
 
     /// One render step at the fixed frame rate.
@@ -269,7 +411,20 @@ impl App {
             let size = g.window.inner_size();
             self.vis.resize(size.width as usize, size.height as usize);
         }
+        let t0 = Instant::now();
         self.vis.render(&self.levels);
+        let script = self.vis.take_script();
+        let scripted = script.is_some();
+        if let Some(Gfx { screen: Screen::Gpu(gpu), .. }) = &mut self.gfx
+            && !gpu.run(script)
+        {
+            self.vis.set_recording(false);
+        }
+        if scripted != self.scripted {
+            self.scripted = scripted;
+            self.update_title();
+        }
+        self.render_ms.add(t0);
         self.vis.idle();
         self.frame += 1;
     }
@@ -296,7 +451,9 @@ impl App {
         self.kind = Kind::ALL[(i + 1) % Kind::ALL.len()];
         self.vis = create(self.kind, time_seed(), self.options.effects, 0);
         self.vis.set_enhanced(self.options.enhanced);
-        self.update_title();
+        self.set_recording();
+        self.pacer = None;
+        self.apply_pace();
     }
 
     fn next_preset(&mut self) {
@@ -315,7 +472,12 @@ impl App {
         if let Some(live) = &mut self.live {
             live.variable_freq_step = self.options.fixed_bins || on;
         }
-        self.update_title();
+        self.apply_pace();
+    }
+
+    fn toggle_unlocked(&mut self) {
+        self.options.unlocked = !self.options.unlocked;
+        self.apply_pace();
     }
 
     fn next_resolution(&mut self) {
@@ -323,6 +485,17 @@ impl App {
         if n > 1 && self.vis.set_resolution((self.vis.resolution() + 1) % n) {
             self.update_title();
         }
+    }
+
+    /// Enhanced passes recorded for the GPU where it runs them.
+    fn set_recording(&mut self) {
+        let on = matches!(&self.gfx, Some(Gfx { screen: Screen::Gpu(g), .. }) if g.runs_passes());
+        self.vis.set_recording(on);
+    }
+
+    /// Whether presenting waits for the display (the GPU's surface with vsync).
+    fn vsynced(&self) -> bool {
+        matches!(&self.gfx, Some(Gfx { screen: Screen::Gpu(_), .. }))
     }
 
     fn update_title(&self) {
@@ -341,23 +514,32 @@ impl App {
     fn redraw(&mut self) {
         let Some(g) = &mut self.gfx else { return };
         let size = g.window.inner_size();
-        let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
-        if let Err(e) = g.surface.resize(w, h) {
-            eprintln!("resize: {e}");
-            return;
-        }
-        let mut buf = match g.surface.buffer_mut() {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("buffer: {e}");
-                return;
-            }
-        };
+        let t0 = Instant::now();
         let zoom = if self.options.bass_bounce { self.vis.zoom_rect() } else { None };
-        g.scaler.blit(self.vis.frame(), zoom, &mut buf, w.get() as usize, h.get() as usize);
-        if let Err(e) = buf.present() {
-            eprintln!("present: {e}");
+        match &mut g.screen {
+            Screen::Gpu(gpu) => gpu.draw(self.vis.frame(), self.frame, (size.width, size.height), zoom),
+            Screen::Cpu { surface, scaler } => {
+                let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
+                    return;
+                };
+                if let Err(e) = surface.resize(w, h) {
+                    eprintln!("resize: {e}");
+                    return;
+                }
+                let mut buf = match surface.buffer_mut() {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("buffer: {e}");
+                        return;
+                    }
+                };
+                scaler.blit(self.vis.frame(), zoom, &mut buf, w.get() as usize, h.get() as usize);
+                if let Err(e) = buf.present() {
+                    eprintln!("present: {e}");
+                }
+            }
         }
+        self.present_ms.add(t0);
     }
 }
 
@@ -371,17 +553,36 @@ impl ApplicationHandler for App {
             .with_title(self.title())
             .with_inner_size(winit::dpi::LogicalSize::new(f.width() as f64 * 2.0, f.height() as f64 * 2.0));
         let window = match event_loop.create_window(attrs) {
-            Ok(w) => Rc::new(w),
+            Ok(w) => Arc::new(w),
             Err(e) => {
                 eprintln!("cannot create a window: {e}");
                 event_loop.exit();
                 return;
             }
         };
+        if !self.options.cpu_present {
+            match gpu::Gpu::new(event_loop, window.clone(), !self.options.cpu_passes) {
+                Ok(g) => {
+                    eprintln!("drawing with the GPU: {}", g.adapter);
+                    match &g.passes {
+                        Ok(()) => eprintln!("enhanced passes on the GPU (self-test passed)"),
+                        Err(e) => eprintln!("enhanced passes on the CPU: {e}"),
+                    }
+                    self.gfx = Some(Gfx { window, screen: Screen::Gpu(Box::new(g)) });
+                    self.set_recording();
+                    self.apply_pace();
+                    return;
+                }
+                Err(e) => eprintln!("no GPU ({e}): drawing on the CPU"),
+            }
+        }
         let surface =
             softbuffer::Context::new(window.clone()).and_then(|ctx| softbuffer::Surface::new(&ctx, window.clone()));
         match surface {
-            Ok(surface) => self.gfx = Some(Gfx { window, surface, scaler: present::Scaler::default() }),
+            Ok(surface) => {
+                self.gfx = Some(Gfx { window, screen: Screen::Cpu { surface, scaler: present::Scaler::default() } });
+                self.apply_pace();
+            }
             Err(e) => {
                 eprintln!("cannot draw to the window: {e}");
                 event_loop.exit();
@@ -393,7 +594,19 @@ impl ApplicationHandler for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::RedrawRequested => self.redraw(),
+            WindowEvent::RedrawRequested => {
+                if self.pacer.is_some() && self.vsynced() {
+                    self.smooth_frame();
+                } else {
+                    self.redraw();
+                }
+            }
+            // Lay the same frame out again at once rather than at the next step.
+            WindowEvent::Resized(_) => {
+                if let Some(g) = &self.gfx {
+                    g.window.request_redraw();
+                }
+            }
             WindowEvent::KeyboardInput {
                 event: KeyEvent { state: ElementState::Pressed, logical_key, .. }, ..
             } => match logical_key {
@@ -410,6 +623,7 @@ impl ApplicationHandler for App {
                     "p" => self.next_preset(),
                     "r" => self.next_resolution(),
                     "e" => self.toggle_enhanced(),
+                    "u" => self.toggle_unlocked(),
                     _ => {}
                 },
                 _ => {}
@@ -430,23 +644,33 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Unlocked on the GPU: redraws drive the renders, at vsync.
+        if self.pacer.is_some() && self.vsynced() {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
         let now = Instant::now();
         if now >= self.next_tick {
-            // Render one frame per period. After a stall, skip ahead rather than
-            // rendering a burst: the visualizations advance per frame.
-            self.tick();
-            self.next_tick += self.period;
-            if self.next_tick < now {
-                self.next_tick = now + self.period;
-            }
-            if self.frame.is_multiple_of((self.options.fps as u64).max(1)) {
-                self.update_title();
-                if self.options.verbose {
-                    self.print_stats();
+            // Unlocked on the CPU (no vsync to wait for): a frame per refresh, by
+            // the clock. Otherwise one render per period. After a stall, skip ahead
+            // rather than rendering a burst: the visualizations advance per frame.
+            let period = match &self.pacer {
+                Some(p) => Duration::from_secs_f64(1.0 / p.rate()),
+                None => self.period,
+            };
+            if self.pacer.is_some() {
+                self.smooth_frame();
+            } else {
+                self.tick();
+                self.shown += 1;
+                self.stats();
+                if let Some(g) = &self.gfx {
+                    g.window.request_redraw();
                 }
             }
-            if let Some(g) = &self.gfx {
-                g.window.request_redraw();
+            self.next_tick += period;
+            if self.next_tick < now {
+                self.next_tick = now + period;
             }
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_tick));
