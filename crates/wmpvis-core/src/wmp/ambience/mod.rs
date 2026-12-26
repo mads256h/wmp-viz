@@ -18,6 +18,7 @@ use hi::Map;
 use crate::pace::Pace;
 use crate::wmp::hires::{Blur, Hi};
 
+use crate::params::Param;
 use crate::surface::Surface;
 use crate::x87::{fcos, fpatan, fsin, ftol};
 use crate::{MsvcRand, PlayState, Rand, TimedLevel, Visualization};
@@ -167,6 +168,9 @@ pub struct Ambience {
     /// warp (`hi`).
     pace: Pace,
     flow_map: Option<usize>,
+    /// The current preset's numbers as set in a panel (`params`), by index; `None`
+    /// keeps the original's. Cleared by `set_preset`.
+    edits: Vec<Option<f64>>,
 }
 
 impl Default for Ambience {
@@ -242,6 +246,7 @@ impl Ambience {
             rec: None,
             pace: Pace::default(),
             flow_map: None,
+            edits: Vec::new(),
         };
         s.set_uninit_table_byte(UNINIT_TABLE_BYTE);
         // Constructor: palette from entry 0, a gentle fade table.
@@ -280,8 +285,70 @@ impl Ambience {
             return false;
         }
         self.preset = preset;
+        self.edits.clear();
         self.init(preset);
         true
+    }
+
+    /// A preset's numbers, as a panel shows them, with the original's values for
+    /// geometry `g`. Random's presets are the original's (it has none of its own).
+    fn knobs(preset: i32, g: &Geom) -> Vec<(Param, f64)> {
+        use crate::params::Kind::*;
+        let fade = |id: &str, label: &str, v: i32| (Param::new(id, label, "Fade", Int { min: 0, max: 255 }), v as f64);
+        let ring = |v: bool| (Param::new("blur_fades", "Blur fades too", "Fade", Bool), v as u8 as f64);
+        let turn = |label: &str, v: f64| (Param::new("turn", label, "Warp", Float { min: -0.3, max: 0.3 }), v);
+        let pull = |id: &str, label: &str, v: f64| (Param::new(id, label, "Warp", Float { min: -0.3, max: 0.3 }), v);
+        let small = if g.w > 500 { 0.005 } else { 0.01 };
+        match preset {
+            1 => vec![
+                fade("fade", "Dark half", 4),
+                fade("fade2", "Bright half", 2),
+                ring(true),
+                turn("Turn", 0.07),
+                (Param::new("pull", "Pull", "Warp", Float { min: -4.0, max: 4.0 }), 1.0),
+            ],
+            2 => vec![fade("fade", "Step", 1), ring(false), turn("Turn", -0.07), pull("pull", "Pull (× width)", 0.05)],
+            3 => {
+                vec![fade("fade", "Step", 2), ring(true), turn("Turn (±)", 0.04), pull("pull", "Pull (× width)", 0.05)]
+            }
+            4 => vec![fade("fade", "Step", 2), ring(true), turn("Turn", -0.05), pull("pull", "Pull (× width)", -0.01)],
+            5 => {
+                vec![fade("fade", "Step", 1), ring(true), turn("Pull", -0.005), pull("band", "Ripple (× height)", 0.1)]
+            }
+            6 => vec![fade("fade", "Step", 2), ring(true), turn("Strength", 0.0)],
+            7 => vec![fade("fade", "Step", 1), fade("fade2", "Dizzy's step", 8), ring(true), turn("Twist (±)", 0.05)],
+            8 => vec![fade("fade", "Step", 3), ring(true), turn("Turn", -0.03), pull("pull", "Pull (× width)", 0.04)],
+            9 => vec![
+                fade("fade", "Step", 5),
+                ring(false),
+                (Param::new("fall", "Fall (× height)", "Warp", Float { min: 0.0, max: 0.2 }), 0.025),
+                (Param::new("spread", "Spread (× height)", "Warp", Float { min: 0.0, max: 0.3 }), 0.06),
+            ],
+            10 => {
+                vec![fade("fade", "Step", 2), ring(true), turn("Turn (±)", 0.08), pull("band", "Ring (× height)", 0.1)]
+            }
+            11 => {
+                vec![fade("fade", "Step", 2), ring(true), turn("Turn (±)", 0.03), pull("pull", "Pull (× width)", 0.01)]
+            }
+            12 => {
+                vec![fade("fade", "Step", 255), ring(false), turn("Turn", 0.02), pull("pull", "Pull (× width)", -small)]
+            }
+            13 => vec![
+                fade("fade", "Step", 1),
+                ring(true),
+                turn("Turn", 0.2),
+                (Param::new("radius", "Radius (× width)", "Warp", Float { min: 0.0, max: 0.5 }), 0.125),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Knob `i` of `preset`: as edited for the selected preset, else the original's.
+    fn knob(&self, preset: i32, i: usize, g: &Geom) -> f64 {
+        match self.edits.get(i).copied().flatten() {
+            Some(v) if preset == self.preset => v,
+            _ => Self::knobs(preset, g)[i].1,
+        }
     }
 
     // --- palette --------------------------------------------------------------
@@ -633,102 +700,106 @@ impl Ambience {
         let g = self.sg();
         let w = g.w as f64;
         let h = g.h as f64;
+        // The preset's numbers (`knobs`): the original's unless edited. Scales are
+        // cast through f32 as the original's constants are.
+        let k = |i: usize| self.knob(preset, i, &g);
+        let dec = |i: usize| k(i) as i32;
+        let f = |i: usize| k(i) as f32;
+        let wf = |i: usize| (w * (k(i) as f32) as f64) as f32;
         match preset {
             0 => {
                 self.rng.srand(self.time);
                 self.rnd_count = self.rnd_len + 1;
             }
             1 => {
-                self.set_table(1, 0x7f, 4);
-                self.set_table(0x80, 0xfe, 2);
-                self.build_ring(true);
-                self.set_map(0, Map::M1(0.07, 1.0));
+                let (d0, d1, r, a, b) = (dec(0), dec(1), k(2) != 0.0, f(3), f(4));
+                self.set_table(1, 0x7f, d0);
+                self.set_table(0x80, 0xfe, d1);
+                self.build_ring(r);
+                self.set_map(0, Map::M1(a, b));
             }
-            2 => {
-                self.set_table(1, 0xfe, 1);
-                self.build_ring(false);
-                self.set_map(0, Map::M2(-0.07, (w * 0.05f32 as f64) as f32));
+            2 | 4 | 8 => {
+                let (d, r, a, b) = (dec(0), k(1) != 0.0, f(2), wf(3));
+                self.set_table(1, 0xfe, d);
+                self.build_ring(r);
+                self.set_map(0, if preset == 4 { Map::M3(a, b) } else { Map::M2(a, b) });
+                if preset == 8 {
+                    self.angle = 0.0;
+                }
             }
-            3 => {
-                self.set_table(1, 0xfe, 2);
-                self.build_ring(true);
-                let b = (w * 0.05f32 as f64) as f32;
-                self.set_map(0, Map::M2(0.04, b));
-                self.set_map(1, Map::M2(-0.04, b));
+            3 | 11 => {
+                let (d, r, a, b) = (dec(0), k(1) != 0.0, f(2), wf(3));
+                self.set_table(1, 0xfe, d);
+                self.build_ring(r);
+                self.set_map(0, Map::M2(a, b));
+                self.set_map(1, Map::M2(-a, b));
                 self.flag = true;
-            }
-            4 => {
-                self.set_table(1, 0xfe, 2);
-                self.build_ring(true);
-                self.set_map(0, Map::M3(-0.05, (-(w * 0.01f32 as f64)) as f32));
+                if preset == 11 {
+                    self.angle = f32::from_bits(0x3f490fd0);
+                }
             }
             5 => {
-                self.set_table(1, 0xfe, 1);
-                self.build_ring(true);
-                self.set_map(0, Map::M4(-0.005, (h * 0.1f32 as f64) as f32));
+                let (d, r, a) = (dec(0), k(1) != 0.0, f(2));
+                let b = (h * (k(3) as f32) as f64) as f32;
+                self.set_table(1, 0xfe, d);
+                self.build_ring(r);
+                self.set_map(0, Map::M4(a, b));
                 self.flag = true;
             }
             6 => {
-                self.set_table(1, 0xfe, 2);
-                self.build_ring(true);
-                self.set_map(0, Map::M5(0.0));
+                let (d, r, a) = (dec(0), k(1) != 0.0, f(2));
+                self.set_table(1, 0xfe, d);
+                self.build_ring(r);
+                self.set_map(0, Map::M5(a));
                 self.flag = true;
             }
             7 => {
-                self.set_table(1, 0xfe, 8);
+                let (d, d2, r, a) = (dec(0), dec(1), k(2) != 0.0, f(3));
+                self.set_table(1, 0xfe, d2);
                 self.tbl2 = self.tbl;
-                self.set_table(1, 0xfe, 1);
-                self.build_ring(true);
-                self.set_map(0, Map::M6(-0.05));
-                self.set_map(1, Map::M6(0.05));
+                self.set_table(1, 0xfe, d);
+                self.build_ring(r);
+                self.set_map(0, Map::M6(-a));
+                self.set_map(1, Map::M6(a));
                 self.flag = true;
             }
-            8 => {
-                self.set_table(1, 0xfe, 3);
-                self.build_ring(true);
-                self.set_map(0, Map::M2(-0.03, (w * 0.04f32 as f64) as f32));
-                self.angle = 0.0;
-            }
             9 => {
-                self.set_table(1, 0xfe, 5);
-                self.build_ring(false);
-                self.set_map(0, Map::M7(ftol(h * 0.025), ftol(0.06 * h)));
+                let (d, r) = (dec(0), k(1) != 0.0);
+                let (pb, pa) = (ftol(h * k(2)), ftol(k(3) * h));
+                self.set_table(1, 0xfe, d);
+                self.build_ring(r);
+                self.set_map(0, Map::M7(pb, pa));
                 self.fall_stage = 0;
                 self.fall_pos = 0;
                 self.flag = true;
             }
             10 => {
-                self.set_table(1, 0xfe, 2);
-                self.build_ring(true);
-                let n = ftol(h * 0.1f32 as f64);
-                self.set_map(0, Map::M8(-0.08, 1.0, n));
-                self.set_map(1, Map::M8(0.08, 1.0, n));
+                let (d, r, a) = (dec(0), k(1) != 0.0, f(2));
+                let n = ftol(h * (k(3) as f32) as f64);
+                self.set_table(1, 0xfe, d);
+                self.build_ring(r);
+                self.set_map(0, Map::M8(-a, 1.0, n));
+                self.set_map(1, Map::M8(a, 1.0, n));
                 self.flag = true;
-            }
-            11 => {
-                self.set_table(1, 0xfe, 2);
-                self.build_ring(true);
-                let b = (w * 0.01f32 as f64) as f32;
-                self.set_map(0, Map::M2(0.03, b));
-                self.set_map(1, Map::M2(-0.03, b));
-                self.flag = true;
-                self.angle = f32::from_bits(0x3f490fd0);
             }
             12 => {
-                self.set_table(1, 0xfe, 0xff);
-                self.build_ring(false);
-                let k = if g.w > 500 { 0.005f32 } else { 0.01f32 };
-                self.set_map(0, Map::M2(0.02, (-(w * k as f64)) as f32));
+                let (d, r, a, b) = (dec(0), k(1) != 0.0, f(2), wf(3));
+                self.set_table(1, 0xfe, d);
+                self.build_ring(r);
+                self.set_map(0, Map::M2(a, b));
                 self.drain_grid = 0;
                 self.angle = 0.0;
                 self.drain_scale = 0.75;
                 self.flag = true;
             }
             13 => {
-                self.set_table(1, 0xfe, 1);
-                self.build_ring(true);
+                let (d, r, a) = (dec(0), k(1) != 0.0, f(2));
+                // The original's eighth is a shift.
+                let b = if k(3) == 0.125 { (g.w >> 3) as f32 } else { (w * k(3)) as f32 };
+                self.set_table(1, 0xfe, d);
+                self.build_ring(r);
                 self.angle = f32::from_bits(0x3f490fd0);
-                self.set_map(0, Map::M9(0.2, (g.w >> 3) as f32));
+                self.set_map(0, Map::M9(a, b));
             }
             _ => {}
         }
@@ -1229,6 +1300,30 @@ impl Visualization for Ambience {
 
     fn select_preset(&mut self, index: usize) -> bool {
         i32::try_from(index).is_ok_and(|i| self.set_preset(i))
+    }
+
+    fn params(&self) -> Vec<Param> {
+        Self::knobs(self.preset, &self.sg()).into_iter().map(|(p, _)| p).collect()
+    }
+
+    fn param(&self, index: usize) -> Option<f64> {
+        let g = self.sg();
+        (index < Self::knobs(self.preset, &g).len()).then(|| self.knob(self.preset, index, &g))
+    }
+
+    fn set_param(&mut self, index: usize, value: f64) -> bool {
+        let g = self.sg();
+        let knobs = Self::knobs(self.preset, &g);
+        let Some(v) = knobs.get(index).and_then(|(p, _)| p.clamp(value)) else { return false };
+        if self.param(index) == Some(v) {
+            return true;
+        }
+        self.edits.resize(knobs.len(), None);
+        self.edits[index] = Some(v);
+        // The preset starts again with the new numbers (its tables and maps are made
+        // there); the picture stays.
+        self.init(self.preset);
+        true
     }
 }
 

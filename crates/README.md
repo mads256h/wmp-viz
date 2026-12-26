@@ -38,7 +38,12 @@ The parameter panel (key O, or `--panel`; egui, on the GPU path only) edits the
 visualization's settings (`wmpvis_core::params`): Bars and Waves', Spikes' and
 Particle's property settings, and Battery's components (its movement, the effects
 before and after it, their `dbl1`..`dbl8`, the palette lock; editing Randomization
-keeps the combination it shows). Selecting a preset again undoes the edits. Edited
+keeps the combination it shows), Ambience's and Plenoptic's per-preset numbers
+(fades, warps, zooms, colours, particle counts; Random has none of its own) and
+Alchemy's schedule (the cycle's and each step's frames and effect counts, the
+effects' chances; its one preset, Standard, is the original's). Selecting a preset
+again undoes the edits. Values a picture could not survive are kept in bounds
+(`cargo run --release -p wmpvis-refdiff --bin paramfuzz` sets random ones). Edited
 values can be saved as presets of your own, listed after the stock ones in the
 panel's menu and kept in `presets.txt` in the config folder (`~/.config/wmpvis`,
 `%APPDATA%\wmpvis`, `~/Library/Application Support/wmpvis`). The web page has the

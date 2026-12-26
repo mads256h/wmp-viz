@@ -14,9 +14,10 @@ mod particles;
 
 use canvas::{Canvas, Mode, gradient};
 use hi::HiCanvas;
-use particles::{Kind, Particles};
+use particles::{Kind, Particles, Tune};
 
 use crate::pace::Pace;
+use crate::params::{Kind as PKind, Param};
 use crate::surface::Surface;
 use crate::wmp::hires::{Hi, par_bands};
 use crate::x87::{fcos, fsin, ftol};
@@ -41,6 +42,41 @@ impl Audio {
 
     fn wave(&self, ch: usize, i: usize) -> u8 {
         self.bytes[2048 + ch * 1024 + i]
+    }
+}
+
+/// The layers' numbers and colours (the original's constants; a panel edits
+/// them, see `params`). Colours are the canvas's `0xAARRGGBB`.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Looks {
+    /// Smokey Circles: seconds per colour cycle (+0x123b8), the two rings' radii
+    /// (of the height), the zoom and fade.
+    pub circle_period: f64,
+    pub circle_radius: [f64; 2],
+    pub circle_zoom: f64,
+    pub circle_fade: u8,
+    /// Smokey Lines: zoom, fade, and channel 0's and 1's colours.
+    pub line_zoom: f64,
+    pub line_fade: u8,
+    pub line_colors: [u32; 2],
+    /// Vox: fade, and the bars' colours at the middle and the ends.
+    pub vox_fade: u8,
+    pub vox_colors: [u32; 2],
+}
+
+impl Default for Looks {
+    fn default() -> Self {
+        Self {
+            circle_period: 120.0,
+            circle_radius: [0.25, 0.255],
+            circle_zoom: 1.05,
+            circle_fade: 4,
+            line_zoom: 1.03,
+            line_fade: 4,
+            line_colors: [0xffa00000, 0xff0000a0],
+            vox_fade: 4,
+            vox_colors: [0xffffa000, 0xffffff00],
+        }
     }
 }
 
@@ -136,13 +172,11 @@ struct Circles {
     canvas: Canvas,
     /// +0x103b8 and +0x113b8: two 512-colour ramps each, there and back.
     pal: [Vec<u32>; 2],
-    /// +0x123b8: seconds per colour cycle.
-    period: f64,
 }
 
 impl Circles {
     fn new() -> Self {
-        Self { layer: Layer::default(), canvas: Canvas::default(), pal: [Vec::new(), Vec::new()], period: 120.0 }
+        Self { layer: Layer::default(), canvas: Canvas::default(), pal: [Vec::new(), Vec::new()] }
     }
 
     /// 0x4b8d1394.
@@ -157,8 +191,8 @@ impl Circles {
     }
 
     /// The two rings' colours now.
-    fn colours(&self) -> (u32, u32) {
-        let inv = 1.0 / self.period;
+    fn colours(&self, period: f64) -> (u32, u32) {
+        let inv = 1.0 / period;
         let time = self.layer.time;
         let c0 = self.pal[0][(ftol(inv * time * 1024.0) & 0x3ff) as usize];
         let c1 = self.pal[1][(ftol(inv * time * 1126.4) & 0x3ff) as usize];
@@ -166,18 +200,19 @@ impl Circles {
     }
 
     /// 0x4b8d1415.
-    fn render(&mut self, t: &mut Canvas, a: &Audio) {
-        let (c0, c1) = self.colours();
+    fn render(&mut self, t: &mut Canvas, a: &Audio, k: &Looks) {
+        let (c0, c1) = self.colours(k.circle_period);
         let c = &mut self.canvas;
         c.match_size(t);
         c.mode = Mode::Average;
-        t.fade = 4;
+        t.fade = k.circle_fade;
         t.blur_into(c);
-        circle(c, a, 0.35, 0.5, 0.25, 0, c0);
-        circle(c, a, 0.35, 0.5, 0.255, 0, c0);
-        circle(c, a, 0.65, 0.5, 0.25, 1, c1);
-        circle(c, a, 0.65, 0.5, 0.255, 1, c1);
-        c.zoom_into(t, 1.05);
+        let [r0, r1] = k.circle_radius;
+        circle(c, a, 0.35, 0.5, r0, 0, c0);
+        circle(c, a, 0.35, 0.5, r1, 0, c0);
+        circle(c, a, 0.65, 0.5, r0, 1, c1);
+        circle(c, a, 0.65, 0.5, r1, 1, c1);
+        c.zoom_into(t, k.circle_zoom);
     }
 }
 
@@ -190,25 +225,26 @@ struct Lines {
 
 impl Lines {
     /// 0x4b8d1587.
-    fn render(&mut self, t: &mut Canvas, a: &Audio) {
+    fn render(&mut self, t: &mut Canvas, a: &Audio, k: &Looks) {
         let c = &mut self.canvas;
         c.match_size(t);
         c.mode = Mode::Add;
-        t.fade = 4;
+        t.fade = k.line_fade;
         t.blur_into(c);
-        wave_line(c, a, 0.5, 0.25, 1.0, 0.5, 0, 0xffa00000);
-        wave_line(c, a, 0.5, 0.26, 1.0, 0.5, 0, 0xffa00000);
-        wave_line(c, a, 0.5, 0.75, 1.0, 0.5, 1, 0xff0000a0);
-        wave_line(c, a, 0.5, 0.74, 1.0, 0.5, 1, 0xff0000a0);
-        c.zoom_into(t, 1.03);
+        let [c0, c1] = k.line_colors;
+        wave_line(c, a, 0.5, 0.25, 1.0, 0.5, 0, c0);
+        wave_line(c, a, 0.5, 0.26, 1.0, 0.5, 0, c0);
+        wave_line(c, a, 0.5, 0.75, 1.0, 0.5, 1, c1);
+        wave_line(c, a, 0.5, 0.74, 1.0, 0.5, 1, c1);
+        c.zoom_into(t, k.line_zoom);
     }
 }
 
 /// Vox (vtable 0x4b8cea58): draws straight into the main canvas.
-fn vox(t: &mut Canvas, a: &Audio) {
+fn vox(t: &mut Canvas, a: &Audio, k: &Looks) {
     t.mode = Mode::Set;
-    spectrum(t, a, 0.5, 0.5, 1.0, 1.0, 0xffffa000, 0xffffff00);
-    t.fade = 4;
+    spectrum(t, a, 0.5, 0.5, 1.0, 1.0, k.vox_colors[0], k.vox_colors[1]);
+    t.fade = k.vox_fade;
     t.blur_in_place();
 }
 
@@ -250,6 +286,10 @@ pub struct Plenoptic {
     /// completes a frame.
     pace: Pace,
     whole: u32,
+    looks: Looks,
+    /// The settings before a panel's first edit, put back by `set_preset`: the
+    /// looks, and each particle layer's (emitted, capacity, fade, spin, turn).
+    unedited: Option<(Looks, [Tune; 3])>,
 }
 
 impl Default for Plenoptic {
@@ -285,6 +325,8 @@ impl Plenoptic {
             record: false,
             pace: Pace::default(),
             whole: 1,
+            looks: Looks::default(),
+            unedited: None,
         }
     }
 
@@ -314,6 +356,12 @@ impl Plenoptic {
             return false;
         }
         self.preset = preset;
+        if let Some((looks, tunes)) = self.unedited.take() {
+            self.looks = looks;
+            for ((_, p), t) in self.particles.iter_mut().zip(tunes) {
+                p.set_tune(t);
+            }
+        }
         true
     }
 
@@ -373,7 +421,7 @@ impl Plenoptic {
             self.effect = self.preset - 1;
         }
         let (smooth, frac, whole) = (self.smooth(), self.pace.frac(), self.whole);
-        let (t, a, level) = (&mut self.target, &self.audio, self.level);
+        let (t, a, level, k) = (&mut self.target, &self.audio, self.level, self.looks);
         let w = t.w;
         let hc = self.hc.as_deref_mut();
         match self.effect {
@@ -383,13 +431,13 @@ impl Plenoptic {
                 }
                 match hc {
                     Some(h) => {
-                        let (c0, c1) = self.circles.colours();
-                        t.fade = 4;
-                        h.blur(4, false);
-                        h.circles(a, c0, c1);
-                        h.zoom(1.05);
+                        let (c0, c1) = self.circles.colours(k.circle_period);
+                        t.fade = k.circle_fade;
+                        h.blur(t.fade, false);
+                        h.circles(a, c0, c1, k.circle_radius);
+                        h.zoom(k.circle_zoom);
                     }
-                    None => self.circles.render(t, a),
+                    None => self.circles.render(t, a, &k),
                 }
                 self.circles.layer.time += dt;
             }
@@ -397,12 +445,12 @@ impl Plenoptic {
                 begin(&mut self.lines.layer);
                 match hc {
                     Some(h) => {
-                        t.fade = 4;
-                        h.blur(4, false);
-                        h.lines(a);
-                        h.zoom(1.03);
+                        t.fade = k.line_fade;
+                        h.blur(t.fade, false);
+                        h.lines(a, k.line_colors);
+                        h.zoom(k.line_zoom);
                     }
-                    None => self.lines.render(t, a),
+                    None => self.lines.render(t, a, &k),
                 }
                 self.lines.layer.time += dt;
             }
@@ -413,12 +461,12 @@ impl Plenoptic {
                         // (Smooth motion: the bars are set once a frame, and fade
                         // between.)
                         if whole > 0 {
-                            h.spectrum(a);
+                            h.spectrum(a, k.vox_colors);
                         }
-                        t.fade = 4;
-                        h.blur(4, true);
+                        t.fade = k.vox_fade;
+                        h.blur(t.fade, true);
                     }
-                    None => vox(t, a),
+                    None => vox(t, a, &k),
                 }
                 self.vox.time += dt;
             }
@@ -517,6 +565,80 @@ impl Plenoptic {
     }
 }
 
+/// What a parameter of `Plenoptic::knobs` sets.
+#[derive(Clone, Copy)]
+enum Knob {
+    Period,
+    Radius(usize),
+    Zoom,
+    Fade,
+    Color(usize),
+    Emit,
+    Cap,
+    Spin,
+    Turn,
+}
+
+/// The canvas's `0xAARRGGBB` as a panel's `0x00BBGGRR`, and back (opaque).
+fn to_ref(c: u32) -> u32 {
+    (c >> 16 & 0xff) | (c & 0xff00) | (c & 0xff) << 16
+}
+
+fn from_ref(c: u32) -> u32 {
+    0xff000000 | to_ref(c)
+}
+
+impl Plenoptic {
+    /// The selected preset's parameters (Random and the empty 7th have none).
+    fn knobs(&self) -> Vec<(Param, Knob)> {
+        use PKind::*;
+        let g = match self.preset {
+            1 => "Smokey Circles",
+            2 => "Smokey Lines",
+            3 => "Vox",
+            4 => "Flame",
+            5 => "Fountain",
+            6 => "Spyro",
+            _ => return Vec::new(),
+        };
+        let p = |id: &str, label: &str, kind: PKind, k: Knob| (Param::new(id, label, g, kind), k);
+        let fade = p("fade", "Fade", Int { min: 0, max: 255 }, Knob::Fade);
+        let zoom = p("zoom", "Zoom", Float { min: 1.0, max: 1.2 }, Knob::Zoom);
+        match self.preset {
+            1 => vec![
+                p("period", "Colour cycle (s)", Float { min: 1.0, max: 600.0 }, Knob::Period),
+                p("radius", "Ring radius", Float { min: 0.0, max: 0.5 }, Knob::Radius(0)),
+                p("radius2", "Second ring", Float { min: 0.0, max: 0.5 }, Knob::Radius(1)),
+                zoom,
+                fade,
+            ],
+            2 => vec![
+                zoom,
+                fade,
+                p("color", "Channel 1", Color, Knob::Color(0)),
+                p("color2", "Channel 2", Color, Knob::Color(1)),
+            ],
+            3 => vec![fade, p("color", "Middle", Color, Knob::Color(0)), p("color2", "Ends", Color, Knob::Color(1))],
+            n => {
+                let mut v = vec![
+                    p("emit", "Emitted a frame", Int { min: 0, max: 200 }, Knob::Emit),
+                    p("cap", "Most particles", Int { min: 0, max: 10000 }, Knob::Cap),
+                    fade,
+                ];
+                if n == 6 {
+                    v.push(p("spin", "Emitter turns a second", Float { min: -2.0, max: 2.0 }, Knob::Spin));
+                    v.push(p("turn", "Camera turns a second", Float { min: -1.0, max: 1.0 }, Knob::Turn));
+                }
+                v
+            }
+        }
+    }
+
+    fn tune(&self) -> Tune {
+        self.particles[(self.preset as usize).clamp(4, 6) - 4].1.tune()
+    }
+}
+
 impl Visualization for Plenoptic {
     fn title(&self) -> &str {
         "Plenoptic"
@@ -595,6 +717,68 @@ impl Visualization for Plenoptic {
 
     fn current_preset(&self) -> usize {
         self.preset as usize
+    }
+
+    fn params(&self) -> Vec<Param> {
+        self.knobs().into_iter().map(|(p, _)| p).collect()
+    }
+
+    fn param(&self, index: usize) -> Option<f64> {
+        let (_, k) = *self.knobs().get(index)?;
+        let l = &self.looks;
+        let (lines, t) = (self.preset == 2, self.tune());
+        Some(match k {
+            Knob::Period => l.circle_period,
+            Knob::Radius(i) => l.circle_radius[i],
+            Knob::Zoom if lines => l.line_zoom,
+            Knob::Zoom => l.circle_zoom,
+            Knob::Fade => f64::from(match self.preset {
+                1 => l.circle_fade,
+                2 => l.line_fade,
+                3 => l.vox_fade,
+                _ => t.fade,
+            }),
+            Knob::Color(i) if lines => to_ref(l.line_colors[i]) as f64,
+            Knob::Color(i) => to_ref(l.vox_colors[i]) as f64,
+            Knob::Emit => t.emit as f64,
+            Knob::Cap => t.cap as f64,
+            Knob::Spin => t.spin,
+            Knob::Turn => t.turn,
+        })
+    }
+
+    fn set_param(&mut self, index: usize, value: f64) -> bool {
+        let knobs = self.knobs();
+        let Some((p, k)) = knobs.get(index) else { return false };
+        let Some(v) = p.clamp(value) else { return false };
+        self.unedited.get_or_insert_with(|| (self.looks, self.particles.each_ref().map(|(_, p)| p.tune())));
+        let lines = self.preset == 2;
+        let mut t = self.tune();
+        let l = &mut self.looks;
+        match *k {
+            Knob::Period => l.circle_period = v,
+            // Rings far beyond the picture only take time to draw.
+            Knob::Radius(i) => l.circle_radius[i] = v.clamp(-4.0, 4.0),
+            // Below 1 the original's zoom reads outside its canvas.
+            Knob::Zoom if lines => l.line_zoom = v.clamp(1.0, 8.0),
+            Knob::Zoom => l.circle_zoom = v.clamp(1.0, 8.0),
+            Knob::Fade => match self.preset {
+                1 => l.circle_fade = v as u8,
+                2 => l.line_fade = v as u8,
+                3 => l.vox_fade = v as u8,
+                _ => t.fade = v as u8,
+            },
+            Knob::Color(i) if lines => l.line_colors[i] = from_ref(v as u32),
+            Knob::Color(i) => l.vox_colors[i] = from_ref(v as u32),
+            Knob::Emit => t.emit = v as u32,
+            Knob::Cap => t.cap = v as usize,
+            Knob::Spin => t.spin = v,
+            Knob::Turn => t.turn = v,
+        }
+        if (4..=6).contains(&self.preset) {
+            self.particles[self.preset as usize - 4].1.set_tune(t);
+        }
+        true
     }
 
     fn select_preset(&mut self, index: usize) -> bool {

@@ -254,7 +254,9 @@ impl Ambience {
     pub(super) fn present_hi(&mut self, fill: bool, hi: Hi, view: u32) {
         let rgb = |e: [u8; 3]| (e[0] as u32) << 16 | (e[1] as u32) << 8 | e[2] as u32;
         let lut: [u32; 256] = core::array::from_fn(|i| rgb(self.pal[i]));
-        let flow = self.flow_map.filter(|_| view > 0 && !fill).map(|m| (m, Flow::new(hi, view)));
+        // A map of other surfaces (made again since, while paused) is not shown.
+        let fits = |m: &usize| self.fmaps.get(*m).is_some_and(|f| f.len() == (hi.nw * hi.nh) as usize);
+        let flow = self.flow_map.filter(|m| view > 0 && !fill && fits(m)).map(|m| (m, Flow::new(hi, view)));
         let fill = fill.then_some(lut[1]);
         if let Some(rec) = &mut self.rec {
             if let Some((m, f)) = flow {

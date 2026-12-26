@@ -48,9 +48,9 @@ impl Param {
     }
 
     /// `v` as this parameter holds it: a whole number, a flag 0 or 1, a colour's 24
-    /// bits, a choice in range. `None` for NaN.
+    /// bits, a choice in range. `None` for NaN and the infinities.
     pub fn clamp(&self, v: f64) -> Option<f64> {
-        if v.is_nan() {
+        if !v.is_finite() {
             return None;
         }
         Some(match &self.kind {
@@ -256,9 +256,20 @@ mod tests {
     /// does not set (Bars' presets leave most alone).
     #[test]
     fn preset_undoes_edits() {
-        for kind in [crate::catalog::Kind::Bars, crate::catalog::Kind::Spikes, crate::catalog::Kind::Particle] {
-            for preset in 0..2 {
+        use crate::catalog::Kind as Vis;
+        for (kind, presets) in [
+            (Vis::Bars, 0..2),
+            (Vis::Spikes, 0..2),
+            (Vis::Particle, 0..2),
+            (Vis::Ambience, 0..14),
+            (Vis::Plenoptic, 0..7),
+            (Vis::Alchemy, 0..1),
+        ] {
+            for preset in presets {
                 let mut v = kind.create(7, preset);
+                if v.params().is_empty() {
+                    continue;
+                }
                 let before = save(v.as_ref());
                 for i in 0..v.params().len() {
                     let p = &v.params()[i];

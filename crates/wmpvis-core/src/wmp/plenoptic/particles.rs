@@ -223,6 +223,18 @@ fn radial(c: &mut Canvas) {
     }
 }
 
+/// A particle layer's numbers a panel edits: particles emitted a frame (pairs in
+/// Spyro), the most alive, the closing blur's fade, and Spyro's emitter and camera
+/// turns per second.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Tune {
+    pub emit: u32,
+    pub cap: usize,
+    pub fade: u8,
+    pub spin: f64,
+    pub turn: f64,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Flame,
@@ -250,6 +262,8 @@ pub struct Particles {
     /// and now the sprites are drawn (1: now).
     prev_cam: Camera,
     frac: f64,
+    /// The closing blur's fade.
+    fade: u8,
 }
 
 impl Particles {
@@ -272,6 +286,11 @@ impl Particles {
             spin: 0.5,
             turn: 0.1,
             angle: 0.0,
+            fade: match kind {
+                Kind::Flame => 4,
+                Kind::Fountain => 12,
+                Kind::Spyro => 10,
+            },
         }
     }
 
@@ -347,11 +366,21 @@ impl Particles {
 
     /// The main canvas's fade for the closing blur.
     pub fn fade(&self) -> u8 {
-        match self.kind {
-            Kind::Flame => 4,
-            Kind::Fountain => 12,
-            Kind::Spyro => 10,
-        }
+        self.fade
+    }
+
+    pub fn tune(&self) -> Tune {
+        Tune { emit: self.emit, cap: self.list.cap, fade: self.fade, spin: self.spin, turn: self.turn }
+    }
+
+    /// A smaller capacity drops the newest particles over it.
+    pub fn set_tune(&mut self, t: Tune) {
+        self.emit = t.emit;
+        self.list.cap = t.cap;
+        self.list.p.truncate(t.cap);
+        self.fade = t.fade;
+        self.spin = t.spin;
+        self.turn = t.turn;
     }
 
     pub fn render(&mut self, t: &mut Canvas, level: f64, dt: f64, rng: &mut MsvcRand) {

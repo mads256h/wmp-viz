@@ -164,6 +164,11 @@ impl Engine {
     /// whether there was one.
     pub fn hi_view(&mut self, view: u32) -> bool {
         let Some((map, old)) = self.flow.clone().filter(|_| view > 0) else { return false };
+        // A map of other surfaces (made again since, while paused) is not shown.
+        let n = (self.hi().nw * self.hi().nh) as usize;
+        if map.len() != n || old.as_ref().is_some_and(|(m, _)| m.len() != n) {
+            return false;
+        }
         let f = Flow::new(self.hi(), view);
         if let Some(rec) = &mut self.rec {
             rec.pass(Pass::Remap { map, old, view: Some([f.part as i32, f.jump]) });

@@ -436,7 +436,24 @@ fn sin_cos_reduced(r: Ext) -> (Ext, Ext) {
     (sk.mul(ch).add(ck.mul(sh)), ck.mul(ch).add(sk.mul(sh).neg()))
 }
 
+/// 2^63: from here fsin, fcos and fptan leave their operand as it is.
+const TWO_63: f64 = (1u64 << 63) as f64;
+
 fn sin_cos(x: Ext) -> (Ext, Ext) {
+    // x87: an infinity is an invalid operand (NaN); a magnitude of 2^63 or more is
+    // out of range and left as it is (C2 set). Between 2^31 and that the reduction
+    // here is not exact: an approximation, the same everywhere. (Parameters set in a
+    // panel reach these; the originals' values do not.)
+    if !x.hi.is_finite() {
+        let n = Ext::from_f64(f64::NAN);
+        return (n, n);
+    }
+    if x.hi.abs() >= TWO_63 {
+        return (x, x);
+    }
+    if x.hi.abs() >= 2147483648.0 {
+        return sin_cos(Ext::from_f64(x.hi % core::f64::consts::TAU));
+    }
     let (r, q) = reduce(x);
     let (s, c) = sin_cos_reduced(r);
     match q {
@@ -475,6 +492,10 @@ pub fn fsin_fcos(x: f64) -> (Ext, Ext) {
 
 /// `fptan` of a 53-bit value: the tangent (the 1.0 it also pushes is left out).
 pub fn fptan(x: f64) -> Ext {
+    // Out of range (see `sin_cos`): the operand stays.
+    if x.abs() >= TWO_63 {
+        return Ext::from_f64(x);
+    }
     let (s, c) = sin_cos(Ext::from_f64(x));
     s.div(c).round64()
 }

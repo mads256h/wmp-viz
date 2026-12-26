@@ -25,13 +25,18 @@ impl EdgeTrace {
 
     /// 0x4b8c6ef6.
     pub fn render(&mut self, e: &mut Engine) {
-        let step = || ftol(self.params[0]);
+        // Below 1 the original divides by 0 or never ends (a panel can set it).
+        let step = || ftol(self.params[0]).max(1);
         let (w, h) = (e.w, e.h);
         let mut p = ((self.pos + 1) % step() + 3).max(3);
         self.pos = p;
         let hi = e.hi.is_some();
-        // Pixels; enhanced, whole logical pixels.
+        // Pixels; enhanced, whole logical pixels. A step of 1 or 2 (a panel's) walks
+        // off the edges, where the original wrote outside the surface: not drawn.
         let mut put = |x: i32, y: i32, c: u8| {
+            if !(0..w).contains(&x) || !(0..h).contains(&y) {
+                return;
+            }
             if hi {
                 e.hi_cell(x, y, c);
             } else {
@@ -127,7 +132,9 @@ impl CircleWaveform {
         let hi = e.hi.is_some();
         let (mut f0, mut f1) = ((0.0, 0.0), (0.0, 0.0));
         let mut k = 0;
-        while k < ftol(self.params[1]) {
+        // At most 32 circles (the original's randomizer picks 1 to 3; thousands, a
+        // panel's, would take seconds a frame).
+        while k < ftol(self.params[1]).min(32) {
             let (mut cx, mut cy) = (e.w >> 1, e.h >> 1);
             let (mut fx, mut fy) = (cx as f64, cy as f64);
             if ftol(self.params[1]) > 1 {
@@ -325,7 +332,11 @@ impl SpectrumEdge {
             return;
         }
         let n = ftol(p[2]);
-        if n > 15 || ftol(p[1]) >= 0x3ff {
+        // Below 1 (a panel's) the original divides by 0.
+        // (`p[1] < 1023`: `ftol` gives 0 for a panel's huge values, and the bins
+        // would be read past the spectrum.)
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
+        if !(1..=15).contains(&n) || ftol(p[1]) >= 0x3ff || !(p[1] < 1023.0) {
             return;
         }
         let idx = ((self.hist[15] + 1) % n) as usize;
@@ -399,7 +410,9 @@ impl JiggyScribble {
         let mut prev = if lines { point(0.0) } else { (0.0, 0.0) };
         let mut t = 0.0f64;
         let mut i = 0;
-        while i < ftol(p[2]) {
+        // At most 8192 points (the original's randomizer picks 300..1300; a panel's
+        // million would take seconds a frame).
+        while i < ftol(p[2]).min(8192) {
             let (x, y) = point(t);
             if e.hi.is_some() {
                 if lines {

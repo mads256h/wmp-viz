@@ -330,8 +330,8 @@ impl Geom {
                 if x > cx {
                     b = -b;
                 }
-                let sy = (y + a).clamp(0, h - 1);
-                let sx = (x - b).clamp(0, w - 1);
+                let sy = y.saturating_add(a).clamp(0, h - 1);
+                let sx = x.saturating_sub(b).clamp(0, w - 1);
                 map[(w * y + x) as usize] = sy * w + sx;
             }
         }
@@ -340,6 +340,9 @@ impl Geom {
 
     /// 0x4b8b9a39: rings of width `n` turning alternately by `±a`.
     pub fn m8(&self, a: f32, b: f32, n: i32) -> Vec<i32> {
+        // Rings at least a pixel wide (a panel can ask for 0; the original's are 10%
+        // of the height).
+        let n = n.max(1);
         let half = n >> 1;
         let hf = half as f64;
         self.polar(|dxp, dyp| {

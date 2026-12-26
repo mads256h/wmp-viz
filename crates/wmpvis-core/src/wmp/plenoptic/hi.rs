@@ -235,11 +235,10 @@ impl HiCanvas {
     }
 
     /// Smokey Circles' four waveform rings (0x4b8d013a), on the layer canvas.
-    pub fn circles(&mut self, a: &Audio, c0: u32, c1: u32) {
+    pub fn circles(&mut self, a: &Audio, c0: u32, c1: u32, [r0, r1]: [f64; 2]) {
         let (ox, oy) = self.origin();
         let (fw, fh) = ((self.hi.rw - 1) as f64, (self.hi.rh - 1) as f64);
-        for (cx, r, ch, color) in [(0.35, 0.25, 0, c0), (0.35, 0.255, 0, c0), (0.65, 0.25, 1, c1), (0.65, 0.255, 1, c1)]
-        {
+        for (cx, r, ch, color) in [(0.35, r0, 0, c0), (0.35, r1, 0, c0), (0.65, r0, 1, c1), (0.65, r1, 1, c1)] {
             let pts: Vec<(f64, f64)> = (0..=1024)
                 .map(|i| {
                     let ang = i as f64 * std::f64::consts::TAU * 0.0009765625;
@@ -255,13 +254,11 @@ impl HiCanvas {
     }
 
     /// Smokey Lines' four waveforms (0x4b8d0219) across the whole surface.
-    pub fn lines(&mut self, a: &Audio) {
+    pub fn lines(&mut self, a: &Audio, [c0, c1]: [u32; 2]) {
         let (_, oy) = self.origin();
         let fw = (self.lw - 1) as f64;
         let fh = (self.hi.rh - 1) as f64;
-        for (cy, ch, color) in
-            [(0.25, 0, 0xffa00000), (0.26, 0, 0xffa00000), (0.75, 1, 0xff0000a0), (0.74, 1, 0xff0000a0)]
-        {
+        for (cy, ch, color) in [(0.25, 0, c0), (0.26, 0, c0), (0.75, 1, c1), (0.74, 1, c1)] {
             let pts: Vec<(f64, f64)> = (0..=1024)
                 .map(|i| {
                     let x = i as f64 * 0.0009765625;
@@ -277,7 +274,7 @@ impl HiCanvas {
     /// Vox's spectrum (0x4b8d02fd) per native column: bins spread over the surface's
     /// width, bars the reference height, every second row plotted (half strength).
     /// In integers (`record::Bars`), so the GPU draws them alike.
-    pub fn spectrum(&mut self, a: &Audio) {
+    pub fn spectrum(&mut self, a: &Audio, colors: [u32; 2]) {
         let _t = crate::profile::span("spectrum");
         let hi = self.hi;
         let scale = 2048.0 / self.lw as f64;
@@ -304,7 +301,7 @@ impl HiCanvas {
             })
             .collect();
         let rows = (0..hi.nh).map(|ny| q(((ny as f64 + 0.5) / hi.ky - ym).abs()) as u32).collect();
-        let [c0, c1] = [0xffffa000u32, 0xffffff00].map(|c| [0, 1, 2].map(|k| ((c >> (8 * k)) & 255) as i32));
+        let [c0, c1] = colors.map(|c| [0, 1, 2].map(|k| ((c >> (8 * k)) & 255) as i32));
         let bars = Arc::new(Bars { cols, rows, c0, c1 });
         if let Some(rec) = &mut self.rec {
             return rec.pass(Pass::CBars { pic: MAIN, bars });
@@ -478,9 +475,10 @@ mod bench {
         t("blur into", &mut |h| h.blur(4, false));
         t("blur in place", &mut |h| h.blur(4, true));
         t("zoom", &mut |h| h.zoom(1.05));
-        t("circles", &mut |h| h.circles(&a, 0xff0000ff, 0xff00ff00));
-        t("lines", &mut |h| h.lines(&a));
-        t("spectrum", &mut |h| h.spectrum(&a));
+        let k = crate::wmp::plenoptic::Looks::default();
+        t("circles", &mut |h| h.circles(&a, 0xff0000ff, 0xff00ff00, k.circle_radius));
+        t("lines", &mut |h| h.lines(&a, k.line_colors));
+        t("spectrum", &mut |h| h.spectrum(&a, k.vox_colors));
         t("frame", &mut |h| h.frame());
     }
 }
