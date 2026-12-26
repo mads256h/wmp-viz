@@ -26,6 +26,21 @@
           pointer-events: none; color: #888; }
   #hint[hidden] { display: none; }
   kbd { border: 1px solid #444; border-radius: 3px; padding: 0 .3em; font-size: 90%; }
+  /* The parameter panel (panel.js), over the stage's right side. */
+  #panel { position: absolute; top: 0; right: 0; bottom: 0; width: min(22rem, 100%); overflow-y: auto;
+           background: rgba(17, 17, 17, .93); border-left: 1px solid #333; padding: .5rem .75rem; box-sizing: border-box; }
+  #panel[hidden] { display: none; }
+  #panel .top { display: flex; justify-content: space-between; align-items: center; margin-bottom: .3rem; }
+  #panel h2 { font-size: 1rem; margin: 0; font-weight: 600; }
+  #panel fieldset { border: 1px solid #333; border-radius: 4px; margin: 0 0 .5rem; padding: .3rem .5rem .4rem; }
+  #panel legend { padding: 0 .3rem; opacity: .8; }
+  #panel .param { display: grid; grid-template-columns: 8.5rem 1fr auto; gap: .4rem; align-items: center; margin: .15rem 0; }
+  #panel .param:has(input[type=checkbox]) { grid-template-columns: auto 1fr; }
+  #panel .param input[type=number] { width: 5.5rem; }
+  #panel .param input[type=range] { width: 100%; min-width: 4rem; }
+  #panel .param select, #panel .param input[type=color] { grid-column: span 2; }
+  #panel .actions { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .4rem; }
+  #panel .actions .name { flex: 1; min-width: 8rem; }
 </style>
 </head>
 <body>
@@ -49,15 +64,28 @@
     <span id="player"></span>
     <span id="source">no audio</span>
   </div>
+  <button id="params" title="Edit the visualization's parameters and save your own presets (O)">Parameters <kbd>O</kbd></button>
   <button id="fullscreen" title="Fullscreen (F, or double click)">Fullscreen</button>
   <span id="stats"></span>
 </header>
 <main id="stage">
   <canvas id="canvas" width="384" height="288"></canvas>
+  <aside id="panel" hidden>
+    <div class="top"><h2>Parameters</h2><button class="close" title="Close (O)">×</button></div>
+    <div class="params"></div>
+    <div class="actions">
+      <button class="reset" title="The preset's own values again">Reset</button>
+      <button class="delete" hidden>Delete</button>
+    </div>
+    <div class="actions">
+      <input class="name" placeholder="Preset name" maxlength="60">
+      <button class="save" title="Save these values as a preset of your own (in this browser)">Save as preset</button>
+    </div>
+  </aside>
   <div id="hint">
     <div>Choose an audio source: a file, the microphone, or a tab's audio.</div>
     <div><kbd>V</kbd> visualization · <kbd>P</kbd> preset · <kbd>R</kbd> render size ·
-      <kbd>E</kbd> enhanced · <kbd>U</kbd> unlocked fps · <kbd>F</kbd> fullscreen</div>
+      <kbd>E</kbd> enhanced · <kbd>U</kbd> unlocked fps · <kbd>O</kbd> parameters · <kbd>F</kbd> fullscreen</div>
   </div>
 </main>
 <script type="module" src="main.js"></script>

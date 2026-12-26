@@ -12,6 +12,7 @@
 
 use super::dib::pixel_of;
 use crate::pace::Pace;
+use crate::params::{self, Param};
 use crate::raster;
 use crate::surface::Surface;
 use crate::x87::{fcos, fptan, fsin, ftol};
@@ -284,6 +285,9 @@ impl Default for Settings {
 
 pub struct Particle {
     pub settings: Settings,
+    /// The settings, rotations and colour table before a panel's first edit, put back when a
+    /// preset is selected: edits do not carry over.
+    unedited: Option<(Settings, [bool; 3], [u32; COLORS])>,
     preset: i32,
     /// +0x44, from `MediaInfo`.
     channels: i32,
@@ -352,6 +356,7 @@ impl Particle {
             pace: Pace::default(),
             phase: [0.0; 3],
             settings,
+            unedited: None,
         };
         p.build_table();
         p
@@ -409,6 +414,13 @@ impl Particle {
 
     /// `SetCurrentPreset` (0x4b8ccf62).
     pub fn set_preset(&mut self, preset: i32) -> bool {
+        if (0..=1).contains(&preset)
+            && let Some((s, rotate, table)) = self.unedited.take()
+        {
+            self.settings = s;
+            self.rotate = rotate;
+            self.table = table;
+        }
         match preset {
             0 => {
                 self.settings.colors = Settings::default().colors;
@@ -700,6 +712,57 @@ impl Visualization for Particle {
 
     fn select_preset(&mut self, index: usize) -> bool {
         i32::try_from(index).is_ok_and(|i| self.set_preset(i))
+    }
+
+    /// The property interface's settings, rotations and camera distance.
+    fn params(&self) -> Vec<Param> {
+        use params::Kind::*;
+        let mut v = vec![
+            Param::new("gravity", "Gravity", "Particles", Float { min: 0.0, max: 0.2 }),
+            Param::new("initial_speed", "Initial speed", "Particles", Float { min: -2.0, max: 2.0 }),
+            Param::new("distance", "Camera distance", "Camera", Float { min: 0.0, max: 200.0 }),
+            Param::new("rotate_x", "Rotate about x", "Camera", Bool),
+            Param::new("rotate_y", "Rotate about y", "Camera", Bool),
+            Param::new("rotate_z", "Rotate about z", "Camera", Bool),
+            Param::new("background", "Background", "Colours", Color),
+        ];
+        for (k, label) in ["Lowest", "Low", "Middle", "High", "Highest"].into_iter().enumerate() {
+            v.push(Param::new(format!("color{}", k + 1), label, "Colours", Color));
+        }
+        v
+    }
+
+    fn param(&self, index: usize) -> Option<f64> {
+        let s = &self.settings;
+        Some(match index {
+            0 => s.gravity as f64,
+            1 => s.initial_speed as f64,
+            2 => 100.0 - self.distance as f64,
+            3..=5 => self.rotate[index - 3] as u8 as f64,
+            6 => s.background as f64,
+            7..=11 => s.colors[index - 7] as f64,
+            _ => return None,
+        })
+    }
+
+    /// A colour rebuilds the "Particle" table from the five colours (Rotating
+    /// Particle's own table is replaced).
+    fn set_param(&mut self, index: usize, value: f64) -> bool {
+        let Some(v) = self.params().get(index).and_then(|p| p.clamp(value)) else { return false };
+        self.unedited.get_or_insert_with(|| (self.settings.clone(), self.rotate, self.table));
+        match index {
+            0 => self.settings.gravity = v as f32,
+            1 => self.settings.initial_speed = v as f32,
+            2 => return self.set_distance(v as f32),
+            3..=5 => self.set_rotation(index - 3, v != 0.0),
+            6 => self.settings.background = v as u32,
+            7..=11 => {
+                self.settings.colors[index - 7] = v as u32;
+                self.build_table();
+            }
+            _ => return false,
+        }
+        true
     }
 }
 

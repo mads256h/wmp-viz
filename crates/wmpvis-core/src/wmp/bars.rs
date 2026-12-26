@@ -5,6 +5,7 @@
 
 use super::dib::{Dib, pixel_of};
 use crate::pace::Pace;
+use crate::params::{self, Param};
 use crate::raster;
 use crate::rng::{MsvcRand, Rand};
 use crate::sa::DbTables;
@@ -93,6 +94,9 @@ struct Falling {
 
 pub struct Bars {
     pub settings: Settings,
+    /// The settings before a panel's first edit ([`Visualization::set_param`]),
+    /// put back when a preset is selected: edits do not carry over.
+    unedited: Option<Settings>,
     preset: i32,
     /// +0x57c, from `MediaInfo`: more than one reads both spectra.
     channels: i32,
@@ -130,6 +134,7 @@ impl Bars {
     pub fn new(width: usize, height: usize) -> Self {
         Self {
             settings: Settings::default(),
+            unedited: None,
             preset: 0,
             channels: 0,
             bars: vec![Falling::default(); 2 * MAX_BARS],
@@ -205,6 +210,9 @@ impl Bars {
             return false;
         }
         self.preset = preset;
+        if let Some(s) = self.unedited.take() {
+            self.settings = s;
+        }
         let s = &mut self.settings;
         s.background = 0;
         match preset {
@@ -749,6 +757,86 @@ impl Visualization for Bars {
 
     fn select_preset(&mut self, index: usize) -> bool {
         i32::try_from(index).is_ok_and(|i| self.set_preset(i))
+    }
+
+    /// The property interface's settings.
+    fn params(&self) -> Vec<Param> {
+        use params::Kind::*;
+        let f = |min, max| Float { min, max };
+        let i = |min, max| Int { min, max };
+        vec![
+            Param::new("mode", "Mode", "Bars", Choice(&["20 bars", "50 bars", "1024 bars", "Scope", "Dots"])),
+            Param::new("bar_width", "Bar width (0 fits)", "Bars", i(0, 64)),
+            Param::new("gap", "Gap", "Bars", i(0, 32)),
+            Param::new("gain", "Gain", "Bars", f(0.0, 4.0)),
+            Param::new("bar_speed", "Fall speed", "Bars", f(0.0, 20.0)),
+            Param::new("bar_accel", "Fall acceleration", "Bars", f(0.0, 2.0)),
+            Param::new("peaks", "Peaks", "Peaks", Bool),
+            Param::new("peak_hold", "Hold (frames)", "Peaks", i(0, 120)),
+            Param::new("peak_speed", "Fall speed", "Peaks", f(0.0, 20.0)),
+            Param::new("peak_accel", "Fall acceleration", "Peaks", f(0.0, 2.0)),
+            Param::new(
+                "fade",
+                "Trails",
+                "Trails",
+                Choice(&["None", "Falling", "Falling (2)", "Falling (3)", "In place"]),
+            ),
+            Param::new("fade_step", "Colour step (255: off)", "Trails", i(0, 255)),
+            Param::new("background", "Background", "Colours", Color),
+            Param::new("bar_color", "Bars", "Colours", Color),
+            Param::new("peak_color", "Peaks", "Colours", Color),
+        ]
+    }
+
+    fn param(&self, index: usize) -> Option<f64> {
+        let s = &self.settings;
+        Some(match index {
+            0 => s.mode as f64,
+            1 => s.bar_width as f64,
+            2 => s.gap as f64,
+            3 => s.gain as f64,
+            4 => s.bar_speed as f64,
+            5 => s.bar_accel as f64,
+            6 => s.peaks as u8 as f64,
+            7 => s.peak_hold as f64,
+            8 => s.peak_speed as f64,
+            9 => s.peak_accel as f64,
+            10 => s.fade as f64,
+            11 => s.fade_step as f64,
+            12 => s.background as f64,
+            13 => s.bar_color as f64,
+            14 => s.peak_color as f64,
+            _ => return None,
+        })
+    }
+
+    fn set_param(&mut self, index: usize, value: f64) -> bool {
+        let Some(v) = self.params().get(index).and_then(|p| p.clamp(value)) else { return false };
+        self.unedited.get_or_insert_with(|| self.settings.clone());
+        let s = &mut self.settings;
+        match index {
+            0 => s.mode = v as i32,
+            1 => s.bar_width = v as i32,
+            2 => s.gap = v as i32,
+            3 => s.gain = v as f32,
+            4 => s.bar_speed = v as f32,
+            5 => s.bar_accel = v as f32,
+            6 => s.peaks = v != 0.0,
+            7 => s.peak_hold = v as i32,
+            8 => s.peak_speed = v as f32,
+            9 => s.peak_accel = v as f32,
+            10 => s.fade = v as i32,
+            11 => s.fade_step = v as i32,
+            12 => s.background = v as u32,
+            13 => s.bar_color = v as u32,
+            14 => s.peak_color = v as u32,
+            _ => return false,
+        }
+        // The trails hold colours of the old settings.
+        if matches!(index, 0 | 10..=14) {
+            self.reset_trails();
+        }
+        true
     }
 }
 

@@ -34,6 +34,16 @@ GPU (`[enhanced, GPU]` in the title); `--cpu-passes` keeps them on the CPU.
 `--unlocked` (key U), with enhanced mode, renders at the monitor's refresh rate
 (vsync) instead of 30 fps, with motion at the original's speed (`, unlocked` and
 the measured fps in the title; see `docs/re/enhancements.md`).
+The parameter panel (key O, or `--panel`; egui, on the GPU path only) edits the
+visualization's settings (`wmpvis_core::params`): Bars and Waves', Spikes' and
+Particle's property settings, and Battery's components (its movement, the effects
+before and after it, their `dbl1`..`dbl8`, the palette lock; editing Randomization
+keeps the combination it shows). Selecting a preset again undoes the edits. Edited
+values can be saved as presets of your own, listed after the stock ones in the
+panel's menu and kept in `presets.txt` in the config folder (`~/.config/wmpvis`,
+`%APPDATA%\wmpvis`, `~/Library/Application Support/wmpvis`). The web page has the
+same panel (O, or the Parameters button), its presets in the browser's storage.
+Nothing changes until a value is set: the original stays the default.
 The one platform-specific piece is choosing the device that carries what is
 playing (`crates/wmpvis-app/src/capture.rs`):
 
@@ -48,7 +58,8 @@ It renders at a fixed 30 fps (`--fps`), like the web page, and turns PCM into
 port in `wmpvis_core::sa`): captured at 44.1 kHz when the device allows, as
 16-bit PCM in one-hop buffers, newest frame first. Without new audio the state
 is paused, and the frame holds, as in WMP. Keys: V next visualization, P next
-preset, R next render size (Battery), F / F11 / double click fullscreen,
+preset, R next render size (Battery), E enhanced mode, U unlocked frame rate, O parameter panel,
+F / F11 / double click fullscreen,
 Esc leave fullscreen, Q quit. `--verbose` prints what the visualization is fed;
 `--effects 0,4` limits Alchemy to some effects (here Shift + SuperStar), like the harness option.
 

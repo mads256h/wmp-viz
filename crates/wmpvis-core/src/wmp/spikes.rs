@@ -6,6 +6,7 @@
 
 use super::dib::pixel_of;
 use crate::pace::Pace;
+use crate::params::{self, Param};
 use crate::raster;
 use crate::surface::Surface;
 use crate::x87::{fcos, fsin, ftol};
@@ -39,6 +40,8 @@ impl Default for Settings {
 
 pub struct Spikes {
     pub settings: Settings,
+    /// The settings before a panel's first edit, put back when a preset is selected.
+    unedited: Option<Settings>,
     preset: i32,
     /// +0x1c, from `MediaInfo`.
     channels: i32,
@@ -59,6 +62,7 @@ impl Spikes {
     pub fn new(width: usize, height: usize) -> Self {
         Self {
             settings: Settings::default(),
+            unedited: None,
             preset: 0,
             channels: 0,
             level: vec![[64.0; 1024]; 2],
@@ -83,6 +87,12 @@ impl Spikes {
 
     /// `SetCurrentPreset` (0x4b8d344f).
     pub fn set_preset(&mut self, preset: i32) -> bool {
+        if !(0..=1).contains(&preset) {
+            return false;
+        }
+        if let Some(s) = self.unedited.take() {
+            self.settings = s;
+        }
         let s = &mut self.settings;
         match preset {
             0 => (s.dots, s.decay, s.color) = (false, 3.0, 0x000001), // "#010000"
@@ -317,5 +327,41 @@ impl Visualization for Spikes {
 
     fn select_preset(&mut self, index: usize) -> bool {
         i32::try_from(index).is_ok_and(|i| self.set_preset(i))
+    }
+
+    /// The property interface's settings.
+    fn params(&self) -> Vec<Param> {
+        use params::Kind::*;
+        vec![
+            Param::new("decay", "Shrink per frame", "Spikes", Float { min: 0.0, max: 20.0 }),
+            Param::new("dots", "Only the end points", "Spikes", Bool),
+            Param::new("background", "Background", "Colours", Color),
+            Param::new("color", "Spikes", "Colours", Color),
+        ]
+    }
+
+    fn param(&self, index: usize) -> Option<f64> {
+        let s = &self.settings;
+        Some(match index {
+            0 => s.decay as f64,
+            1 => s.dots as u8 as f64,
+            2 => s.background as f64,
+            3 => s.color as f64,
+            _ => return None,
+        })
+    }
+
+    fn set_param(&mut self, index: usize, value: f64) -> bool {
+        let Some(v) = self.params().get(index).and_then(|p| p.clamp(value)) else { return false };
+        self.unedited.get_or_insert_with(|| self.settings.clone());
+        let s = &mut self.settings;
+        match index {
+            0 => s.decay = v as f32,
+            1 => s.dots = v != 0.0,
+            2 => s.background = v as u32,
+            3 => s.color = v as u32,
+            _ => return false,
+        }
+        true
     }
 }

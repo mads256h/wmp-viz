@@ -25,6 +25,7 @@ use engine::{Engine, Fade};
 use movement::{Kind, MapCache, MapKey, Movement, Movements};
 
 use crate::pace::Pace;
+use crate::params::{self, Param};
 use crate::surface::Surface;
 use crate::{MsvcRand, PlayState, Rand, TimedLevel, Visualization};
 
@@ -167,6 +168,21 @@ impl Effects {
         }
     }
 
+    fn params(&self, fx: Effect) -> &[f64; 8] {
+        match fx {
+            Effect::EdgeTrace => &self.edge_trace.params,
+            Effect::EdgeGradient => &self.edge_gradient.params,
+            Effect::CosEdgeGradient => &self.cos_edge.params,
+            Effect::WaveEdge => &self.wave_edge.params,
+            Effect::SpectrumEdge => &self.spectrum_edge.params,
+            Effect::CircleWaveform => &self.circle.params,
+            Effect::DotPlane => &self.dots.params,
+            Effect::JDar => &self.jdar.params,
+            Effect::Galaxy => &self.galaxy.params,
+            Effect::JiggyScribble => &self.jiggy.params,
+        }
+    }
+
     fn params_mut(&mut self, fx: Effect) -> &mut [f64; 8] {
         match fx {
             Effect::EdgeTrace => &mut self.edge_trace.params,
@@ -298,6 +314,40 @@ pub struct Battery {
     /// The machine's physical memory, total and available, in bytes, for the
     /// transitions default (see `transitions`); `None`: plenty.
     memory: Option<(u64, u64)>,
+    /// A panel changed the preset's components ([`Visualization::set_param`]):
+    /// selecting the preset again loads it afresh. With Randomization, `frozen`
+    /// keeps the combination instead of picking new ones.
+    edited: bool,
+    frozen: bool,
+}
+
+/// "(none)" and the effects, for the panel's effect slots.
+const EFFECT_CHOICES: [&str; 11] = [
+    "(none)",
+    "CEdgeTrace",
+    "CEdgeGradiant",
+    "CCosEdgeGradiant",
+    "CWaveEdge",
+    "CSpectrumEdge",
+    "CCircleWaveform",
+    "CDotPlane",
+    "CJDar",
+    "CGalaxy",
+    "CJiggyScribble",
+];
+
+/// The effect slots a panel offers before (and after) the movement.
+const SLOTS: usize = 4;
+
+/// What a panel parameter of Battery's is.
+#[derive(Clone, Copy, PartialEq)]
+enum Slot {
+    Frozen,
+    Locked,
+    Movement,
+    MovementParam(usize),
+    Effect { post: bool, n: usize },
+    EffectParam { post: bool, n: usize, k: usize },
 }
 
 impl Default for Battery {
@@ -350,7 +400,73 @@ impl Battery {
             window: (0, 0),
             record: false,
             memory: None,
+            edited: false,
+            frozen: false,
         }
+    }
+
+    /// The panel's parameters: Randomization's freeze, the palette lock, the
+    /// movement and its `dbl1`..`dbl8`, then the effect slots before and after it
+    /// (those in use and one more), each with its effect's numbers. An effect is one
+    /// instance per class, so two slots of a class share their numbers.
+    fn slots(&self) -> Vec<(Slot, Param)> {
+        use params::Kind::*;
+        // The numbers mean something else to each class: no range.
+        let num = Float { min: 0.0, max: 0.0 };
+        let mut v = Vec::new();
+        if self.preset == 0 {
+            v.push((Slot::Frozen, Param::new("frozen", "Keep this combination", "Randomization", Bool)));
+        }
+        v.push((Slot::Locked, Param::new("palette_locked", "Palette locked", "Palette", Bool)));
+        v.push((Slot::Movement, Param::new("movement", "Class", "Movement", Choice(&MOVEMENTS))));
+        if self.current.is_some() {
+            for k in 0..8 {
+                let p = Param::new(format!("movement.dbl{}", k + 1), format!("dbl{}", k + 1), "Movement", num.clone());
+                v.push((Slot::MovementParam(k), p));
+            }
+        }
+        for (post, list, name) in [(false, &self.pre, "pre"), (true, &self.post, "post")] {
+            let title = if post { "After" } else { "Before" };
+            for n in 0..(list.len() + 1).min(SLOTS) {
+                let group = format!("{title} {}", n + 1);
+                let id = format!("{name}{}", n + 1);
+                v.push((Slot::Effect { post, n }, Param::new(&id, "Effect", &group, Choice(&EFFECT_CHOICES))));
+                if n < list.len() {
+                    for k in 0..8 {
+                        let p = Param::new(format!("{id}.dbl{}", k + 1), format!("dbl{}", k + 1), &group, num.clone());
+                        v.push((Slot::EffectParam { post, n, k }, p));
+                    }
+                }
+            }
+        }
+        v
+    }
+
+    /// The panel changed something: keep the edit (Randomization stops picking).
+    fn edit(&mut self) {
+        self.edited = true;
+        if self.preset == 0 {
+            self.frozen = true;
+        }
+    }
+
+    /// Movement `class` becomes current, with the parameters of the first stock
+    /// preset that uses it (or random ones).
+    fn set_movement(&mut self, class: &str) {
+        let Some(kind) = Kind::from_class(class) else { return };
+        let i = self.movements.find(kind);
+        if self.current == Some(i) {
+            return;
+        }
+        match PRESETS.iter().find(|p| p.current.class == class) {
+            Some(p) => self.movements.list[i].load(p.current.params),
+            None => {
+                self.movements.list[i].randomize(&mut self.rng);
+                self.movements.list[i].params_changed();
+            }
+        }
+        self.current = Some(i);
+        self.next = None;
     }
 
     /// The machine's physical memory (`GlobalMemoryStatus`'s `dwTotalPhys` and
@@ -443,7 +559,9 @@ impl Battery {
         if !Self::supported(index) {
             return false;
         }
-        if index != self.preset {
+        if index != self.preset || self.edited {
+            self.edited = false;
+            self.frozen = false;
             // The old preset's deactivate (0x4b8c31ca) lets go of Randomization's
             // movements (its timers are on; the stock presets' are not).
             if self.preset == 0 {
@@ -677,7 +795,7 @@ impl Visualization for Battery {
                     self.e.flow = None;
                     self.stop_frames = 300;
                     self.e.palette_step(&mut self.rng);
-                    if self.preset == 0 {
+                    if self.preset == 0 && !self.frozen {
                         self.randomizer_frame(levels);
                     } else {
                         self.frame_step(levels);
@@ -777,6 +895,73 @@ impl Visualization for Battery {
     /// Six rows of a nearby preset's movement map (~1 ms).
     fn idle(&mut self) {
         self.warm_maps(6);
+    }
+
+    fn params(&self) -> Vec<Param> {
+        self.slots().into_iter().map(|(_, p)| p).collect()
+    }
+
+    fn param(&self, index: usize) -> Option<f64> {
+        let (slot, _) = *self.slots().get(index)?;
+        let list = |post| if post { &self.post } else { &self.pre };
+        Some(match slot {
+            Slot::Frozen => self.frozen as u8 as f64,
+            Slot::Locked => self.e.locked as u8 as f64,
+            Slot::Movement => {
+                let class = self.current.map(|i| self.movements.list[i].kind);
+                MOVEMENTS.iter().position(|c| Kind::from_class(c) == class).unwrap_or(0) as f64
+            }
+            Slot::MovementParam(k) => self.movements.list[self.current?].params[k],
+            Slot::Effect { post, n } => list(post)
+                .get(n)
+                .map_or(0, |fx| EFFECT_CHOICES.iter().position(|c| Effect::from_class(c) == Some(*fx)).unwrap_or(0))
+                as f64,
+            Slot::EffectParam { post, n, k } => {
+                let fx = *list(post).get(n)?;
+                self.fx.params(fx)[k]
+            }
+        })
+    }
+
+    /// Takes effect from the next frame: a movement's new numbers rebuild its map.
+    /// An effect slot set to "(none)" removes it and the slots after it.
+    fn set_param(&mut self, index: usize, value: f64) -> bool {
+        let slots = self.slots();
+        let Some((slot, p)) = slots.get(index) else { return false };
+        let Some(v) = p.clamp(value) else { return false };
+        // The same value is no edit (a saved Randomization before its first frame).
+        if self.param(index) == Some(v) {
+            return true;
+        }
+        match *slot {
+            Slot::Frozen => {
+                self.frozen = v != 0.0;
+                self.edited = true;
+                return true;
+            }
+            Slot::Locked => self.e.locked = v != 0.0,
+            Slot::Movement => self.set_movement(MOVEMENTS[v as usize]),
+            Slot::MovementParam(k) => {
+                let Some(i) = self.current else { return false };
+                let mut params = self.movements.list[i].params;
+                params[k] = v;
+                self.movements.list[i].load(params);
+            }
+            Slot::Effect { post, n } => {
+                let list = if post { &mut self.post } else { &mut self.pre };
+                match Effect::from_class(EFFECT_CHOICES[v as usize]) {
+                    None => list.truncate(n),
+                    Some(fx) if n < list.len() => list[n] = fx,
+                    Some(fx) => list.push(fx),
+                }
+            }
+            Slot::EffectParam { post, n, k } => {
+                let fx = if post { self.post[n] } else { self.pre[n] };
+                self.fx.params_mut(fx)[k] = v;
+            }
+        }
+        self.edit();
+        true
     }
 }
 

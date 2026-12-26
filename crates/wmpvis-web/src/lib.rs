@@ -21,12 +21,17 @@
 //! shaders from `wmpvis_shader`. `wmpvis_render_synth` renders the synthetic
 //! signal's frames, for the page's check of its GPU against the CPU.
 //!
+//! Parameters (`wmpvis_params`, `wmpvis_set_param`) let the page edit a
+//! visualization's settings; `wmpvis_params_save` and `wmpvis_params_load` write
+//! and read them as text, for custom presets (see `wmpvis_core::params`).
+//!
 //! Text (titles, preset names) is returned as a length, the UTF-8 bytes at
-//! `wmpvis_text_ptr(h)`. Any call may grow the memory: views of it must be made
+//! `wmpvis_text_ptr(h)`; text going in is written to `wmpvis_text_in(h, n)`. Any call may grow the memory: views of it must be made
 //! afresh after each.
 
 use wmpvis_core::catalog::Kind;
 use wmpvis_core::live::LiveAnalyzer;
+use wmpvis_core::params;
 use wmpvis_core::plan::{Bind, Cmd, Pipe, Plan, Planner, Res, Shown};
 use wmpvis_core::present::{Layout, blit};
 use wmpvis_core::record::Script;
@@ -304,6 +309,21 @@ impl Session {
     }
 }
 
+/// `s` as a JSON string.
+fn json_str(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out += "\\\"",
+            '\\' => out += "\\\\",
+            c if (c as u32) < 0x20 => out += &format!("\\u{:04x}", c as u32),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// The session behind a handle from [`wmpvis_new`].
 ///
 /// # Safety
@@ -379,6 +399,87 @@ pub unsafe extern "C" fn wmpvis_set_step(h: *mut Session, step: f64) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wmpvis_resize(h: *mut Session, width: u32, height: u32) {
     unsafe { session(h) }.resize(width as usize, height as usize)
+}
+
+/// Room for `n` bytes of text going in (UTF-8), for the calls that read it.
+///
+/// # Safety
+/// As for [`wmpvis_text_ptr`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wmpvis_text_in(h: *mut Session, n: u32) -> *mut u8 {
+    let s = unsafe { session(h) };
+    s.text.resize(n as usize, 0);
+    s.text.as_mut_ptr()
+}
+
+/// The visualization's parameters with their values, as JSON (text): an array of
+/// `{id, label, group, kind, value}`, `kind` one of `float` (with `min`, `max`),
+/// `int` (`min`, `max`), `bool`, `color` (value a `COLORREF`) or `choice` (with
+/// `names`, value an index).
+///
+/// # Safety
+/// As for [`wmpvis_text_ptr`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wmpvis_params(h: *mut Session) -> u32 {
+    let s = unsafe { session(h) };
+    let mut out = String::from("[");
+    for (i, p) in s.vis.params().iter().enumerate() {
+        let kind = match &p.kind {
+            params::Kind::Float { min, max } => format!("\"float\",\"min\":{min},\"max\":{max}"),
+            params::Kind::Int { min, max } => format!("\"int\",\"min\":{min},\"max\":{max}"),
+            params::Kind::Bool => "\"bool\"".into(),
+            params::Kind::Color => "\"color\"".into(),
+            params::Kind::Choice(names) => {
+                let names: Vec<String> = names.iter().map(|n| json_str(n)).collect();
+                format!("\"choice\",\"names\":[{}]", names.join(","))
+            }
+        };
+        let value = s.vis.param(i).filter(|v| v.is_finite()).unwrap_or(0.0);
+        if i > 0 {
+            out.push(',');
+        }
+        out += &format!(
+            "{{\"id\":{},\"label\":{},\"group\":{},\"kind\":{kind},\"value\":{value}}}",
+            json_str(&p.id),
+            json_str(&p.label),
+            json_str(&p.group)
+        );
+    }
+    out.push(']');
+    s.set_text(&out)
+}
+
+/// Sets parameter `i` of [`wmpvis_params`]'s list.
+///
+/// # Safety
+/// As for [`wmpvis_text_ptr`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wmpvis_set_param(h: *mut Session, i: u32, value: f64) -> bool {
+    let s = unsafe { session(h) };
+    s.vis.set_param(i as usize, value)
+}
+
+/// The parameters' values as text (`id=value` lines).
+///
+/// # Safety
+/// As for [`wmpvis_text_ptr`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wmpvis_params_save(h: *mut Session) -> u32 {
+    let s = unsafe { session(h) };
+    let text = params::save(s.vis.as_ref());
+    s.set_text(&text)
+}
+
+/// Sets the values in the `n` bytes written to [`wmpvis_text_in`], as
+/// [`wmpvis_params_save`] wrote them; returns how many were set.
+///
+/// # Safety
+/// As for [`wmpvis_text_ptr`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wmpvis_params_load(h: *mut Session, n: u32) -> u32 {
+    let s = unsafe { session(h) };
+    let text = String::from_utf8_lossy(&s.text[..(n as usize).min(s.text.len())]).into_owned();
+    params::load(s.vis.as_mut(), &text) as u32
 }
 
 /// # Safety
