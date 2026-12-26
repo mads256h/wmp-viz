@@ -17,6 +17,7 @@ pub mod debug;
 pub mod gdi;
 pub mod live;
 pub mod pace;
+pub mod params;
 pub mod plan;
 pub mod present;
 pub mod profile;
@@ -117,5 +118,20 @@ pub trait Visualization {
     /// CPU (recording off, or not in enhanced mode).
     fn take_script(&mut self) -> Option<record::Script> {
         None
+    }
+    /// The parameters a panel can edit (see [`params`]); empty if none. The list
+    /// can change after [`set_param`](Self::set_param) or a preset change.
+    fn params(&self) -> Vec<params::Param> {
+        Vec::new()
+    }
+    /// The value of parameter `index` of [`params`](Self::params).
+    fn param(&self, _index: usize) -> Option<f64> {
+        None
+    }
+    /// Sets parameter `index` (the value as [`params::Param::clamp`] leaves it);
+    /// it takes effect from the next render. Returns false, changing nothing, if
+    /// there is no such parameter.
+    fn set_param(&mut self, _index: usize, _value: f64) -> bool {
+        false
     }
 }

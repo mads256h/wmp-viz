@@ -7,6 +7,7 @@
 
 mod capture;
 mod gpu;
+mod panel;
 mod present;
 
 use std::num::NonZeroU32;
@@ -50,6 +51,8 @@ usage: wmpvis [options]
   --fps F           render rate (default 30)
   --unlocked        enhancement, in enhanced mode: render at the display's refresh rate (vsync)
                     with motion at the original's speed (docs/re/enhancements.md); key U
+  --panel           start with the parameter panel open (key O; GPU drawing only): edit the
+                    visualization's settings and save presets of your own
   --mic             capture the default input device instead of what is playing
   --device TEXT     capture the first input device whose name or id contains TEXT
   --list-devices    list input devices and exit
@@ -58,7 +61,7 @@ usage: wmpvis [options]
   --cpu-passes      enhanced mode's full-frame passes on the CPU even where the GPU can run them
   --verbose         print audio statistics once per second
 
-keys: V next visualization, P next preset, R next render size (Battery), E enhanced mode, U unlocked frame rate (enhanced), F / F11 / double click fullscreen, Esc leave fullscreen, Q quit";
+keys: V next visualization, P next preset, R next render size (Battery), E enhanced mode, U unlocked frame rate (enhanced), O parameter panel (GPU), F / F11 / double click fullscreen, Esc leave fullscreen, Q quit";
 
 /// The visualization `kind` as `catalog::Kind::create` makes it, Alchemy limited to
 /// the effects in `effects` (a bit mask of registry indices) if given.
@@ -95,6 +98,7 @@ struct Options {
     fps: f64,
     /// Smooth motion at the display's rate (applies in enhanced mode).
     unlocked: bool,
+    panel: bool,
     source: Source,
     verbose: bool,
     cpu_present: bool,
@@ -113,6 +117,7 @@ fn parse_args() -> Result<Option<Options>, String> {
         bass_bounce: false,
         fps: 30.0,
         unlocked: false,
+        panel: false,
         source: Source::Playback,
         verbose: false,
         cpu_present: false,
@@ -143,6 +148,7 @@ fn parse_args() -> Result<Option<Options>, String> {
             "--fps" => o.fps = value()?.parse().ok().filter(|f: &f64| *f > 0.0).ok_or("bad --fps")?,
             "--mic" => o.source = Source::DefaultInput,
             "--unlocked" => o.unlocked = true,
+            "--panel" => o.panel = true,
             "--verbose" => o.verbose = true,
             "--cpu-present" => o.cpu_present = true,
             "--cpu-passes" => o.cpu_passes = true,
@@ -211,6 +217,8 @@ struct App {
     clock_base: f64,
     /// Frames shown since then.
     shown: u32,
+    /// The parameter panel (O), on the GPU path.
+    panel: Option<panel::Panel>,
 }
 
 /// Frame times collected over a second: mean and worst.
@@ -287,6 +295,7 @@ impl App {
             clock_base: 0.0,
             stats_at: Instant::now(),
             shown: 0,
+            panel: None,
             options,
         }
     }
@@ -370,7 +379,10 @@ impl App {
             },
             Err(e) => format!("no audio: {e}"),
         };
-        let preset = self.vis.preset_names().get(self.vis.current_preset()).map(|p| format!(": {p}"));
+        let custom = self.panel.as_ref().and_then(|p| p.active.clone());
+        let preset = custom
+            .or_else(|| self.vis.preset_names().get(self.vis.current_preset()).map(|p| p.to_string()))
+            .map(|p| format!(": {p}"));
         let size = self.vis.resolutions().get(self.vis.resolution()).filter(|_| self.vis.resolutions().len() > 1);
         let size = size.map(|(w, h)| format!(" ({w}×{h})")).unwrap_or_default();
         let unlocked = if self.unlocked() { ", unlocked" } else { "" };
@@ -450,6 +462,9 @@ impl App {
         let i = Kind::ALL.iter().position(|&k| k == self.kind).unwrap_or(0);
         self.kind = Kind::ALL[(i + 1) % Kind::ALL.len()];
         self.vis = create(self.kind, time_seed(), self.options.effects, 0);
+        if let Some(p) = &mut self.panel {
+            p.active = None;
+        }
         self.vis.set_enhanced(self.options.enhanced);
         self.set_recording();
         self.pacer = None;
@@ -460,6 +475,9 @@ impl App {
         let n = self.vis.preset_names().len();
         // The next preset that can be selected (Battery's are not all ported).
         let cur = self.vis.current_preset();
+        if let Some(p) = &mut self.panel {
+            p.active = None;
+        }
         if (1..=n).any(|k| self.vis.select_preset((cur + k) % n)) {
             self.update_title();
         }
@@ -511,13 +529,34 @@ impl App {
         }
     }
 
+    /// The panel (O), on the GPU path; tells why not otherwise.
+    fn toggle_panel(&mut self) {
+        match (&mut self.panel, &self.gfx) {
+            (Some(p), Some(g)) => {
+                p.open = !p.open;
+                g.window.request_redraw();
+            }
+            _ => eprintln!("the parameter panel draws on the GPU only (not with --cpu-present or without a GPU)"),
+        }
+    }
+
     fn redraw(&mut self) {
+        let mut changed = false;
+        if let (Some(p), Some(g)) = (&mut self.panel, &self.gfx) {
+            let c = p.run(&g.window, self.vis.as_mut(), self.kind.id());
+            changed = c.preset;
+            if c.repaint || c.preset {
+                g.window.request_redraw();
+            }
+        }
         let Some(g) = &mut self.gfx else { return };
         let size = g.window.inner_size();
         let t0 = Instant::now();
         let zoom = if self.options.bass_bounce { self.vis.zoom_rect() } else { None };
         match &mut g.screen {
-            Screen::Gpu(gpu) => gpu.draw(self.vis.frame(), self.frame, (size.width, size.height), zoom),
+            Screen::Gpu(gpu) => {
+                gpu.draw(self.vis.frame(), self.frame, (size.width, size.height), zoom, self.panel.as_mut())
+            }
             Screen::Cpu { surface, scaler } => {
                 let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
                     return;
@@ -540,6 +579,9 @@ impl App {
             }
         }
         self.present_ms.add(t0);
+        if changed {
+            self.update_title();
+        }
     }
 }
 
@@ -568,6 +610,9 @@ impl ApplicationHandler for App {
                         Ok(()) => eprintln!("enhanced passes on the GPU (self-test passed)"),
                         Err(e) => eprintln!("enhanced passes on the CPU: {e}"),
                     }
+                    let mut p = panel::Panel::new(&window);
+                    p.open = self.options.panel;
+                    self.panel = Some(p);
                     self.gfx = Some(Gfx { window, screen: Screen::Gpu(Box::new(g)) });
                     self.set_recording();
                     self.apply_pace();
@@ -592,6 +637,23 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        // The panel first: what it takes (typing, clicks on it) goes no further.
+        let mut taken = false;
+        if let (Some(p), Some(g)) = (&mut self.panel, &self.gfx) {
+            let (consumed, repaint) = p.on_event(&g.window, &event);
+            taken = consumed
+                || match event {
+                    WindowEvent::KeyboardInput { .. } => p.wants_keyboard(),
+                    WindowEvent::MouseInput { .. } => p.pointer_over(),
+                    _ => false,
+                };
+            if repaint {
+                g.window.request_redraw();
+            }
+        }
+        if taken && matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. }) {
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::RedrawRequested => {
@@ -624,6 +686,7 @@ impl ApplicationHandler for App {
                     "r" => self.next_resolution(),
                     "e" => self.toggle_enhanced(),
                     "u" => self.toggle_unlocked(),
+                    "o" => self.toggle_panel(),
                     _ => {}
                 },
                 _ => {}

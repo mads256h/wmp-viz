@@ -141,8 +141,15 @@ impl Gpu {
     }
 
     /// Shows the frame of step `step` (`frame`, unless the step's passes ran here) in
-    /// the window, `zoom` the part shown.
-    pub fn draw(&mut self, frame: &Surface, step: u64, (w, h): (u32, u32), zoom: Option<[i32; 4]>) {
+    /// the window, `zoom` the part shown, and the parameter panel over it.
+    pub fn draw(
+        &mut self,
+        frame: &Surface,
+        step: u64,
+        (w, h): (u32, u32),
+        zoom: Option<[i32; 4]>,
+        panel: Option<&mut crate::panel::Panel>,
+    ) {
         if w == 0 || h == 0 {
             return;
         }
@@ -177,6 +184,9 @@ impl Gpu {
             self.uploaded = Some(step);
         }
         self.presenter.draw(&self.queue, &mut encoder, &view, &layout, false);
+        if let Some(p) = panel {
+            p.paint(&self.device, &self.queue, &mut encoder, &view, self.view_format, (w, h));
+        }
         self.queue.submit([encoder.finish()]);
         // Without polling, finished work is never noticed: the upload buffers would
         // not come back for reuse (a new one per frame).

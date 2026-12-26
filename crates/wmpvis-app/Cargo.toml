@@ -16,6 +16,10 @@ winit = "0.30"
 wgpu = "31"
 wmpvis-gpu = { path = "../wmpvis-gpu" }
 softbuffer = "0.4"
+# The parameter panel (O), drawn over the frame on the GPU path by our own renderer
+# (egui-wgpu follows another wgpu version).
+egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
+egui-winit = { version = "0.38", default-features = false, features = ["clipboard", "wayland", "x11"] }
 
 # Audio capture goes through cpal on every platform. Capturing what is playing
 # (loopback) needs: Linux, a PulseAudio server (or PipeWire's pipewire-pulse) for

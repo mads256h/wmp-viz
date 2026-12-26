@@ -60,6 +60,7 @@ class Pacer {
 
 import { createPresenter, layout } from "./present.js";
 import { check, gpuPresenter, initGpu, selftestCases } from "./gpu.js";
+import { applyCustom, createPanel, loadCustoms } from "./panel.js";
 
 const { instance } = await WebAssembly.instantiateStreaming(fetch("pkg/wmpvis.wasm"));
 const wasm = instance.exports;
@@ -71,6 +72,7 @@ const ui = {
   vis: $("vis"), preset: $("preset"), res: $("res"), enhanced: $("enhanced"), unlocked: $("unlocked"),
   file: $("file"), mic: $("mic"), share: $("share"), fullscreen: $("fullscreen"),
   scale: $("scale"), player: $("player"), source: $("source"), stats: $("stats"), hint: $("hint"), stage: $("stage"),
+  params: $("params"), panel: $("panel"),
 };
 
 const decoder = new TextDecoder();
@@ -80,8 +82,18 @@ const text = (len) => {
   const ptr = wasm.wmpvis_text_ptr(h);
   return decoder.decode(new Uint8Array(wasm.memory.buffer, ptr, len));
 };
+const encoder = new TextEncoder();
+// Text going in: written to the module's buffer; returns its length in bytes.
+const writeText = (s) => {
+  const bytes = encoder.encode(s);
+  const ptr = wasm.wmpvis_text_in(h, bytes.length);
+  new Uint8Array(wasm.memory.buffer, ptr, bytes.length).set(bytes);
+  return bytes.length;
+};
 
 const params = new URLSearchParams(location.search);
+// The parameter panel (panel.js), made once the controls below exist.
+let panel = null;
 let needsFrame = true;
 function saveParams() {
   history.replaceState(null, "", "?" + params.toString());
@@ -158,9 +170,25 @@ function fillSelect(select, count, name, current) {
   select.hidden = count < 2;
 }
 
+// The custom presets of the current visualization (panel.js), and the one applied
+// last (its name), until another preset is chosen.
+let activeCustom = null;
+const customs = () => loadCustoms().filter((c) => c.vis === kinds[Number(ui.vis.value)].id);
+
 function refreshOptions() {
   fillSelect(ui.preset, wasm.wmpvis_preset_count(h), (i) => text(wasm.wmpvis_preset_name(h, i)),
     wasm.wmpvis_current_preset(h));
+  const mine = customs();
+  if (mine.length) {
+    const group = document.createElement("optgroup");
+    group.label = "My presets";
+    mine.forEach((c, i) => group.append(new Option(c.name, "c" + i)));
+    ui.preset.append(group);
+    ui.preset.hidden = false;
+    const k = mine.findIndex((c) => c.name === activeCustom);
+    if (k >= 0) ui.preset.value = "c" + k;
+  }
+  panel?.changed();
   fillSelect(ui.res, wasm.wmpvis_resolution_count(h), (i) => text(wasm.wmpvis_resolution_name(h, i)),
     wasm.wmpvis_resolution(h));
   const on = ui.enhanced.checked, has = wasm.wmpvis_enhanced(h);
@@ -188,6 +216,7 @@ function setUnlocked(on) {
 }
 
 function setVis(k, preset = 0) {
+  activeCustom = null;
   const seed = Number(params.get("seed") ?? (Date.now() / 1000) >>> 0); // the original seeds with time(NULL)
   wasm.wmpvis_set_vis(h, k, seed, preset);
   renderSize = [0, 0];
@@ -202,6 +231,7 @@ function setVis(k, preset = 0) {
 }
 
 function setPreset(i) {
+  activeCustom = null;
   if (wasm.wmpvis_select_preset(h, i)) {
     params.set("preset", i);
     saveParams();
@@ -227,8 +257,39 @@ function setEnhanced(on) {
   refreshOptions();
 }
 
+panel = createPanel(ui.panel, {
+  wasm, h, text,
+  visId: () => kinds[Number(ui.vis.value)].id,
+  activeCustom: () => activeCustom,
+  onPresetsChanged(name) {
+    activeCustom = name;
+    refreshOptions();
+  },
+  // The preset as it comes (a custom one: its values again).
+  onReset() {
+    const c = customs().find((c) => c.name === activeCustom);
+    if (c) applyCustom(wasm, h, writeText, c);
+    else wasm.wmpvis_select_preset(h, wasm.wmpvis_current_preset(h));
+  },
+});
+ui.params.onclick = () => panel.toggle();
+
 ui.vis.onchange = () => setVis(Number(ui.vis.value));
-ui.preset.onchange = () => setPreset(Number(ui.preset.value));
+// A custom preset: its base preset, then its values.
+function setCustom(c) {
+  if (applyCustom(wasm, h, writeText, c)) {
+    activeCustom = c.name;
+    params.set("preset", c.base);
+    saveParams();
+  }
+  refreshOptions();
+}
+
+ui.preset.onchange = () => {
+  const v = ui.preset.value;
+  if (v.startsWith("c")) setCustom(customs()[Number(v.slice(1))]);
+  else setPreset(Number(v));
+};
 ui.res.onchange = () => setResolution(Number(ui.res.value));
 ui.enhanced.onchange = () => setEnhanced(ui.enhanced.checked);
 ui.unlocked.onchange = () => setUnlocked(ui.unlocked.checked);
@@ -296,7 +357,8 @@ function toggleFullscreen() {
   else ui.stage.requestFullscreen();
 }
 ui.fullscreen.onclick = toggleFullscreen;
-ui.stage.ondblclick = toggleFullscreen;
+// Not from the parameter panel (its controls take double clicks).
+ui.stage.ondblclick = (e) => !ui.panel.contains(e.target) && toggleFullscreen();
 
 // --- Audio ---------------------------------------------------------------------------
 
@@ -418,9 +480,10 @@ function feedAudio() {
 
 // --- Keys (as in the desktop app) ----------------------------------------------------
 
+// The next of a select's options (the stock presets only: after a custom one, the first).
 const cycle = (select) => {
-  const n = select.options.length;
-  return n ? (Number(select.value) + 1) % n : 0;
+  const n = [...select.options].filter((o) => !o.value.startsWith("c")).length;
+  return n && !select.value.startsWith("c") ? (Number(select.value) + 1) % n : 0;
 };
 addEventListener("keydown", (e) => {
   if (e.ctrlKey || e.metaKey || e.altKey || e.target instanceof HTMLInputElement && e.target.type !== "checkbox") return;
@@ -431,6 +494,7 @@ addEventListener("keydown", (e) => {
     case "e": setEnhanced(!ui.enhanced.checked); break;
     case "u": if (ui.enhanced.checked) setUnlocked(!ui.unlocked.checked); break;
     case "f": toggleFullscreen(); break;
+    case "o": panel.toggle(); break;
     default: return;
   }
   e.preventDefault();
