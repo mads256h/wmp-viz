@@ -99,6 +99,11 @@ jobs:
         run: >
           sudo apt-get update && sudo apt-get install -y --no-install-recommends
           libasound2-dev pkg-config mesa-vulkan-drivers libvulkan1
+      # Windows' adapter is WARP (DirectX 12 on the CPU). The GPU pass tests first,
+      # alone and printing as they go, so a crash in the driver names its test.
+      - name: GPU pass tests (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --release --locked -p wmpvis-gpu --test passes -- --nocapture --test-threads=1
       - run: cargo test --release --locked --workspace
         env:
           # Linux has lavapipe, so the GPU test must run there, not skip.
