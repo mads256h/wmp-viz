@@ -1,0 +1,30 @@
+# Weekly update pull requests: the Cargo lock (and versions in the manifests), the
+# flake's inputs (flake.lock), and the actions the workflows use. Minor and patch
+# updates come grouped, one pull request an ecosystem; a major version comes alone,
+# as it may need code changes (wgpu, egui). CI checks each pull request: the
+# reference comparisons and the GPU tests decide whether a bump changed pixels.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        update-types: [minor, patch]
+
+  - package-ecosystem: nix
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      flake:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        update-types: [minor, patch]
