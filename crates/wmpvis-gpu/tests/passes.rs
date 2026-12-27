@@ -26,7 +26,7 @@ fn gpu()
 #[test]
 fn every_preset_matches_the_cpu() {
     let Some((_turn, device, queue, info)) = gpu() else {
-        assert!(std::env::var_os("WMPVIS_REQUIRE_GPU").is_none(), "no adapter with compute shaders");
+        assert!(std::env::var_os("WMPVIS_REQUIRE_GPU").is_none_or(|v| v.is_empty()), "no adapter with compute shaders");
         eprintln!("skipped: no adapter with compute shaders");
         return;
     };
@@ -62,7 +62,7 @@ fn selftest_passes() {
 fn colour_blurs_match_the_cpu() {
     use wmpvis_core::record::{Finish, Pass, Script, apply16, cwrite, op};
     let Some((_turn, device, queue, _)) = gpu() else {
-        assert!(std::env::var_os("WMPVIS_REQUIRE_GPU").is_none(), "no adapter with compute shaders");
+        assert!(std::env::var_os("WMPVIS_REQUIRE_GPU").is_none_or(|v| v.is_empty()), "no adapter with compute shaders");
         return;
     };
     let mut state = 11u32;
@@ -122,7 +122,7 @@ fn colour_remap_matches_the_cpu() {
     use std::sync::Arc;
     use wmpvis_core::record::{Pass, Script, apply16, cwrite, op};
     let Some((_turn, device, queue, _)) = gpu() else {
-        assert!(std::env::var_os("WMPVIS_REQUIRE_GPU").is_none(), "no adapter with compute shaders");
+        assert!(std::env::var_os("WMPVIS_REQUIRE_GPU").is_none_or(|v| v.is_empty()), "no adapter with compute shaders");
         return;
     };
     let mut state = 5u32;
@@ -176,7 +176,7 @@ fn colour_remap_matches_the_cpu() {
 fn colour_writes_match_the_cpu() {
     use wmpvis_core::record::{Pass, Script, apply16, cwrite, op};
     let Some((_turn, device, queue, _)) = gpu() else {
-        assert!(std::env::var_os("WMPVIS_REQUIRE_GPU").is_none(), "no adapter with compute shaders");
+        assert!(std::env::var_os("WMPVIS_REQUIRE_GPU").is_none_or(|v| v.is_empty()), "no adapter with compute shaders");
         return;
     };
     let mut state = 9u32;
