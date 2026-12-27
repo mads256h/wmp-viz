@@ -76,7 +76,7 @@ jobs:
         shell: bash
         run: cp LICENSE dist/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wmpvis-${{ matrix.name }}
           path: dist/
@@ -169,7 +169,7 @@ jobs:
             test -f "dist/$f" || { echo "::error::the page imports $f, which is not in dist/"; exit 1; }
           done
           ls dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wmpvis-web
           path: dist/
@@ -210,7 +210,7 @@ jobs:
         run: |
           mkdir -p dist
           cp build/harness/*.exe harness/*.sh harness/*.py harness/README.md LICENSE dist/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wmpvis-harness
           path: dist/
