@@ -48,7 +48,7 @@ What this says:
   threads change nothing for them. Spikes and Bars likewise.
 - **The spikes are map rebuilds**: a new movement or warp builds the original's map and upsamples it to native
   size (`hires::upsample`) inside one frame: 100–200 ms.
-- **The browser has one thread**, so Alchemy and Plenoptic cost 4–5× more there.
+- **The browser has one thread**, so Alchemy and Plenoptic cost 4–5× more there (until phase 5).
 - **So the GPU is the main path everywhere,** natively too: no CPU tuning gets 3.7 M pixels through several
   passes 144 times a second on a laptop core. The CPU work (phase 1) is the fallback, and removes the spikes.
 
@@ -358,10 +358,47 @@ The page at 1080p (1920×1048 stage) in headless Chromium on the RTX 4070 with C
 The worst frames are map builds and loud drawing, as natively. The wasm grew from 556 to 613 KB (planner,
 shaders, the synthetic signal for the self-test); wgpu is not in it.
 
-**5. The browser's CPU fallback.** ⏸ Skipped for now: rendering the same frames more often adds nothing.
-- wasm threads need cross-origin isolation: GitHub Pages can't send COOP/COEP headers, but a service worker
-  can add them. Then the phase 1 bands run on web workers.
-- Plus the render-scale control that exists today.
+**5. The browser's CPU fallback.** ✅ Done: the page spreads the CPU's work over threads like the native
+build, wherever it may share memory with workers.
+- **Two builds.** `web/build.sh` makes `pkg/wmpvis.wasm` (one thread, as before) and `pkg/wmpvis-mt.wasm`:
+  the same crate for `wasm32-wasip1-threads`, stable Rust's wasm target with threads (the flake's toolchain
+  comes from rust-overlay, since nixpkgs' rustc lacks its std; `--cfg wmpvis_threads`, set in
+  `.cargo/config.toml`, turns the pool on). `web/wasm.js` loads the threaded one when the page is
+  cross-origin isolated, else the other; `threads=N` in the URL sets the count (default: the browser's
+  `hardwareConcurrency`, up to 12), `threads=1` forces the single-threaded build.
+- **Isolation.** GitHub Pages cannot send COOP/COEP, so a service worker (`web/sw.js`) adds them to every
+  response; the page registers it and reloads once, the first time.
+- **Threads.** The threaded build is a WASI module: `web/wasm.js` gives it the few WASI functions it
+  imports and `wasi.thread-spawn`, which starts a web worker (`web/thread.js`) on the same shared memory.
+  `wmpvis_core::par` is now where all threading lives: natively `std::thread::scope` as before; in the
+  threaded wasm, helpers started once that park until a job is published (a ticket of generation, count
+  and next index, claimed by compare-and-swap). The browser's main thread may not block (a wait traps
+  there), so it takes part in each job and then spins until the helpers are done, and nothing in the
+  threaded work takes a sleeping lock: `on_threads`' queue became an atomic index, the paint scratch pools
+  `par::Spin`, and the threaded build's allocator spins around the C runtime's `malloc`. A helper that
+  traps says so in the shared memory, so the main thread panics instead of spinning forever.
+- **Exactness.** The results never depended on the number of threads (the goldens with 1, 3, 7 and 12),
+  and native output is unchanged (goldens, all 182 captures). `web/perf.py --threads-check` renders every
+  preset of every visualization, enhanced, at odd sizes and with smooth steps, with 1, 3 and the default
+  number of threads: identical. The page checks (`--check`, `--gpu-check`) now run on the threaded build.
+  CI runs all of them.
+
+The page at 1080p (1920×1048 stage), CPU passes (`gpu=0`), unthrottled, on the 32-thread desktop
+(`web/perf.py --gpu 0 --threads N`; render ms a frame):
+
+| | 1 thread | 4 threads | 12 threads |
+|---|---|---|---|
+| Battery | 14.7 | 6.7 | 5.9 |
+| Ambience | 15.0 | 4.7 | 3.4 |
+| Plenoptic | 38.0 (26 fps) | 11.6 | 7.4 |
+| Alchemy | 47.7 (21 fps) | 13.1 | 7.0 |
+
+All of them now hold 30 fps from 4 threads. The WebGPU path's CPU part (recording, drawing shapes)
+gains too: with Chrome's CPU throttled 6×, Plenoptic 14.2 → 4.4 ms and Alchemy 1.9 → 1.2 ms a frame (12
+threads; its worst frames 27.5 → 14.0 and 20.3 → 4.6 ms). Chrome's throttling may not slow workers as it
+does the main thread, so throttled threaded numbers flatter; the unthrottled table is the fair comparison.
+The threaded module is 819 KB against 716 KB; a page loads one of them. The render-scale control (Auto)
+stays for machines that are still too slow.
 
 **6. Frame-rate-independent motion in enhanced mode.** ✅ Done: the *unlocked* switch (app `--unlocked`, key
 U; page checkbox, `unlocked=1`), separate from enhanced and only in effect with it, renders at the display's
@@ -380,7 +417,7 @@ shown rate measured, 0–3 renders per shown frame, stalls dropped). Checks:
 | | native 1440p | browser 1440p |
 |---|---|---|
 | Original mode, any | ~1–3 ms CPU + GPU present: 144 fps | same |
-| Enhanced after phase 1 (CPU fallback) | ~15–25 ms: about 50 fps | unchanged (one thread) |
+| Enhanced after phase 1 (CPU fallback) | ~15–25 ms: about 50 fps | the same after phase 5 (threads) |
 | Enhanced after phase 4 | ~3–5 ms CPU geometry + ~3 ms GPU: 144 fps | same, via WebGPU |
 
 Geometry-heavy presets (Alchemy's many-point effects, Plenoptic's particle presets) are the ones to watch:

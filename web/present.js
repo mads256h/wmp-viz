@@ -148,7 +148,9 @@ function cpuPresenter(canvas, wasm, h) {
         canvas.height = hh;
       }
       canvas.classList.toggle("smooth", !!smooth);
-      ctx.putImageData(new ImageData(new Uint8ClampedArray(wasm.memory.buffer, ptr, w * hh * 4), w, hh), 0, 0);
+      const px = new Uint8ClampedArray(wasm.memory.buffer, ptr, w * hh * 4);
+      // ImageData refuses the threaded build's shared memory: a copy there.
+      ctx.putImageData(new ImageData(px.buffer instanceof ArrayBuffer ? px : px.slice(), w, hh), 0, 0);
     },
     read: null,
   };

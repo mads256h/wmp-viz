@@ -2,3 +2,13 @@
 # modes' blurs and warps vectorise, about twice as fast.
 [target.wasm32-unknown-unknown]
 rustflags = ["-C", "target-feature=+simd128"]
+
+# The page's threaded build (web/build.sh): the same, with shared memory and threads.
+# `wmpvis_threads` turns on wmpvis_core::par's helper threads (the target has atomics,
+# but rustc does not offer `target_feature = "atomics"` to test).
+[target.wasm32-wasip1-threads]
+# Its shared memory: 32 MiB at first, at most 1 GiB (web/wasm.js makes it so).
+rustflags = [
+  "-C", "target-feature=+simd128", "--cfg", "wmpvis_threads",
+  "-C", "link-arg=--initial-memory=33554432", "-C", "link-arg=--max-memory=1073741824",
+]

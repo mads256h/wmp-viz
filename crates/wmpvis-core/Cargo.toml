@@ -11,3 +11,7 @@ publish.workspace = true
 [features]
 # Stage timers (wmpvis_core::profile), for visbench.
 profile = []
+
+[lints.rust]
+# Set for the page's threaded build (.cargo/config.toml).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(wmpvis_threads)"] }

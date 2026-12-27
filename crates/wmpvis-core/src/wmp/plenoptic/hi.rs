@@ -24,7 +24,7 @@
 
 use super::Audio;
 use super::particles::Particles;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::raster;
 use crate::record::{Bars, Painter, Pass, Recorder, Scratch, Sprites, cwrite, op, paint_now};
@@ -63,7 +63,7 @@ pub(super) struct HiCanvas {
     /// Recording for the GPU (`record`): the canvases stay empty.
     pub rec: Option<Recorder>,
     /// The painters' scratch, drawing now.
-    pool: Mutex<Vec<Scratch>>,
+    pool: crate::par::Spin<Vec<Scratch>>,
     /// The sprites' brightness by distance (`record::Sprites::lut`).
     cone: Option<Arc<Vec<u32>>>,
     /// Smooth motion's step (1: a whole frame a render).
@@ -91,7 +91,7 @@ impl HiCanvas {
             s1: vec![[0; 4]; n],
             passes: Self::blurs(hi, step),
             rec,
-            pool: Mutex::default(),
+            pool: Default::default(),
             cone: None,
             step,
         }

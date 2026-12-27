@@ -17,6 +17,7 @@ pub mod debug;
 pub mod gdi;
 pub mod live;
 pub mod pace;
+pub mod par;
 pub mod params;
 pub mod plan;
 pub mod present;

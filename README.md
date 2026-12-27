@@ -116,7 +116,7 @@ in the app, the browser's storage on the page). The defaults are the original's.
 ## Download
 
 - **Browser:** [madsmogensen.dk/wmp-viz](https://madsmogensen.dk/wmp-viz/) (with WebGPU where the
-  browser has it; otherwise WebGL 2 and the CPU).
+  browser has it; otherwise WebGL 2 and the CPU, on all its cores).
 - **Desktop app:** every CI run builds `wmpvis` for Linux (x86-64), Windows (x86-64) and macOS
   (universal) — see the artifacts of the latest successful
   [Build](https://github.com/mads256h/wmp-viz/actions/workflows/build.yml) run on `master`.

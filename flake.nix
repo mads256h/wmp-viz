@@ -7,6 +7,12 @@
       url = "github:Fractal-Tess/rea-flake";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # Stable Rust with the wasm32-wasip1-threads std (the page's threaded build),
+    # which nixpkgs' rustc does not ship.
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -14,13 +20,40 @@
       self,
       nixpkgs,
       rea-flake,
+      rust-overlay,
     }:
     let
       systems = [
         "x86_64-linux"
         "aarch64-linux"
       ];
-      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      forAllSystems =
+        f:
+        nixpkgs.lib.genAttrs systems (
+          system:
+          f (
+            import nixpkgs {
+              inherit system;
+              overlays = [ rust-overlay.overlays.default ];
+            }
+          )
+        );
+      # The Rust port: stable, with the std of the page's two wasm builds
+      # (wasm32-unknown-unknown; wasm32-wasip1-threads for the threaded one).
+      rustToolchain =
+        pkgs:
+        pkgs.rust-bin.stable.latest.default.override {
+          extensions = [
+            "rust-src"
+            "rust-analyzer"
+            "clippy"
+            "rustfmt"
+          ];
+          targets = [
+            "wasm32-unknown-unknown"
+            "wasm32-wasip1-threads"
+          ];
+        };
       # Loaded with dlopen by winit (the desktop app's window): Wayland first, X11 as fallback;
       # and by wgpu (its GPU presentation): the Vulkan loader, or OpenGL/EGL.
       appRuntimeLibs =
@@ -46,13 +79,7 @@
             pkgs.python3
             # i686-w64-mingw32-gcc, for the reference harness that loads the original DLLs
             pkgs.pkgsCross.mingw-msvcrt-i686.buildPackages.gcc
-            # The Rust port. nixpkgs' rustc ships the wasm32-unknown-unknown std;
-            # lld links it.
-            pkgs.rustc
-            pkgs.cargo
-            pkgs.clippy
-            pkgs.rustfmt
-            pkgs.rust-analyzer
+            (rustToolchain pkgs)
             pkgs.lld
             # The desktop app (crates/wmpvis-app): cpal always builds its ALSA backend.
             pkgs.pkg-config

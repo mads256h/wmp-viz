@@ -293,17 +293,17 @@ impl Scratch {
 
 /// Runs `p` on `pic` (`w` wide) now, by bands of rows on threads; `pool` keeps the
 /// bands' scratch from call to call.
-pub(crate) fn paint_now(pic: &mut [[u16; 4]], w: usize, p: &Painter, pool: &std::sync::Mutex<Vec<Scratch>>) {
+pub(crate) fn paint_now(pic: &mut [[u16; 4]], w: usize, p: &Painter, pool: &crate::par::Spin<Vec<Scratch>>) {
     crate::wmp::hires::par_bands(pic, w, |y0, band| {
         let y1 = y0 + band.len() / w;
-        let mut s = pool.lock().expect("pool").pop().unwrap_or_default();
+        let mut s = pool.with(|v| v.pop()).unwrap_or_default();
         s.writes.clear();
         p((y0 as i32, y1 as i32), &mut s);
         let base = y0 * w;
         for &v in &s.writes {
             apply16(&mut band[v[0] as usize - base], v);
         }
-        pool.lock().expect("pool").push(s);
+        pool.with(|v| v.push(s));
     });
 }
 
@@ -455,20 +455,7 @@ fn bands(h: i32) -> (usize, usize) {
 
 /// `f` on each of `items` (with its index), on `t` threads taking them in turn.
 fn on_threads<T: Send>(t: usize, items: &mut [T], f: impl Fn(usize, &mut T) + Sync) {
-    if t <= 1 {
-        return items.iter_mut().enumerate().for_each(|(k, v)| f(k, v));
-    }
-    let queue = std::sync::Mutex::new(items.iter_mut().enumerate());
-    std::thread::scope(|s| {
-        for _ in 0..t {
-            s.spawn(|| {
-                loop {
-                    let Some((k, v)) = queue.lock().expect("queue").next() else { break };
-                    f(k, v);
-                }
-            });
-        }
-    });
+    crate::par::each(items, t, f)
 }
 
 /// One band's colour writes and the sort's scratch.

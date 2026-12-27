@@ -600,8 +600,8 @@ impl Bars {
             // Columns 1..1023 of the original's 1024, spread across the width, as
             // round dots of the original's size.
             let k = self.scale();
-            for i in 1..1024 {
-                let v = levels.waveform[0][i] as i32 - 128;
+            for (i, &s) in levels.waveform[0].iter().enumerate().skip(1) {
+                let v = s as i32 - 128;
                 let y = (v as f64 / 128.0 * (h - 1) as f64 + h as f64 / 2.0).clamp(0.0, h as f64 - 1.0) + 0.5;
                 raster::disc(dib, (i as f64 + 0.5) * w as f64 / 1024.0, y, k, color);
             }
