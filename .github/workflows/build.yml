@@ -7,10 +7,13 @@
 # any branch the github-pages environment allows when the workflow is run by hand.
 # The tests run on every platform in their own job, so a failing test doesn't hold
 # back the artifacts.
+# It runs on pushes to master and on pull requests (any branch; a pull request's
+# branch is checked there, not again for its pushes), or by hand.
 name: Build
 
 on:
   push:
+    branches: [master]
   pull_request:
   workflow_dispatch:
 
