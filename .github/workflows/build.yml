@@ -104,6 +104,8 @@ jobs:
       - name: GPU pass tests (Windows)
         if: runner.os == 'Windows'
         run: cargo test --release --locked -p wmpvis-gpu --test passes -- --nocapture --test-threads=1
+        env:
+          WMPVIS_GPU_TRACE: 1
       - run: cargo test --release --locked --workspace
         env:
           # Linux has lavapipe, so the GPU test must run there, not skip.

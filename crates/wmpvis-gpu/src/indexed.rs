@@ -75,6 +75,11 @@ impl Indexed {
         r
     }
 
+    /// The commands the last [`run`](Self::run) (or colouring) replayed.
+    pub fn last_plan(&self) -> &Plan {
+        &self.plan
+    }
+
     /// Colours the picture into `presenter`'s frame (as the last script presented
     /// it); false if there is nothing to show yet.
     pub fn colour(
