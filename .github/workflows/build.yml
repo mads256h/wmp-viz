@@ -156,10 +156,16 @@ jobs:
           python3 -u web/perf.py --check
           python3 -u web/perf.py --check --gpu 0
           python3 -u web/perf.py --gpu-check --frames 60
+      # Every module, and a check that each file a module imports is there (the
+      # page checks above load web/ itself, so they would not see one left out).
       - name: Collect the page
         run: |
           mkdir -p dist
-          cp -r web/index.html web/main.js web/present.js web/capture.js web/pkg LICENSE dist/
+          cp -r web/index.html web/*.js web/pkg LICENSE dist/
+          for f in $(grep -ho 'src="[^"]*"\|from "\./[^"]*"\|import("\./[^"]*")' dist/*.html dist/*.js | grep -o '"[^"]*"' | tr -d '"' | sed 's|^\./||' | sort -u); do
+            test -f "dist/$f" || { echo "::error::the page imports $f, which is not in dist/"; exit 1; }
+          done
+          ls dist
       - uses: actions/upload-artifact@v4
         with:
           name: wmpvis-web
