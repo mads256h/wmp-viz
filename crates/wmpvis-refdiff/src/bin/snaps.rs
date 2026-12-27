@@ -1,10 +1,13 @@
 //! Saves enhanced-mode frames of every visualization and preset, for comparing two
 //! versions of the port by eye (e.g. before and after a change to enhanced output):
 //!
-//!     snaps DIR [WxH] [--frames 120,300] [--vis ID]
+//!     snaps DIR [WxH] [--frames 120,300] [--vis ID] [--preset P] [--original]
 //!
 //! Each preset starts fresh (seed 7) and is fed `wmpvis_core::synth`; frames are
-//! written as `DIR/ID-pP-fF.ppm`.
+//! written as `DIR/ID-pP-fF.ppm`. `--original` renders the original instead, in a
+//! window of that size: the frame is the visualization's own picture (Battery's,
+//! Ambience's, Plenoptic's and Alchemy's are their internal size), as the DLL drew
+//! it. The README's screenshots come from here (`docs/screenshots/make.sh`).
 
 use std::io::Write;
 use std::path::Path;
@@ -17,6 +20,8 @@ fn main() -> Result<(), String> {
     let (mut w, mut h) = (960usize, 540usize);
     let mut frames = vec![120usize, 300];
     let mut only = None;
+    let mut preset = None;
+    let mut original = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--frames" => {
@@ -28,6 +33,8 @@ fn main() -> Result<(), String> {
                     .collect::<Result<_, _>>()?
             }
             "--vis" => only = Some(args.next().ok_or("--vis ID")?),
+            "--preset" => preset = Some(args.next().and_then(|v| v.parse::<usize>().ok()).ok_or("--preset N")?),
+            "--original" => original = true,
             s if s.contains('x') && s.split('x').all(|v| v.parse::<usize>().is_ok()) => {
                 let v: Vec<usize> = s.split('x').map(|v| v.parse().unwrap()).collect();
                 (w, h) = (v[0], v[1]);
@@ -35,7 +42,7 @@ fn main() -> Result<(), String> {
             s => dir = Some(s.to_string()),
         }
     }
-    let dir = dir.ok_or("usage: snaps DIR [WxH] [--frames 120,300] [--vis ID]")?;
+    let dir = dir.ok_or("usage: snaps DIR [WxH] [--frames 120,300] [--vis ID] [--preset P] [--original]")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let last = frames.iter().copied().max().unwrap_or(0);
     let levels = synth::levels(last + 1);
@@ -45,8 +52,11 @@ fn main() -> Result<(), String> {
         }
         let presets = kind.create(7, 0).preset_names().len().max(1);
         for p in 0..presets {
+            if preset.is_some_and(|q| q != p) {
+                continue;
+            }
             let mut v = kind.create(7, p);
-            if !v.set_enhanced(true) {
+            if !original && !v.set_enhanced(true) {
                 break;
             }
             v.resize(w, h);
