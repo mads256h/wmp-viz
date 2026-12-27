@@ -153,6 +153,14 @@ CHECK_SIZES = [(1397, 1100), (1000, 319), (1000, 320), (1000, 321), (1000, 347),
                (1920, 1080), (300, 600)]
 
 
+# With --gpu 0, the page as in a browser without WebGPU (Firefox): none of its
+# globals, so a script that touches one fails the check.
+NO_WEBGPU = """
+for (const k of Object.getOwnPropertyNames(globalThis)) if (/^GPU/.test(k)) delete globalThis[k];
+Object.defineProperty(Navigator.prototype, "gpu", { get: () => undefined });
+"""
+
+
 def check(kinds, gpu):
     httpd = serve()
     port = httpd.server_address[1]
@@ -160,16 +168,26 @@ def check(kinds, gpu):
     want = "webgpu" if gpu != "0" else "webgl2"
     with sync_playwright() as p:
         browser = launch(p, "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream")
+        ctx = browser.new_context()
+        if gpu == "0":
+            ctx.add_init_script(NO_WEBGPU)
         for vis in kinds:
             for enhanced in ("", "&enhanced=1&scale=1", "&enhanced=1&scale=0.5"):
                 for w, h in CHECK_SIZES:
-                    page = browser.new_page(viewport={"width": w, "height": h})
+                    page = ctx.new_page()
+                    page.set_viewport_size({"width": w, "height": h})
+                    errors = []
+                    page.on("pageerror", lambda e: errors.append(str(e)))
                     page.goto(f"http://127.0.0.1:{port}/?vis={vis}{enhanced}&source=mic&seed=7&gpu={gpu}&selftest=0")
                     page.wait_for_function("window.wmpvisPerf && window.wmpvisGpu", timeout=120000)
                     page.wait_for_timeout(500)
                     r = page.evaluate("window.wmpvisCheck()")
                     page.close()
                     mode = enhanced.replace("&", " ").strip() or "original"
+                    if errors:
+                        print(f"{vis} {mode} {w}x{h}: page errors: {errors}")
+                        failed += 1
+                        continue
                     if r.get("presenter") != want:
                         print(f"{vis} {mode} {w}x{h}: no {want} ({r})")
                         failed += 1

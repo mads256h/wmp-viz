@@ -5,8 +5,8 @@
 // Gpu::encode in crates/wmpvis-web); this replays them. The shaders come from the
 // module too (wmpvis_shader), so the two sides cannot drift apart. Before a page
 // uses its GPU, `check` runs a few presets on both and compares the frames.
-
-const STORAGE = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
+// Nothing here may touch WebGPU's globals (GPUBufferUsage, ...) when the module
+// loads: browsers without WebGPU (Firefox, LibreWolf) do not define them.
 
 // The device, its compute pipelines and the presenting shader; null without WebGPU
 // (or one that cannot run the passes).
@@ -80,7 +80,10 @@ export function runner(gpu, wasm, h) {
         switch (w[i]) {
           case 1: {
             bufs.get(w[i + 1])?.destroy();
-            bufs.set(w[i + 1], device.createBuffer({ size: Math.max(16, w[i + 2]), usage: STORAGE }));
+            bufs.set(w[i + 1], device.createBuffer({
+              size: Math.max(16, w[i + 2]),
+              usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+            }));
             i += 3;
             break;
           }
