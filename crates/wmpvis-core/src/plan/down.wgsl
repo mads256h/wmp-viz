@@ -22,6 +22,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     let y = y0 + i32(lid.y);
     let ring = 4 + 2 * r + 1;
     var acc = 1677722u;
+    // The barrier outside any branch (see across.wgsl).
     if r <= R {
         let n = (8 + 2 * r) * 32;
         for (var t = i32(li); t < n; t += 256) {
@@ -30,7 +31,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
                 tile[t] = tmp[edge(y0 - r + t / 32, h, wrap) * w + tx];
             }
         }
-        workgroupBarrier();
+    }
+    workgroupBarrier();
+    if r <= R {
         if x >= w || y >= h {
             return;
         }
