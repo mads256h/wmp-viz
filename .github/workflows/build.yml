@@ -99,17 +99,11 @@ jobs:
         run: >
           sudo apt-get update && sudo apt-get install -y --no-install-recommends
           libasound2-dev pkg-config mesa-vulkan-drivers libvulkan1
-      # Windows' adapter is WARP (DirectX 12 on the CPU). The GPU pass tests first,
-      # alone and printing as they go, so a crash in the driver names its test.
-      - name: GPU pass tests (Windows)
-        if: runner.os == 'Windows'
-        run: cargo test --release --locked -p wmpvis-gpu --test passes -- --nocapture --test-threads=1
-        env:
-          WMPVIS_GPU_TRACE: 1
       - run: cargo test --release --locked --workspace
         env:
-          # Linux has lavapipe, so the GPU test must run there, not skip.
-          WMPVIS_REQUIRE_GPU: ${{ runner.os == 'Linux' && '1' || '' }}
+          # Linux has lavapipe and Windows WARP, so the GPU tests must run there,
+          # not skip.
+          WMPVIS_REQUIRE_GPU: ${{ runner.os != 'macOS' && '1' || '' }}
 
   # Render timings on a GitHub runner: a few server vCPUs, much slower per core than a
   # desktop, so closer to an ordinary machine (docs/optimization-plan.md). In the job
