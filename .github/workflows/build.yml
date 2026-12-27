@@ -174,7 +174,7 @@ jobs:
           name: wmpvis-web
           path: dist/
           if-no-files-found: error
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: dist/
 
