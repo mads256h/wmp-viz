@@ -146,6 +146,10 @@ const gpuReady = (async () => {
       }
     }
   }
+  if (!gpuPasses) {
+    console.warn(`CPU fallback: enhanced mode's passes run on the CPU (one thread, slower; the frames are the same), ` +
+      `frames shown with ${presenter.kind}. Why: ${gpuNote}.`);
+  }
   window.wmpvisGpu = { note: gpuNote, presenter: presenter.kind, passes: gpuPasses, errors: gpu?.errors };
 })();
 // For web/perf.py --gpu-check: cases of {vis, preset, w, h, frames, every}, run on
