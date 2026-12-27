@@ -53,27 +53,21 @@ pub fn compare(
     }
     let mut ix = Indexed::new(device);
     let mut compared = 0;
-    // WMPVIS_GPU_TRACE: each frame's commands, then a wait for the device, so a
-    // crash in the driver is after the last frame printed.
+    // WMPVIS_GPU_TRACE: each command printed and run alone (Indexed::set_trace),
+    // so a crash in the driver is after the last line printed.
     let trace = std::env::var_os("WMPVIS_GPU_TRACE").is_some();
+    if trace {
+        ix.set_trace(queue.clone());
+    }
     for (f, tl) in levels.iter().enumerate() {
         cpu.render(tl);
         gpu.render(tl);
         let script = gpu.take_script().ok_or("not recording (enhanced mode off?)")?;
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("check") });
-        ix.run(device, &mut encoder, &script).map_err(|e| format!("frame {f}: {e}"))?;
         if trace {
             eprintln!("frame {f}:");
-            for cmd in &ix.last_plan().cmds {
-                match cmd {
-                    wmpvis_core::plan::Cmd::Upload { id, map } => eprintln!("  upload map {id} ({} pairs)", map.len()),
-                    wmpvis_core::plan::Cmd::Dispatch { pipe, binds, groups } => {
-                        eprintln!("  {} {groups:?} {binds:?}", pipe.name())
-                    }
-                    other => eprintln!("  {other:?}"),
-                }
-            }
         }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("check") });
+        ix.run(device, &mut encoder, &script).map_err(|e| format!("frame {f}: {e}"))?;
         queue.submit([encoder.finish()]);
         if trace {
             device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");

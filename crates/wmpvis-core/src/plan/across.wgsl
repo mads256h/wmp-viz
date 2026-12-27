@@ -18,11 +18,15 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let x0 = i32(wg.x) * 256;
     let x = x0 + i32(lid);
     let row = y * w;
+    // The barrier outside any branch (every invocation reaches it), which
+    // Direct3D requires: WARP crashes on one inside `if r <= R`.
     if r <= R {
         for (var t = i32(lid); t < 256 + 2 * r; t += 256) {
             tile[t] = src[row + edge(x0 - r + t, w, wrap)];
         }
-        workgroupBarrier();
+    }
+    workgroupBarrier();
+    if r <= R {
         if x >= w {
             return;
         }

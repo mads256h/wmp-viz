@@ -18,6 +18,7 @@ pub struct Indexed {
     planner: Planner,
     plan: Plan,
     bufs: HashMap<Res, wgpu::Buffer>,
+    trace: Option<wgpu::Queue>,
 }
 
 /// Whether the adapter can run [`Indexed`] (compute shaders, and storage buffers
@@ -50,7 +51,7 @@ impl Indexed {
             .collect();
         let l = device.limits();
         let max_binding = l.max_storage_buffer_binding_size.min(l.max_buffer_size);
-        Self { pipes, planner: Planner::new(max_binding), plan: Plan::default(), bufs: HashMap::new() }
+        Self { pipes, planner: Planner::new(max_binding), plan: Plan::default(), bufs: HashMap::new(), trace: None }
     }
 
     /// The size of the picture shown, once there is one.
@@ -75,9 +76,10 @@ impl Indexed {
         r
     }
 
-    /// The commands the last [`run`](Self::run) (or colouring) replayed.
-    pub fn last_plan(&self) -> &Plan {
-        &self.plan
+    /// For finding a crash in a driver: each command printed, then submitted on
+    /// `queue` and waited for (slow).
+    pub fn set_trace(&mut self, queue: wgpu::Queue) {
+        self.trace = Some(queue);
     }
 
     /// Colours the picture into `presenter`'s frame (as the last script presented
@@ -107,6 +109,13 @@ impl Indexed {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytes, usage })
         };
         for cmd in &plan.cmds {
+            if self.trace.is_some() {
+                match cmd {
+                    Cmd::Upload { id, map } => eprintln!("  upload map {id} ({} pairs)", map.len()),
+                    Cmd::Dispatch { pipe, binds, groups } => eprintln!("  {} {groups:?} {binds:?}", pipe.name()),
+                    other => eprintln!("  {other:?}"),
+                }
+            }
             match cmd {
                 &Cmd::Alloc { res, bytes } => {
                     let usage =
@@ -171,6 +180,12 @@ impl Indexed {
                     pass.set_bind_group(0, &group, &[]);
                     pass.dispatch_workgroups(groups[0], groups[1], 1);
                 }
+            }
+            // The command alone on the device (a crash is after its line).
+            if let Some(queue) = &self.trace {
+                let done = std::mem::replace(encoder, device.create_command_encoder(&Default::default()));
+                queue.submit([done.finish()]);
+                device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
             }
         }
     }
