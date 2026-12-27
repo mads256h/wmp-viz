@@ -38,6 +38,8 @@ fn every_preset_matches_the_cpu() {
     for kind in check::KINDS {
         let n = kind.create(7, 0).preset_names().len();
         for p in 0..n {
+            // Where a crash in the driver happened, with --nocapture (CI on Windows).
+            eprintln!("{} preset {p}", kind.id());
             // An odd size (the rows are not a multiple of the copy alignment).
             let r = check::compare_preset(device, queue, kind, p, (203, 117), &levels, 7, 1.0);
             assert!(r.is_ok(), "{} preset {p}: {}", kind.id(), r.unwrap_err());
