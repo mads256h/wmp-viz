@@ -20,9 +20,11 @@ WebGPU in headless Chromium is SwiftShader (a Vulkan on the CPU). It needs
 --enable-unsafe-webgpu, a secure context (the page is on 127.0.0.1) and, for a WebGPU
 canvas, the full Chromium in new headless mode with --enable-gpu: in the headless
 shell (Playwright's default) a canvas's device is destroyed as soon as it is set up.
-On a machine without a GPU (CI) Chromium (161 and later) composites in software and
-destroys a WebGPU canvas's device the same way, so the compositor is put on
-SwiftShader's Vulkan too (--enable-features=Vulkan --use-vulkan=swiftshader).
+On a machine without a GPU or display (CI) Chromium's GPU process starts ANGLE on the
+X display, fails, and the page falls back to software compositing, which destroys a
+WebGPU canvas's device the same way ("A valid external Instance reference no longer
+exists"). So ANGLE and the compositor are put on SwiftShader too
+(--use-angle=swiftshader --enable-features=Vulkan --use-vulkan=swiftshader).
 --vulkan gives Chromium the machine's GPU instead, through Vulkan (the loader must be
 on the library path: run inside `nix develop`).
 
@@ -54,8 +56,8 @@ def where(perf):
     return "GPU" if perf.get("gpu") else "CPU"
 
 
-# The compositor on SwiftShader's Vulkan, as WebGPU (see above); --vulkan replaces it.
-VULKAN = ["--enable-features=Vulkan", "--use-vulkan=swiftshader"]
+# ANGLE and the compositor on SwiftShader, as WebGPU (see above); --vulkan replaces it.
+VULKAN = ["--use-angle=swiftshader", "--enable-features=Vulkan", "--use-vulkan=swiftshader"]
 
 
 def launch(p, *args):
