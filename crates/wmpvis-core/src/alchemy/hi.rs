@@ -27,7 +27,7 @@
 //! along the table's displacement ([`Flow`]), resampled once (never fed back, so
 //! nothing compounds), until the next frame takes over.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::Surface;
 use crate::raster;
@@ -88,7 +88,7 @@ pub struct AlchemyHi {
     /// Recording for the GPU (`record`): the pictures stay empty.
     pub rec: Option<Recorder>,
     /// The painters' scratch, drawing now.
-    pool: Mutex<Vec<Scratch>>,
+    pool: crate::par::Spin<Vec<Scratch>>,
     /// Smooth motion: whether the latest frame shifted, and how far on (1/256) the
     /// picture is shown.
     shifted: bool,
@@ -122,7 +122,7 @@ impl AlchemyHi {
             top: ([[0; 2]; 2], 0),
             out: Surface::new(hi.nw as usize, hi.nh as usize),
             rec,
-            pool: Mutex::default(),
+            pool: Default::default(),
             shifted: false,
             view: 0,
         }

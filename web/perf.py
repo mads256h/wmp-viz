@@ -8,6 +8,7 @@ per frame, from the page's `window.wmpvisPerf`.
                         [--original] [--unlocked] [--markdown]
     python3 web/perf.py --check [--vis ...] [--gpu 0]
     python3 web/perf.py --gpu-check [--frames 600]
+    python3 web/perf.py --threads-check [--frames 90]
 
 --check instead compares the canvas's pixels (the WebGPU presenter, web/gpu.js, or
 with --gpu 0 the WebGL2 one, web/present.js) with the module's CPU reference, for
@@ -86,6 +87,8 @@ def main():
     ap.add_argument("--frames", type=int, default=300, help="for --gpu-check, per preset")
     ap.add_argument("--unlocked", action="store_true", help="enhanced mode at the display's rate (unlocked=1)")
     ap.add_argument("--vulkan", action="store_true", help="WebGPU on the machine's GPU (not SwiftShader)")
+    ap.add_argument("--threads", default="", help="the page's threads=N (1: the single-threaded build; default: the page's)")
+    ap.add_argument("--threads-check", action="store_true", help="compare the threaded build's frames with one thread's")
     a = ap.parse_args()
     if a.vulkan:
         VULKAN[:] = ["--enable-features=Vulkan", "--use-angle=vulkan"]
@@ -93,6 +96,8 @@ def main():
         raise SystemExit(check(a.vis.split(","), a.gpu))
     if a.gpu_check:
         raise SystemExit(gpu_check(a.frames))
+    if a.threads_check:
+        raise SystemExit(threads_check(a.frames if a.frames != 300 else 90))
     w, h = (int(v) for v in a.size.split("x"))
     httpd = serve()
     port = httpd.server_address[1]
@@ -109,7 +114,8 @@ def main():
                 page = browser.new_page(viewport={"width": w, "height": h})
                 cdp = page.context.new_cdp_session(page)
                 enhanced = "" if a.original else "&enhanced=1" + ("&unlocked=1" if a.unlocked else "")
-                page.goto(f"http://127.0.0.1:{port}/?vis={vis}{enhanced}&scale=1&source=mic&seed=7&gpu={a.gpu}")
+                threads = f"&threads={a.threads}" if a.threads else ""
+                page.goto(f"http://127.0.0.1:{port}/?vis={vis}{enhanced}&scale=1&source=mic&seed=7&gpu={a.gpu}{threads}")
                 # After the WebGPU self-test (which turns the GPU's passes on).
                 page.wait_for_function("window.wmpvisGpu", timeout=300000)
                 cdp.send("Emulation.setCPUThrottlingRate", {"rate": k})
@@ -121,8 +127,8 @@ def main():
     httpd.shutdown()
     mode = "original" if a.original else "enhanced"
     if a.markdown:
-        print("| visualization | CPU slow-down | frame | passes | fps | render ms | draw ms | worst ms |")
-        print("|---|---|---|---|---|---|---|---|")
+        print("| visualization | CPU slow-down | frame | passes | threads | fps | render ms | draw ms | worst ms |")
+        print("|---|---|---|---|---|---|---|---|---|")
     for vis, k, perf in rows:
         if perf is None:
             print(f"{vis}: no frame times (did the page start?)")
@@ -130,12 +136,12 @@ def main():
         f = perf
         if a.markdown:
             print(
-                f"| {vis} ({mode}) | {k:g}× | {f['width']}×{f['height']} | {where(f)} | {f['fps']} | "
+                f"| {vis} ({mode}) | {k:g}× | {f['width']}×{f['height']} | {where(f)} | {f.get('threads', 1)} | {f['fps']} | "
                 f"{f['renderMs']:.1f} | {f['drawMs']:.1f} | {f['worstMs']:.1f} |"
             )
         else:
             print(
-                f"{vis:<10} {mode:<8} {k:g}× slower: {f['width']}x{f['height']} {where(f)}  {f['fps']:3d} fps  "
+                f"{vis:<10} {mode:<8} {k:g}× slower: {f['width']}x{f['height']} {where(f)} {f.get('threads', 1):2d} thr {f['fps']:3d} fps  "
                 f"render {f['renderMs']:6.1f} ms  draw {f['drawMs']:5.1f} ms  worst {f['worstMs']:6.1f} ms"
             )
 
@@ -180,6 +186,45 @@ def check(kinds, gpu):
                              else f"{r['bad']} pixels differ, first {r['first']}"))
         browser.close()
     httpd.shutdown()
+    return 1 if failed else 0
+
+
+def threads_check(frames):
+    """Every preset of every visualization, enhanced, on the CPU: the single-threaded
+    build's frames (threads=1) against the threaded build's with 3 threads and with
+    the page's default, which must be identical."""
+    httpd = serve()
+    port = httpd.server_address[1]
+    failed = 0
+    with sync_playwright() as p:
+        browser = launch(p)
+        pages = {}
+        for t in ["1", "3", ""]:
+            page = browser.new_page(viewport={"width": 800, "height": 600})
+            page.on("console", lambda m: m.type == "error" and "status of 404" not in m.text and print("page:", m.text))
+            page.on("pageerror", lambda e: print("page error:", e))
+            page.goto(f"http://127.0.0.1:{port}/?seed=7&gpu=0" + (f"&threads={t}" if t else ""))
+            page.wait_for_function("window.wmpvisGpu", timeout=120000)
+            pages[t] = page
+        threads = {t: pg.evaluate("window.wmpvisGpu.threads") for t, pg in pages.items()}
+        print("threads:", threads)
+        if threads[""] < 2:
+            print("the threaded build did not load")
+            failed += 1
+        # Odd sizes, and smooth motion (a step of a frame) once.
+        for vis in KINDS:
+            for preset in range(max(1, pages["1"].evaluate("v => window.wmpvisPresetCount(v)", vis))):
+                for (w, h, step) in [(641, 361, 0), (203, 117, 0.25)]:
+                    case = {"vis": vis, "preset": preset, "w": w, "h": h, "frames": frames, "every": 15, "step": step}
+                    got = {t: pg.evaluate("c => window.wmpvisFrameHashes([c])[0]", case) for t, pg in pages.items()}
+                    same = len(set(got.values())) == 1
+                    failed += not same
+                    if not same:
+                        print(f"{vis:<10} preset {preset:2d} {w}x{h} step {step}: differ: {got}")
+            print(f"{vis:<10} checked")
+        browser.close()
+    httpd.shutdown()
+    print("identical" if not failed else f"{failed} cases differ")
     return 1 if failed else 0
 
 

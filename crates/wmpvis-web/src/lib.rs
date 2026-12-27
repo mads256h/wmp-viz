@@ -25,6 +25,12 @@
 //! visualization's settings; `wmpvis_params_save` and `wmpvis_params_load` write
 //! and read them as text, for custom presets (see `wmpvis_core::params`).
 //!
+//! Threads: the page's threaded build (`wasm32-wasip1-threads`, shared memory, for
+//! cross-origin isolated pages) spreads the CPU's work like the native build does.
+//! `wmpvis_threads_start(n)` starts its helper threads (web workers, see
+//! `web/threads.js`) once; `wmpvis_threads()` is how many threads work is spread
+//! over (1 in the single-threaded build). See `wmpvis_core::par`.
+//!
 //! Text (titles, preset names) is returned as a length, the UTF-8 bytes at
 //! `wmpvis_text_ptr(h)`; text going in is written to `wmpvis_text_in(h, n)`. Any call may grow the memory: views of it must be made
 //! afresh after each.
@@ -749,6 +755,68 @@ pub unsafe extern "C" fn wmpvis_render_synth(h: *mut Session, i: u32) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wmpvis_free(h: *mut Session) {
     drop(unsafe { Box::from_raw(h) });
+}
+
+/// Starts the threaded build's helper threads, so that work is spread over `n`
+/// threads (the first call counts); returns how many helpers there are (0 in the
+/// single-threaded build).
+#[unsafe(no_mangle)]
+pub extern "C" fn wmpvis_threads_start(n: u32) -> u32 {
+    wmpvis_core::par::start(n as usize) as u32
+}
+
+/// How many threads the CPU's work is spread over.
+#[unsafe(no_mangle)]
+pub extern "C" fn wmpvis_threads() -> u32 {
+    wmpvis_core::par::threads() as u32
+}
+
+/// A helper thread's worker trapped: work waiting for it panics instead of
+/// waiting forever.
+#[unsafe(no_mangle)]
+pub extern "C" fn wmpvis_thread_failed() {
+    wmpvis_core::par::helper_failed()
+}
+
+/// The threaded build's allocations, behind a lock that spins: the C runtime's
+/// `malloc` sleeps when two threads want it at once, and a wait traps on the
+/// browser's main thread. Behind this lock it is never contended.
+#[cfg(wmpvis_threads)]
+mod spin_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct SpinAlloc(AtomicBool);
+
+    #[global_allocator]
+    static ALLOC: SpinAlloc = SpinAlloc(AtomicBool::new(false));
+
+    impl SpinAlloc {
+        fn locked<R>(&self, f: impl FnOnce() -> R) -> R {
+            while self.0.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+                std::hint::spin_loop();
+            }
+            let r = f();
+            self.0.store(false, Ordering::Release);
+            r
+        }
+    }
+
+    // SAFETY: each call is System's, one at a time.
+    unsafe impl GlobalAlloc for SpinAlloc {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            self.locked(|| unsafe { System.alloc(l) })
+        }
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+            self.locked(|| unsafe { System.alloc_zeroed(l) })
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            self.locked(|| unsafe { System.dealloc(p, l) })
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+            self.locked(|| unsafe { System.realloc(p, l, n) })
+        }
+    }
 }
 
 #[cfg(test)]

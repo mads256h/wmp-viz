@@ -160,24 +160,10 @@ pub(crate) fn bilerp(a: u32, b: u32, c: u32, d: u32, fx: u32, fy: u32) -> u32 {
     (top * (256 - fy) + bot * fy + 32768) >> 16
 }
 
-/// How many threads to split `h` rows over: up to 12, at least 32 rows each; one
-/// where there are none (wasm). `WMPVIS_THREADS` caps it (1 to time the
-/// single-threaded browser build natively).
+/// How many threads to split `h` rows over: [`crate::par::threads`], at least 32
+/// rows each.
 pub(crate) fn threads(h: usize) -> usize {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let cap = *CAP.get_or_init(|| {
-            let env = std::env::var("WMPVIS_THREADS").ok().and_then(|v| v.parse().ok());
-            env.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()).min(12))
-        });
-        cap.min(h / 32).max(1)
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = h;
-        1
-    }
+    crate::par::threads().min(h / 32).max(1)
 }
 
 /// Runs `f(first_row, band)` over bands of `buf`'s rows (`w` long) on
@@ -188,18 +174,7 @@ pub(crate) fn par_bands<T: Send>(buf: &mut [T], w: usize, f: impl Fn(usize, &mut
 
 /// [`par_bands`] for work heavy enough per row to split it `min_rows` rows a thread.
 pub(crate) fn par_bands_of<T: Send>(buf: &mut [T], w: usize, min_rows: usize, f: impl Fn(usize, &mut [T]) + Sync) {
-    let h = buf.len() / w.max(1);
-    let n = threads(h * 32 / min_rows.max(1));
-    if n <= 1 {
-        return f(0, buf);
-    }
-    let per = h.div_ceil(n);
-    std::thread::scope(|s| {
-        for (k, band) in buf.chunks_mut(per * w).enumerate() {
-            let f = &f;
-            s.spawn(move || f(k * per, band));
-        }
-    });
+    crate::par::bands(buf, w, min_rows, f)
 }
 
 /// Indexed pixels (`w` wide) through `lut` into `out`, rows on threads; `flip` reads

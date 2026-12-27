@@ -3,7 +3,7 @@
 | crate | what |
 |---|---|
 | `wmpvis-core` | the visualizations: deterministic, no platform dependencies; enhanced mode's passes recorded (`record`) and planned for a GPU (`plan`, with the WGSL shaders) |
-| `wmpvis-web` | WebAssembly build of the core with a plain C ABI; used by `web/`, which replays the plans with WebGPU (`web/gpu.js`) |
+| `wmpvis-web` | WebAssembly build of the core with a plain C ABI; used by `web/`, which replays the plans with WebGPU (`web/gpu.js`). Built twice (`web/build.sh`): single-threaded, and for `wasm32-wasip1-threads` with the CPU's work on web workers where the page is cross-origin isolated (`web/wasm.js`, `web/sw.js`, `wmpvis_core::par`) |
 | `wmpvis-app` | desktop app (`wmpvis`): captures the audio that is playing and shows a visualization in a window |
 | `wmpvis-gpu` | puts a frame on screen with wgpu: XP's `StretchBlt` pick in a shader, the same pixels as `wmpvis_core::present` (a test reads them back); replays enhanced mode's plans in compute shaders, exactly as the CPU does (`gpudiff` compares them on any adapter, `gpubench` times them) |
 | `wmpvis-refdiff` | replays a `harness/run.sh` capture through the port and diffs the frames |

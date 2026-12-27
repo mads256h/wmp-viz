@@ -11,3 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 wmpvis-core = { path = "../wmpvis-core" }
+
+[lints.rust]
+# Set for the page's threaded build (.cargo/config.toml).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(wmpvis_threads)"] }

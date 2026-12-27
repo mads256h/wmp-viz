@@ -28,7 +28,7 @@ export async function initGpu(wasm, h) {
   const decoder = new TextDecoder();
   const shader = (i) => {
     const len = wasm.wmpvis_shader(h, i);
-    return decoder.decode(new Uint8Array(wasm.memory.buffer, wasm.wmpvis_text_ptr(h), len));
+    return decoder.decode(new Uint8Array(wasm.memory.buffer, wasm.wmpvis_text_ptr(h), len).slice());
   };
   const n = wasm.wmpvis_pipe_count();
   const modules = [];

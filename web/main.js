@@ -8,7 +8,8 @@
 // scale (enhanced mode's render scale: auto, 1, 0.75, 0.5),
 // seed, source=mic (start the microphone at once), gpu=0 (no WebGPU: enhanced
 // passes on the CPU, frames shown with WebGL2), selftest=0 (WebGPU shows the frames
-// only; enhanced passes on the CPU).
+// only; enhanced passes on the CPU), threads=N (the CPU's work over N threads;
+// threads=1: the single-threaded build, see wasm.js).
 
 // WMP9 rendered visualizations at up to 30 frames a second, and they advance per frame.
 // Unlocked (enhanced mode), the page renders at the display's rate instead, each render
@@ -61,9 +62,28 @@ class Pacer {
 import { createPresenter, layout } from "./present.js";
 import { check, gpuPresenter, initGpu, selftestCases } from "./gpu.js";
 import { applyCustom, createPanel, loadCustoms } from "./panel.js";
+import { loadWasm } from "./wasm.js";
 
-const { instance } = await WebAssembly.instantiateStreaming(fetch("pkg/wmpvis.wasm"));
-const wasm = instance.exports;
+// Threads need the page cross-origin isolated, which the service worker (sw.js)
+// does: the first time, register it and reload once through it.
+async function isolate() {
+  if (globalThis.crossOriginIsolated || !navigator.serviceWorker) return;
+  if (new URLSearchParams(location.search).get("threads") === "1") return;
+  try {
+    await navigator.serviceWorker.register("sw.js");
+    await navigator.serviceWorker.ready;
+  } catch (e) {
+    console.warn("wmpvis: no service worker, so one thread:", e.message);
+    return;
+  }
+  if (sessionStorage.getItem("wmpvis-isolate")) return; // reloaded once already: stay as it is
+  sessionStorage.setItem("wmpvis-isolate", "1");
+  location.reload();
+  await new Promise(() => {});
+}
+await isolate();
+const loaded = await loadWasm(new URLSearchParams(location.search));
+const wasm = loaded.wasm;
 const h = wasm.wmpvis_new();
 
 const $ = (id) => document.getElementById(id);
@@ -80,7 +100,8 @@ const decoder = new TextDecoder();
 // first, then view wasm.memory.buffer.
 const text = (len) => {
   const ptr = wasm.wmpvis_text_ptr(h);
-  return decoder.decode(new Uint8Array(wasm.memory.buffer, ptr, len));
+  // A copy: TextDecoder refuses the threaded build's shared memory.
+  return decoder.decode(new Uint8Array(wasm.memory.buffer, ptr, len).slice());
 };
 const encoder = new TextEncoder();
 // Text going in: written to the module's buffer; returns its length in bytes.
@@ -147,10 +168,10 @@ const gpuReady = (async () => {
     }
   }
   if (!gpuPasses) {
-    console.warn(`CPU fallback: enhanced mode's passes run on the CPU (one thread, slower; the frames are the same), ` +
+    console.warn(`CPU fallback: enhanced mode's passes run on the CPU (${loaded.note}; slower, the frames are the same), ` +
       `frames shown with ${presenter.kind}. Why: ${gpuNote}.`);
   }
-  window.wmpvisGpu = { note: gpuNote, presenter: presenter.kind, passes: gpuPasses, errors: gpu?.errors };
+  window.wmpvisGpu = { note: gpuNote, presenter: presenter.kind, passes: gpuPasses, errors: gpu?.errors, threads: loaded.threads };
 })();
 // For web/perf.py --gpu-check: cases of {vis, preset, w, h, frames, every}, run on
 // this page's GPU and CPU; null if alike, else what differed.
@@ -161,6 +182,31 @@ window.wmpvisPresetCount = (vis) => {
   wasm.wmpvis_free(s);
   return n;
 };
+// For web/perf.py --threads-check: each case ({vis, preset, w, h, frames, every,
+// step}) rendered enhanced from the synthetic signal on the CPU; a hash of every
+// `every`th frame (FNV-1a of its pixels), to compare the threaded build with the
+// single-threaded one.
+window.wmpvisFrameHashes = (cases) => cases.map((c) => {
+  const s = wasm.wmpvis_new(), out = [];
+  try {
+    wasm.wmpvis_set_enhanced(s, true);
+    wasm.wmpvis_resize(s, c.w, c.h);
+    wasm.wmpvis_set_vis(s, kindIndex(c.vis), 7, c.preset);
+    if (c.step) wasm.wmpvis_set_step(s, c.step);
+    for (let f = 0; f < c.frames; f++) {
+      wasm.wmpvis_render_synth(s, f);
+      if ((f + 1) % c.every) continue;
+      const n = wasm.wmpvis_frame_width(s) * wasm.wmpvis_frame_height(s);
+      const px = new Uint32Array(wasm.memory.buffer, wasm.wmpvis_pixels_ptr(s), n);
+      let x = 0x811c9dc5;
+      for (let k = 0; k < n; k++) x = Math.imul(x ^ (px[k] & 0xffffff), 0x01000193);
+      out.push((x >>> 0).toString(16));
+    }
+  } finally {
+    wasm.wmpvis_free(s);
+  }
+  return out.join(" ");
+});
 window.wmpvisGpuCheck = async (cases) => {
   await gpuReady;
   if (!gpu) return `no GPU: ${gpuNote}`;
@@ -584,8 +630,8 @@ function tick(now) {
     const scale = k < 1 ? ` (${Math.round(k * 100)}%)` : "";
     const on = presenter.scripted ? " · GPU" : "";
     ui.stats.textContent = `${w}×${hh}${scale} · ${frames} fps · ${ms.toFixed(1)} + ${dms.toFixed(1)} ms${on}`;
-    ui.stats.title = gpuNote;
-    window.wmpvisPerf = { width: w, height: hh, scale: k, fps: frames, renderMs: ms, drawMs: dms, worstMs, gpu: !!presenter.scripted };
+    ui.stats.title = `${gpuNote}; CPU: ${loaded.note}`;
+    window.wmpvisPerf = { width: w, height: hh, scale: k, fps: frames, renderMs: ms, drawMs: dms, worstMs, gpu: !!presenter.scripted, threads: loaded.threads };
     if (frames) adaptScale(ms + dms);
     frames = 0;
     renderMs = 0;
