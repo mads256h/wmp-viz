@@ -6,9 +6,26 @@
 use wmpvis_core::{PlayState, TimedLevel, synth};
 use wmpvis_gpu::check;
 
+type Gpu = (wgpu::Device, wgpu::Queue, wgpu::AdapterInfo);
+
+/// The adapter's device, if it has compute shaders: one for every test, used by one
+/// test at a time (the guard). Devices made on several threads at once crash Windows'
+/// software adapter (WARP) with an access violation.
+fn gpu()
+-> Option<(std::sync::MutexGuard<'static, ()>, &'static wgpu::Device, &'static wgpu::Queue, &'static wgpu::AdapterInfo)>
+{
+    static GPU: std::sync::OnceLock<Option<Gpu>> = std::sync::OnceLock::new();
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // A test that failed holding the guard leaves the device as usable as before.
+    let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let (device, queue, info) =
+        GPU.get_or_init(|| wmpvis_gpu::headless().filter(|(d, _, _)| check::usable(d))).as_ref()?;
+    Some((turn, device, queue, info))
+}
+
 #[test]
 fn every_preset_matches_the_cpu() {
-    let Some((device, queue, info)) = wmpvis_gpu::headless().filter(|(d, _, _)| check::usable(d)) else {
+    let Some((_turn, device, queue, info)) = gpu() else {
         assert!(std::env::var_os("WMPVIS_REQUIRE_GPU").is_none(), "no adapter with compute shaders");
         eprintln!("skipped: no adapter with compute shaders");
         return;
@@ -22,7 +39,7 @@ fn every_preset_matches_the_cpu() {
         let n = kind.create(7, 0).preset_names().len();
         for p in 0..n {
             // An odd size (the rows are not a multiple of the copy alignment).
-            let r = check::compare_preset(&device, &queue, kind, p, (203, 117), &levels, 7, 1.0);
+            let r = check::compare_preset(device, queue, kind, p, (203, 117), &levels, 7, 1.0);
             assert!(r.is_ok(), "{} preset {p}: {}", kind.id(), r.unwrap_err());
         }
     }
@@ -30,9 +47,9 @@ fn every_preset_matches_the_cpu() {
 
 #[test]
 fn selftest_passes() {
-    let Some((device, queue, _)) = wmpvis_gpu::headless().filter(|(d, _, _)| check::usable(d)) else { return };
+    let Some((_turn, device, queue, _)) = gpu() else { return };
     let t = std::time::Instant::now();
-    check::selftest(&device, &queue).unwrap();
+    check::selftest(device, queue).unwrap();
     eprintln!("self-test: {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
 }
 
@@ -42,7 +59,7 @@ fn selftest_passes() {
 #[test]
 fn colour_blurs_match_the_cpu() {
     use wmpvis_core::record::{Finish, Pass, Script, apply16, cwrite, op};
-    let Some((device, queue, _)) = wmpvis_gpu::headless().filter(|(d, _, _)| check::usable(d)) else {
+    let Some((_turn, device, queue, _)) = gpu() else {
         assert!(std::env::var_os("WMPVIS_REQUIRE_GPU").is_none(), "no adapter with compute shaders");
         return;
     };
@@ -79,11 +96,11 @@ fn colour_blurs_match_the_cpu() {
             runs: (0..n as u32).collect(),
             ..Default::default()
         };
-        let mut ix = wmpvis_gpu::Indexed::new(&device);
+        let mut ix = wmpvis_gpu::Indexed::new(device);
         let mut encoder = device.create_command_encoder(&Default::default());
-        ix.run(&device, &mut encoder, &script).unwrap();
+        ix.run(device, &mut encoder, &script).unwrap();
         queue.submit([encoder.finish()]);
-        let got = ix.read_colour(&device, &queue, 1).unwrap();
+        let got = ix.read_colour(device, queue, 1).unwrap();
         let bad = want.iter().zip(&got).position(|(a, b)| a != b);
         assert!(
             bad.is_none(),
@@ -102,7 +119,7 @@ fn colour_blurs_match_the_cpu() {
 fn colour_remap_matches_the_cpu() {
     use std::sync::Arc;
     use wmpvis_core::record::{Pass, Script, apply16, cwrite, op};
-    let Some((device, queue, _)) = wmpvis_gpu::headless().filter(|(d, _, _)| check::usable(d)) else {
+    let Some((_turn, device, queue, _)) = gpu() else {
         assert!(std::env::var_os("WMPVIS_REQUIRE_GPU").is_none(), "no adapter with compute shaders");
         return;
     };
@@ -140,11 +157,11 @@ fn colour_remap_matches_the_cpu() {
             runs: (0..n as u32).collect(),
             ..Default::default()
         };
-        let mut ix = wmpvis_gpu::Indexed::new(&device);
+        let mut ix = wmpvis_gpu::Indexed::new(device);
         let mut encoder = device.create_command_encoder(&Default::default());
-        ix.run(&device, &mut encoder, &script).unwrap();
+        ix.run(device, &mut encoder, &script).unwrap();
         queue.submit([encoder.finish()]);
-        let got = ix.read_colour(&device, &queue, 1).unwrap();
+        let got = ix.read_colour(device, queue, 1).unwrap();
         let bad = want.iter().zip(&got).position(|(a, b)| a != b);
         assert!(bad.is_none(), "{w}x{h}: pixel {bad:?}: {:?} vs {:?}", want[bad.unwrap()], got[bad.unwrap()]);
     }
@@ -156,7 +173,7 @@ fn colour_remap_matches_the_cpu() {
 #[test]
 fn colour_writes_match_the_cpu() {
     use wmpvis_core::record::{Pass, Script, apply16, cwrite, op};
-    let Some((device, queue, _)) = wmpvis_gpu::headless().filter(|(d, _, _)| check::usable(d)) else {
+    let Some((_turn, device, queue, _)) = gpu() else {
         assert!(std::env::var_os("WMPVIS_REQUIRE_GPU").is_none(), "no adapter with compute shaders");
         return;
     };
@@ -195,11 +212,11 @@ fn colour_writes_match_the_cpu() {
         runs,
         ..Default::default()
     };
-    let mut ix = wmpvis_gpu::Indexed::new(&device);
+    let mut ix = wmpvis_gpu::Indexed::new(device);
     let mut encoder = device.create_command_encoder(&Default::default());
-    ix.run(&device, &mut encoder, &script).unwrap();
+    ix.run(device, &mut encoder, &script).unwrap();
     queue.submit([encoder.finish()]);
-    let got = ix.read_colour(&device, &queue, 0).unwrap();
+    let got = ix.read_colour(device, queue, 0).unwrap();
     let bad = want.iter().zip(&got).position(|(a, b)| a != b);
     assert!(bad.is_none(), "pixel {bad:?}: {:?} vs {:?}", want[bad.unwrap()], got[bad.unwrap()]);
 }
