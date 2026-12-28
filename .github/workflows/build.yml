@@ -148,18 +148,20 @@ jobs:
         with:
           key: wasm
       - run: web/build.sh
-      # The page's presenters (WebGPU, then WebGL2) against the module's CPU reference,
+      # The page's presenters (WebGPU, then WebGL2 as without WebGPU, then the 2D canvas as
+      # with WebGL refused too) against the module's CPU reference,
       # and enhanced passes on WebGPU against the CPU's, in headless Chromium (both
       # by SwiftShader); the page loads its threaded build for these (sw.js isolates
       # it). Then the threaded build's frames against the single-threaded one's.
-      # About half an hour on SwiftShader; unbuffered, so a hang shows where it is.
+      # About 40 minutes on SwiftShader; unbuffered, so a hang shows where it is.
       - name: Check the page's pixels
-        timeout-minutes: 50
+        timeout-minutes: 70
         run: |
           python3 -m pip install --user playwright
           python3 -m playwright install --with-deps chromium
           python3 -u web/perf.py --check
           python3 -u web/perf.py --check --gpu 0
+          python3 -u web/perf.py --check --gpu 2d
           python3 -u web/perf.py --gpu-check --frames 60
           python3 -u web/perf.py --threads-check
       # Every module, and a check that each file a module imports is there (the

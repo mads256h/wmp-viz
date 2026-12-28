@@ -6,12 +6,12 @@ per frame, from the page's `window.wmpvisPerf`.
     web/build.sh
     python3 web/perf.py [--size 1920x1080] [--throttle 1,4,6] [--seconds 6] [--vis battery,...]
                         [--original] [--unlocked] [--markdown]
-    python3 web/perf.py --check [--vis ...] [--gpu 0]
+    python3 web/perf.py --check [--vis ...] [--gpu 0|2d]
     python3 web/perf.py --gpu-check [--frames 600]
     python3 web/perf.py --threads-check [--frames 90]
 
---check instead compares the canvas's pixels (the WebGPU presenter, web/gpu.js, or
-with --gpu 0 the WebGL2 one, web/present.js) with the module's CPU reference, for
+--check instead compares the canvas's pixels (the WebGPU presenter, web/gpu.js; with
+--gpu 0 the WebGL2 one, with --gpu 2d the 2D canvas, web/present.js) with the module's CPU reference, for
 every visualization in both modes at a few odd window sizes, and exits 1 if any
 differ. Frames from enhanced passes run on the GPU have no CPU reference there:
 --gpu-check compares those, every preset of the visualizations with GPU passes, the
@@ -82,7 +82,7 @@ def main():
     ap.add_argument("--original", action="store_true", help="original mode instead of enhanced")
     ap.add_argument("--markdown", action="store_true")
     ap.add_argument("--check", action="store_true", help="compare the canvas with the CPU reference")
-    ap.add_argument("--gpu", default="1", help="0: no WebGPU (WebGL2 shows the frames)")
+    ap.add_argument("--gpu", default="1", help="0: no WebGPU (WebGL2 shows the frames); 2d: no WebGL either (a 2D canvas)")
     ap.add_argument("--gpu-check", action="store_true", help="compare the GPU's passes with the CPU's")
     ap.add_argument("--frames", type=int, default=300, help="for --gpu-check, per preset")
     ap.add_argument("--unlocked", action="store_true", help="enhanced mode at the display's rate (unlocked=1)")
@@ -159,18 +159,28 @@ NO_WEBGPU = """
 for (const k of Object.getOwnPropertyNames(globalThis)) if (/^GPU/.test(k)) delete globalThis[k];
 Object.defineProperty(Navigator.prototype, "gpu", { get: () => undefined });
 """
+# With --gpu 2d, WebGL refused as well (a browser set not to allow it): the page's
+# last resort, a 2D canvas.
+NO_WEBGL = """
+const getContext = HTMLCanvasElement.prototype.getContext;
+HTMLCanvasElement.prototype.getContext = function (kind, ...rest) {
+  return /^(webgl|experimental-webgl)/.test(kind) ? null : getContext.call(this, kind, ...rest);
+};
+"""
 
 
 def check(kinds, gpu):
     httpd = serve()
     port = httpd.server_address[1]
     failed = 0
-    want = "webgpu" if gpu != "0" else "webgl2"
+    want = {"0": "webgl2", "2d": "2d"}.get(gpu, "webgpu")
     with sync_playwright() as p:
         browser = launch(p, "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream")
         ctx = browser.new_context()
-        if gpu == "0":
+        if gpu in ("0", "2d"):
             ctx.add_init_script(NO_WEBGPU)
+        if gpu == "2d":
+            ctx.add_init_script(NO_WEBGL)
         for vis in kinds:
             for enhanced in ("", "&enhanced=1&scale=1", "&enhanced=1&scale=0.5"):
                 for w, h in CHECK_SIZES:
@@ -178,7 +188,7 @@ def check(kinds, gpu):
                     page.set_viewport_size({"width": w, "height": h})
                     errors = []
                     page.on("pageerror", lambda e: errors.append(str(e)))
-                    page.goto(f"http://127.0.0.1:{port}/?vis={vis}{enhanced}&source=mic&seed=7&gpu={gpu}&selftest=0")
+                    page.goto(f"http://127.0.0.1:{port}/?vis={vis}{enhanced}&source=mic&seed=7&gpu={'0' if gpu == '2d' else gpu}&selftest=0")
                     page.wait_for_function("window.wmpvisPerf && window.wmpvisGpu", timeout=120000)
                     page.wait_for_timeout(500)
                     r = page.evaluate("window.wmpvisCheck()")

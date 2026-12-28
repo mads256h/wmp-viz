@@ -137,7 +137,7 @@ function cpuPresenter(canvas, wasm, h) {
       // laid out at the canvas's size.
       const smooth = layout(wasm, h, w, hh)[10];
       let ptr;
-      if (scaleSmoothly) {
+      if (smooth) {
         [w, hh] = [wasm.wmpvis_frame_width(h), wasm.wmpvis_frame_height(h)];
         ptr = wasm.wmpvis_frame_rgba(h);
       } else {
@@ -152,6 +152,9 @@ function cpuPresenter(canvas, wasm, h) {
       // ImageData refuses the threaded build's shared memory: a copy there.
       ctx.putImageData(new ImageData(px.buffer instanceof ArrayBuffer ? px : px.slice(), w, hh), 0, 0);
     },
-    read: null,
+    // The canvas's pixels (call right after draw), top row first, RGBA.
+    read() {
+      return new Uint8Array(ctx.getImageData(0, 0, canvas.width, canvas.height).data.buffer);
+    },
   };
 }
